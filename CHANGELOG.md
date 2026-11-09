@@ -2,6 +2,20 @@
 
 本文件由 `scripts/release.mjs` 自动维护（`npm run release <patch|minor|major>`）。
 
+## [1.13.2] - 2026-11-10
+
+### 更新内容
+
+- feat: `cad_kill` 强制结束 CAD 进程（独立 PowerShell 通道，CloseMainWindow → Stop-Process -Force）(0221675)
+- feat: 独立 ESC/Enter 按键通道，`send_esc` 绕开 CAD worker，新增 `send_enter` (3c43e2d)
+- docs: 工具数 390 → 392，补充独立通道与 `cad_kill` 说明 (451fab3)
+
+## [1.13.1] - 2026-11-10
+
+### 更新内容
+
+- feat: 独立 ESC/Enter 按键通道（PowerShell + user32 SendInput/PostMessage）(3c43e2d)
+
 ## [1.13.0] - 2026-11-07
 
 ### 更新内容
