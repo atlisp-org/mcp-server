@@ -1,6 +1,6 @@
 ﻿# @lisp MCP Server
 
-MCP (Model Context Protocol) Server for @lisp on CAD — 为 CAD 环境提供 @lisp 包管理服务的 MCP 服务器，同时为 AI Agent 操控 CAD 提供 **391 个调用工具**和通道。自 v1.8.32 起，Windows 自动启动支持后台静默运行（无终端窗口）。
+MCP (Model Context Protocol) Server for @lisp on CAD — 为 CAD 环境提供 @lisp 包管理服务的 MCP 服务器，同时为 AI Agent 操控 CAD 提供 **392 个调用工具**和通道。自 v1.8.32 起，Windows 自动启动支持后台静默运行（无终端窗口）。
 
 支持 **AutoCAD / ZWCAD / GStarCAD / BricsCAD**，通过 COM 互操作与 CAD 通信。
 
@@ -32,7 +32,7 @@ MCP (Model Context Protocol) Server for @lisp on CAD — 为 CAD 环境提供 @l
 
 - **连接多平台 CAD** — AutoCAD / ZWCAD / GStarCAD / BricsCAD
 - **执行 AutoLISP** — 执行 LISP 代码并获取结果
-- **AI Agent 控制 CAD** — 391 个 MCP 工具，涵盖绘图、编辑、查询、管理、长任务
+- **AI Agent 控制 CAD** — 392 个 MCP 工具，涵盖绘图、编辑、查询、管理、长任务
 - **包管理** — 列出、搜索、安装 @lisp 包
 - **自动安装 @lisp** — 连接 CAD 后自动安装/加载核心与函数库（未保存图纸时安全跳过）
 - **批量操作** — 批量复制/移动/旋转/缩放/镜像/偏移/改名/改色/改图层
@@ -355,6 +355,8 @@ curl http://localhost:8110/metrics
 
 `send_esc` / `send_enter` 使用**独立按键通道**：直接启动短命 PowerShell 进程，通过 `user32.dll` 的 `SendInput`/`PostMessage` 向 CAD 前台窗口或模态对话框发键，**不进入 CAD worker / 命令队列**。因此 CAD worker 被长命令或模态对话框卡住时仍可使用。`bring_to_front` 仍走 CAD 连接，worker 卡死时可能不可用。
 
+`cad_kill` 是最后手段：同样走独立 PowerShell 通道，先 `CloseMainWindow()`，2 秒后仍未退出则 `Stop-Process -Force`。必须显式传 `confirm:true`，并指定 `pid` 或 `platform`；**未保存的图纸会丢失**。
+
 安全限制：
 
 - 安装前检查所有打开的图纸是否有未保存修改（与安装脚本一致，忽略新建的 `Drawing1.dwg` 等模板图）；存在未保存修改时**跳过自动安装**并提示（安装脚本在未保存时会弹窗/exit）
@@ -422,6 +424,7 @@ atlisp-mcp --no-auto-install-atlisp
 | `bring_to_front` | 切换 CAD 到前台 | — |
 | `send_esc` | 独立通道发送 ESC（解卡/关对话框，worker 卡死也可用） | `platform` (可选) |
 | `send_enter` | 独立通道发送 Enter（确认“确定”/提交命令行） | `platform` (可选) |
+| `cad_kill` | 强制结束 CAD 进程（危险：未保存内容丢失） | `confirm` (必填 true), `pid` / `platform` |
 | `install_atlisp` | 安装 @lisp（通常连接后已自动完成） | — |
 | `init_atlisp` | 加载 @lisp 函数库（通常连接后已自动完成） | — |
 | `get_system_status` | 获取系统诊断信息 | — |

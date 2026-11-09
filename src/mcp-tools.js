@@ -86,6 +86,7 @@ export const TOOL_HANDLERS = {
     bring_to_front:        lazy('bring_to_front'),
     send_esc:              lazy('send_esc', (a) => a?.platform),
     send_enter:            lazy('send_enter', (a) => a?.platform),
+    cad_kill:              lazy('cad_kill'),
 
     // === Lisp Execution ===
     eval_lisp:             lazy('eval_lisp', (a) => a?.code),

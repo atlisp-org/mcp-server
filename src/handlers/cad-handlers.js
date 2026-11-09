@@ -10,6 +10,7 @@ import {
 } from '../atlisp-bootstrap.js';
 import { jsonStructured } from './structured-output.js';
 import { sendKeyDirect } from '../direct-input.js';
+import { killCadProcesses } from '../cad-kill.js';
 
 /**
  * 显式连接工具也走自动安装，但受配置开关控制。
@@ -166,6 +167,25 @@ export async function sendEnter(platform = null) {
         return mcpSuccess(`已通过独立通道向 CAD 发送 Enter${where}`);
     }
     return mcpError(`发送 Enter 失败: ${result.error || '未知错误'}`);
+}
+
+/**
+ * 强制结束 CAD 进程（独立 PowerShell 通道，不经过 worker）。
+ * 危险操作：必须显式 confirm:true，未保存图纸会丢失。
+ */
+export async function cadKill(args = {}) {
+    const { pid, platform, confirm } = args || {};
+    const result = await killCadProcesses({ pid, platform, confirm });
+    if (!result.ok) {
+        return mcpError(`强制结束 CAD 失败: ${result.error || '未知错误'}`);
+    }
+    const list = (result.killed || [])
+        .map((item) => `${item.name || 'CAD'}(${item.pid}, ${item.method})`)
+        .join('、');
+    const extra = result.errors && result.errors.length
+        ? `；部分失败: ${result.errors.join('; ')}`
+        : '';
+    return mcpSuccess(`已强制结束 CAD 进程: ${list}${extra}`);
 }
 
 export const installAtlisp = withCadConnection(async () => {

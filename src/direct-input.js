@@ -18,12 +18,14 @@ export const KEY_CODES = {
     RETURN: 0x0d,
 };
 
-const PLATFORM_NAMES = {
+export const PLATFORM_PROCESS_NAMES = {
     AutoCAD: ['acad', 'acadlt'],
     ZWCAD: ['zwcad'],
     GStarCAD: ['gcad', 'gstarcad'],
     BricsCAD: ['bricscad'],
 };
+
+const PLATFORM_NAMES = PLATFORM_PROCESS_NAMES;
 
 const ALL_PROCESS_NAMES = [
     'acad', 'acadlt', 'zwcad', 'gcad', 'gstarcad', 'bricscad',
@@ -190,12 +192,12 @@ public class DirectCadInput {
 `;
 }
 
-function runPowerShell(encoded) {
+export function runPowerShellEncoded(encoded, timeout = 6000) {
     return new Promise((resolve) => {
         execFile(
             'powershell.exe',
             ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
-            { timeout: 6000, windowsHide: true, maxBuffer: 64 * 1024 },
+            { timeout, windowsHide: true, maxBuffer: 64 * 1024 },
             (error, stdout, stderr) => {
                 resolve({ error, stdout: String(stdout || '').trim(), stderr: String(stderr || '').trim() });
             },
@@ -224,7 +226,7 @@ export async function sendKeyDirect(key, options = {}) {
         return { ok: false, supported: true, error: e.message };
     }
     const encoded = Buffer.from(script, 'utf16le').toString('base64');
-    const { error, stdout, stderr } = await runPowerShell(encoded);
+    const { error, stdout, stderr } = await runPowerShellEncoded(encoded);
     if (error) {
         return {
             ok: false,

@@ -90,6 +90,20 @@ export const tools = [
         }
     },
 {
+        name: 'cad_kill',
+        description: '用于 CAD 完全卡死、send_esc/send_enter 都无法恢复时强制结束 CAD 进程（独立 PowerShell 通道，不经过 worker）。注意：未保存的图纸会丢失，必须传 confirm:true，并指定 pid 或 platform。先尝试 CloseMainWindow，2 秒后仍未退出则 Stop-Process -Force。仅 Windows。',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                pid: { type: 'integer', description: '要结束的 CAD 进程 PID；与 platform 二选一' },
+                platform: { type: 'string', enum: ['AutoCAD', 'ZWCAD', 'GStarCAD', 'BricsCAD'], description: '结束该平台的所有 CAD 进程；与 pid 二选一' },
+                confirm: { type: 'boolean', description: '必须为 true，确认放弃未保存内容' }
+            },
+            required: ['confirm']
+        },
+        annotations: { destructiveHint: true }
+    },
+{
         name: 'install_atlisp',
         description: '在 CAD 中安装 @lisp 核心/包管理器。连接 CAD 后默认已自动安装（AUTO_INSTALL_ATLISP=true），通常无需手动调用；仅当自动安装因未保存图纸/网络失败而跳过，或用户明确要求重新安装时调用。若已安装会直接返回已安装信息',
         inputSchema: { type: 'object', properties: {} }
