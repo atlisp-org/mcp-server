@@ -71,8 +71,23 @@ export const tools = [
     },
 {
         name: 'send_esc',
-        description: '向 CAD 发送 ESC 键（不经过 LISP、不需要活动文档）。用户说"取消/中断/关掉弹窗/让CAD停下来"时调用。用于取消命令行挂起、关闭对话框、解除卡死。依赖系统消息队列，可作用于模态弹窗',
-        inputSchema: { type: 'object', properties: {} }
+        description: '通过独立按键通道向 CAD 发送 ESC（不经过 CAD worker/命令队列，worker 卡死时也可用）。用户说"取消/中断/关掉弹窗/让CAD停下来"时调用。优先发给前台 CAD 窗口，其次查找 CAD 的模态对话框；可解除命令挂起或关闭对话框',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                platform: { type: 'string', description: '可选：限定 CAD 平台 AutoCAD / ZWCAD / GStarCAD / BricsCAD；不传则匹配所有 CAD 进程' }
+            }
+        }
+    },
+{
+        name: 'send_enter',
+        description: '通过独立按键通道向 CAD 发送 Enter（不经过 CAD worker）。用于确认默认按钮、关闭“确定”提示框、提交命令行输入。若目标对话框只有“确定”按钮，用本工具而不是 send_esc',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                platform: { type: 'string', description: '可选：限定 CAD 平台 AutoCAD / ZWCAD / GStarCAD / BricsCAD' }
+            }
+        }
     },
 {
         name: 'install_atlisp',

@@ -351,7 +351,9 @@ curl http://localhost:8110/metrics
 2. 未安装则从 `https://atlisp.cn/@` 下载并加载 @lisp 内核
 3. 从 `https://atlisp.cn/cloud` 加载函数库，等待 `base:init` 就绪
 
-首次安装可能需要数十秒到两分钟，`connect_cad` / `open_cad` 会等待完成后再返回；之后使用连接缓存，不再重复安装/探测。`send_esc`、`bring_to_front` 等紧急工具自身不等安装，它们的 ESC 等命令会先入队，安装/加载排在其后执行。
+首次安装可能需要数十秒到两分钟，`connect_cad` / `open_cad` 会等待完成后再返回；之后使用连接缓存，不再重复安装/探测。
+
+`send_esc` / `send_enter` 使用**独立按键通道**：直接启动短命 PowerShell 进程，通过 `user32.dll` 的 `SendInput`/`PostMessage` 向 CAD 前台窗口或模态对话框发键，**不进入 CAD worker / 命令队列**。因此 CAD worker 被长命令或模态对话框卡住时仍可使用。`bring_to_front` 仍走 CAD 连接，worker 卡死时可能不可用。
 
 安全限制：
 
@@ -418,6 +420,8 @@ atlisp-mcp --no-auto-install-atlisp
 | `at_command` | 执行 @lisp 命令 | `command` (必填) |
 | `new_document` | 新建空白文档 | — |
 | `bring_to_front` | 切换 CAD 到前台 | — |
+| `send_esc` | 独立通道发送 ESC（解卡/关对话框，worker 卡死也可用） | `platform` (可选) |
+| `send_enter` | 独立通道发送 Enter（确认“确定”/提交命令行） | `platform` (可选) |
 | `install_atlisp` | 安装 @lisp（通常连接后已自动完成） | — |
 | `init_atlisp` | 加载 @lisp 函数库（通常连接后已自动完成） | — |
 | `get_system_status` | 获取系统诊断信息 | — |

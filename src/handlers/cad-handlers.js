@@ -9,6 +9,7 @@ import {
     ensureAtlispReady, installAtlispCore, initAtlispLibrary, getAtlispStatus,
 } from '../atlisp-bootstrap.js';
 import { jsonStructured } from './structured-output.js';
+import { sendKeyDirect } from '../direct-input.js';
 
 /**
  * 显式连接工具也走自动安装，但受配置开关控制。
@@ -145,13 +146,27 @@ export const bringToFront = withCadConnection(async () => {
     return mcpError('切换前台失败');
 }, { skipAtlisp: true });
 
-export const sendEsc = withCadConnection(async () => {
-    const result = await cad.sendEsc(true);
-    if (result) {
-        return mcpSuccess('已向 CAD 发送 ESC');
+/**
+ * 独立按键通道：不经过 CAD worker 队列，worker 卡死时仍可发送 ESC。
+ * 详见 src/direct-input.js。
+ */
+export async function sendEsc(platform = null) {
+    const result = await sendKeyDirect('ESC', { platform: platform || '' });
+    if (result.ok) {
+        const where = result.title ? `（${result.title}）` : '';
+        return mcpSuccess(`已通过独立通道向 CAD 发送 ESC${where}`);
     }
-    return mcpError('发送 ESC 失败');
-}, { skipAtlisp: true });
+    return mcpError(`发送 ESC 失败: ${result.error || '未知错误'}`);
+}
+
+export async function sendEnter(platform = null) {
+    const result = await sendKeyDirect('ENTER', { platform: platform || '' });
+    if (result.ok) {
+        const where = result.title ? `（${result.title}）` : '';
+        return mcpSuccess(`已通过独立通道向 CAD 发送 Enter${where}`);
+    }
+    return mcpError(`发送 Enter 失败: ${result.error || '未知错误'}`);
+}
 
 export const installAtlisp = withCadConnection(async () => {
     const status = await installAtlispCore();
