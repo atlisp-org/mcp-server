@@ -300,7 +300,7 @@ export async function readResource(uri) {
     case 'atlisp://dwg/analysis':
       return await getDrawingAnalysis(params);
     case 'atlisp://dwg/frames':
-      // 图框识别：?layer=&minSize=&scales=&tolRatio=&tolLen=&includeInner=&includeUnmatched=&offset=&limit=
+      // 图框识别：?layer=&minSize=&scales=&tolRatio=&tolLen=&includeInner=&includeUnmatched=&includeLines=&offset=&limit=
       return await getFrames(params);
     case 'atlisp://tools/categories':
       return getToolCategories();

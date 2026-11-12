@@ -216,7 +216,7 @@ Server 在初始化时声明以下能力：
 | `atlisp://dwg/block-refs/{blockName}{?offset,limit}` | `atlisp://dwg/block-refs/门?limit=100` |
 | `atlisp://dwg/tbl/{tbl}` | `atlisp://dwg/tbl/layer` |
 | `atlisp://dwg/analysis{?type}` | `atlisp://dwg/analysis?type=detailed` |
-| `atlisp://dwg/frames{?layer,minSize,scales,offset,limit,includeInner,includeUnmatched}` | `atlisp://dwg/frames?layer=PUB_TITLE` |
+| `atlisp://dwg/frames{?layer,minSize,scales,offset,limit,includeInner,includeUnmatched,includeLines}` | `atlisp://dwg/frames?layer=PUB_TITLE` |
 | `atlisp://packages{?name,search}` | `atlisp://packages?search=json` |
 | `atlisp://tools/industries{?name}` | `atlisp://tools/industries?name=建筑` |
 | `atlisp://standards/{standard}` | `atlisp://standards/architectural` |
@@ -885,9 +885,13 @@ curl -X POST http://localhost:8110/config/reload
 ### 调试
 
 ```bash
-DEBUG=true atlisp-mcp                    # 启用调试日志
-DEBUG_FILE=/tmp/atlisp-debug.log atlisp-mcp  # 输出到文件
+DEBUG=true atlisp-mcp                    # 启用调试日志（输出到 stderr）
+DEBUG_FILE=/tmp/atlisp-debug.log atlisp-mcp  # 输出到文件（设置路径即开启文件日志）
+LOG_FILE_ENABLED=true atlisp-mcp         # 用默认临时文件路径开启文件日志
 ```
+
+文件日志默认关闭：`log/error/warn` 只走终端（stderr）与 MCP logging 通知，不再持续写
+临时目录的 `mcp-server-debug.log`。
 
 调试面板：浏览器访问 `http://localhost:8110/debug`
 

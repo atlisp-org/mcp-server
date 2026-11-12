@@ -27,7 +27,15 @@ function rotateLog() {
     } catch (e) { console.error('log rotate error:', e.message); }
 }
 
+function fileLogEnabled() {
+    // config.fileLogEnabled 由 config.js 统一解析（默认 false）；未定义时兼容
+    // 旧配置/测试 mock——只有显式给出 debugFile 才视为要写文件。
+    if (config.fileLogEnabled !== undefined) return Boolean(config.fileLogEnabled);
+    return Boolean(config.debugFile);
+}
+
 function getStream() {
+    if (!fileLogEnabled()) return null;
     if (!stream) {
         rotateLog();
         stream = fs.createWriteStream(DEBUG_FILE, { flags: 'a' });
@@ -56,8 +64,14 @@ function formatMessage(level, message, meta = {}) {
     return JSON.stringify(entry);
 }
 
+function writeLine(level, message, meta) {
+    const target = getStream();
+    if (!target) return;
+    target.write(formatMessage(level, message, meta) + '\n');
+}
+
 export function log(message, meta = {}) {
-    getStream().write(formatMessage('INFO', message, meta) + '\n');
+    writeLine('INFO', message, meta);
     notify('info', message);
     if (config.debug) {
         // 必须走 stderr：stdio 传输模式下 stdout 是 JSON-RPC 协议通道，
@@ -67,7 +81,7 @@ export function log(message, meta = {}) {
 }
 
 export function error(message, meta = {}) {
-    getStream().write(formatMessage('ERROR', message, meta) + '\n');
+    writeLine('ERROR', message, meta);
     notify('error', message);
     notifyError(message, meta);
     // ERROR 始终输出到终端（stderr），与 debug 开关无关；stdio 模式下 stderr 不污染协议通道
@@ -75,7 +89,7 @@ export function error(message, meta = {}) {
 }
 
 export function warn(message, meta = {}) {
-    getStream().write(formatMessage('WARN', message, meta) + '\n');
+    writeLine('WARN', message, meta);
     notify('warning', message);
     // WARN 始终输出到终端（stderr），与 debug 开关无关
     console.warn(`[WARN] ${message}`, meta);
@@ -83,7 +97,7 @@ export function warn(message, meta = {}) {
 
 export function debug(message, meta = {}) {
     if (config.debug) {
-        getStream().write(formatMessage('DEBUG', message, meta) + '\n');
+        writeLine('DEBUG', message, meta);
     }
 }
 

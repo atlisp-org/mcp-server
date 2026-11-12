@@ -5,6 +5,7 @@ const mockSendCommand = vi.fn();
 const mockConnect = vi.fn();
 const mockOpenDoc = vi.fn();
 const mockSaveDoc = vi.fn();
+const mockReadImageBase64 = vi.fn();
 
 const mockCad = {
   connected: false,
@@ -13,6 +14,7 @@ const mockCad = {
   sendCommand: mockSendCommand,
   openDoc: mockOpenDoc,
   saveDoc: mockSaveDoc,
+  readImageBase64: mockReadImageBase64,
 };
 
 vi.mock('../src/cad.js', () => ({
@@ -32,6 +34,7 @@ const {
   openDwg,
   saveDwg,
   exportPdf,
+  exportBmp,
   closeDwg,
 } = await import('../src/handlers/file-handlers.js');
 
@@ -125,6 +128,138 @@ describe('file-handlers', () => {
       mockSendCommandWithResult.mockResolvedValue('"FAILED"');
       const result = await exportPdf('C:\\output.pdf');
       expect(result.isError).toBe(true);
+    });
+  });
+
+  describe('exportBmp', () => {
+    it('returns error when CAD not connected', async () => {
+      mockConnect.mockResolvedValue(false);
+      const result = await exportBmp('C:\\output.bmp');
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('未连接');
+    });
+
+    it('falls back to text-only when returnBase64=false', async () => {
+      mockCad.connected = true;
+      mockSendCommand.mockResolvedValue(true);
+      const result = await exportBmp('C:\\output.bmp', false);
+      expect(mockSendCommand).toHaveBeenCalledWith(expect.stringContaining('_.SAVEIMG'));
+      expect(mockReadImageBase64).not.toHaveBeenCalled();
+      expect(result.content).toHaveLength(1);
+      expect(result.content[0].text).toContain('已导出 BMP');
+      expect(result.structuredContent).toMatchObject({
+        outputPath: 'C:\\output.bmp',
+        embedded: false,
+      });
+      expect(result.isError).toBeUndefined();
+    });
+
+    it('skips embedding for non-.bmp paths', async () => {
+      mockCad.connected = true;
+      mockSendCommand.mockResolvedValue(true);
+      const result = await exportBmp('C:\\output');
+      expect(mockReadImageBase64).not.toHaveBeenCalled();
+      expect(result.structuredContent.embedded).toBe(false);
+      expect(result.structuredContent.note).toContain('.bmp');
+    });
+
+    it('uses a CAD-side temp file when outputPath is omitted', async () => {
+      mockCad.connected = true;
+      mockSendCommand.mockResolvedValue(true);
+      mockReadImageBase64.mockResolvedValue({
+        base64: 'iVBORw0KGgo=',
+        mimeType: 'image/png',
+        size: 10,
+        sourceSize: 20,
+        converted: true,
+      });
+
+      const result = await exportBmp();
+
+      expect(result.structuredContent.outputPath).toMatch(/atlisp-screenshot-\d+\.bmp$/);
+      expect(result.structuredContent.persisted).toBe(false);
+      expect(mockReadImageBase64).toHaveBeenCalledWith(
+        result.structuredContent.outputPath,
+        { deleteAfterRead: true },
+      );
+      expect(result.content.find((c) => c.type === 'image')).toBeTruthy();
+    });
+
+    it('keeps the auto temp file when returnBase64=false', async () => {
+      mockCad.connected = true;
+      mockSendCommand.mockResolvedValue(true);
+      const result = await exportBmp(null, false);
+      expect(result.structuredContent.persisted).toBe(true);
+      expect(mockReadImageBase64).not.toHaveBeenCalled();
+      expect(result.content[0].text).toMatch(/atlisp-screenshot-\d+\.bmp/);
+    });
+
+    it('embeds the screenshot as an image content block', async () => {
+      mockCad.connected = true;
+      mockSendCommand.mockResolvedValue(true);
+      mockReadImageBase64.mockResolvedValue({
+        base64: 'iVBORw0KGgo=',
+        mimeType: 'image/png',
+        size: 1234,
+        sourceSize: 6553600,
+        converted: true,
+      });
+
+      const result = await exportBmp('C:\\output.bmp');
+
+      expect(mockSendCommand).toHaveBeenCalledWith(
+        '(command "_.SAVEIMG" "C:\\\\output.bmp" "b")\n',
+      );
+      expect(mockReadImageBase64).toHaveBeenCalledWith('C:\\output.bmp', { deleteAfterRead: false });
+      const image = result.content.find((c) => c.type === 'image');
+      expect(image).toEqual({ type: 'image', data: 'iVBORw0KGgo=', mimeType: 'image/png' });
+      expect(result.structuredContent).toMatchObject({
+        outputPath: 'C:\\output.bmp',
+        embedded: true,
+        mimeType: 'image/png',
+        size: 1234,
+        bmpSize: 6553600,
+      });
+      expect(result.isError).toBeUndefined();
+    });
+
+    it('keeps the export result when reading the image fails', async () => {
+      mockCad.connected = true;
+      mockSendCommand.mockResolvedValue(true);
+      mockReadImageBase64.mockRejectedValue(
+        Object.assign(new Error('ENOENT: no such file or directory'), { code: 'ENOENT' }),
+      );
+
+      const result = await exportBmp('C:\\output.bmp');
+
+      expect(result.isError).toBeUndefined();
+      expect(result.content).toHaveLength(1);
+      expect(result.content[0].text).toContain('图片未内嵌');
+      expect(result.content[0].text).toContain('不支持 SAVEIMG');
+      expect(result.structuredContent).toMatchObject({ embedded: false });
+      expect(result.structuredContent.note).toContain('ENOENT');
+    });
+
+    it('does not retry when the image exceeds the transfer limit', async () => {
+      mockCad.connected = true;
+      mockSendCommand.mockResolvedValue(true);
+      const err = Object.assign(new Error('超过单次回传上限'), { code: 'FILE_TOO_LARGE' });
+      mockReadImageBase64.mockRejectedValue(err);
+
+      const result = await exportBmp('C:\\output.bmp');
+
+      expect(mockReadImageBase64).toHaveBeenCalledTimes(1);
+      expect(result.structuredContent.embedded).toBe(false);
+      expect(result.structuredContent.note).toContain('上限');
+    });
+
+    it('returns an error when SAVEIMG fails', async () => {
+      mockCad.connected = true;
+      mockSendCommand.mockRejectedValue(new Error('命令被取消'));
+      const result = await exportBmp('C:\\output.bmp');
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('命令被取消');
+      expect(mockReadImageBase64).not.toHaveBeenCalled();
     });
   });
 

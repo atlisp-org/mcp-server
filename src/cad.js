@@ -361,6 +361,34 @@ class CadConnection {
     }
   }
 
+  /**
+   * 读取 CAD 所在机器上的图片并返回 base64（BMP 会在 worker 内转成 PNG）。
+   * 由 worker 的 fs 直接读取，不经过 CAD COM，因此不受命令队列/停滞影响。
+   * @param {string} filePath
+   * @param {{deleteAfterRead?: boolean}} [options] 自动临时文件用：读成功后删除
+   * @returns {Promise<{ base64: string, mimeType: string, size: number, sourceSize: number, converted: boolean }>}
+   */
+  async readImageBase64(filePath, options = {}) {
+    if (!this.connected) throw new Error(t('cad.notConnected'));
+    const result = await this._sendMessage({
+      type: 'readImageBase64',
+      filePath,
+      deleteAfterRead: options.deleteAfterRead === true,
+    });
+    if (!result || !result.success) {
+      const err = new Error((result && result.error) || '读取图片失败');
+      err.code = (result && result.code) || 'READ_IMAGE_FAILED';
+      throw err;
+    }
+    return {
+      base64: result.base64,
+      mimeType: result.mimeType || 'image/png',
+      size: result.size || 0,
+      sourceSize: result.sourceSize || 0,
+      converted: !!result.converted,
+    };
+  }
+
   async bringToFront() {
     if (!this.connected) throw new Error(t('cad.notConnected'));
     try {
@@ -1099,6 +1127,7 @@ export function resolveCadConnection() {
  *   connect(platform?: string|null, options?: { moniker?: string, key?: string, forceLaunch?: boolean }): Promise<boolean>,
  *   sendCommand(code: string): Promise<boolean>,
  *   sendCommandWithResult(code: string, encoding?: string|null, raw?: boolean, timeoutMs?: number|null, trusted?: boolean): Promise<string|{text:string,rawBase64:string}>,
+ *   readImageBase64(filePath: string, options?: {deleteAfterRead?: boolean}): Promise<{base64:string,mimeType:string,size:number,sourceSize:number,converted:boolean}>,
  *   getVersion(): string|null,
  *   getPlatform(): string|null,
  *   getConnectionId(): string|null,
@@ -1147,6 +1176,7 @@ export const cad = {
   async newDoc() { return _resolveConn().newDoc(); },
   async openDoc(filePath) { return _resolveConn().openDoc(filePath); },
   async saveDoc(filePath = null) { return _resolveConn().saveDoc(filePath); },
+  async readImageBase64(filePath, options) { return _resolveConn().readImageBase64(filePath, options); },
   async bringToFront() { return _resolveConn().bringToFront(); },
   async sendEsc(front = true) { return _resolveConn().sendEsc(front); },
   async getActiveDocInfo() { return _resolveConn().getActiveDocInfo(); },

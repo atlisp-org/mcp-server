@@ -58,6 +58,7 @@ beforeEach(() => {
   logger.closeLog();
   config.debug = false;
   config.requestLogEnabled = false;
+  config.fileLogEnabled = undefined;
   fs.rmSync(DEBUG_FILE, { force: true });
   fs.rmSync(`${DEBUG_FILE}.1`, { force: true });
 });
@@ -68,6 +69,15 @@ afterEach(() => {
 });
 
 describe('log / error / warn', () => {
+  it('fileLogEnabled=false 时不创建也不写调试日志文件', async () => {
+    config.fileLogEnabled = false;
+    logger.log('no-file');
+    logger.error('no-file');
+    logger.warn('no-file');
+    await flush();
+    expect(fs.existsSync(DEBUG_FILE)).toBe(false);
+  });
+
   it('写入 JSON 行，包含 level/message/meta/pid/hostname', async () => {
     logger.log('hello', { method: 'GET' });
     logger.error('bad', { code: 500 });

@@ -8,6 +8,7 @@ import { fileURLToPath } from 'url';
 import { validateLispCodeWorker, checkParens } from './lisp-security.js';
 import config from './config.js';
 import { enableConsoleTimestamp } from './console-timestamp.js';
+import { bmpToPng } from './bmp-to-png.js';
 
 // 运行时日志每行带时间（stdout 协议通道走 process.stdout.write，不受影响）
 enableConsoleTimestamp();
@@ -530,6 +531,13 @@ const QUEUE_TIMEOUT = 30000; // 单个请求默认超时时间 30 秒（可由 m
 // 队列条数没有上限就会一直涨（每条都持有完整 LISP 文本），直到把 4GB 堆撑爆。
 const QUEUE_MAX = Math.max(1, config.workerQueueMax || 200);
 
+// readImageBase64 的两道上限：
+// - 原始文件：允许 4K 视口的未压缩 BMP（约 24MB），再大直接拒绝，避免 worker 读爆内存；
+// - 回传 base64：cad.js 的 MAX_BUFFER_SIZE 是 8MB/单条响应，超出会把所有在途请求一起失败，
+//   所以压到 7MB 留 JSON 包装余量。BMP 会先转 PNG（通常几百 KB）再判断。
+const READ_FILE_MAX_BYTES = 64 * 1024 * 1024;
+const READ_RESPONSE_MAX_BYTES = 7 * 1024 * 1024;
+
 process.stdin.on('data', (data) => {
   stdinBuffer += data;
   const lines = stdinBuffer.split('\n');
@@ -1045,6 +1053,63 @@ const MESSAGE_HANDLERS = {
         else resolve(r);
       });
     });
+  },
+
+  /**
+   * 读取 CAD 所在机器上的图片文件并回传 base64。
+   *
+   * 存在的意义：Linux 上的主进程读不到 Windows CAD 机器上的文件，而 export_bmp
+   * 的产物（BMP）恰好落在那一侧。读到 BMP 时先转 PNG：未压缩 BMP 的 base64
+   * 会撞上主进程 8MB 的单条响应上限，客户端也普遍不支持 image/bmp。
+   * 纯 fs 操作，不经过 CAD COM。
+   */
+  async readImageBase64(msg) {
+    const filePath = msg && msg.filePath;
+    if (typeof filePath !== 'string' || !filePath.trim()) {
+      return { success: false, error: 'filePath 必填', code: 'INVALID_ARGS' };
+    }
+    try {
+      const stat = fs.statSync(filePath);
+      if (!stat.isFile()) {
+        return { success: false, error: `不是普通文件: ${filePath}`, code: 'ENOTFILE' };
+      }
+      if (stat.size > READ_FILE_MAX_BYTES) {
+        return {
+          success: false,
+          error: `文件 ${stat.size} 字节，超过读取上限 ${READ_FILE_MAX_BYTES} 字节`,
+          code: 'FILE_TOO_LARGE',
+          size: stat.size,
+        };
+      }
+
+      const raw = fs.readFileSync(filePath);
+      const converted = /\.bmp$/i.test(filePath) ? bmpToPng(raw) : null;
+      const data = converted ? converted.png : raw;
+      const mimeType = converted ? 'image/png' : 'image/bmp';
+      const base64 = data.toString('base64');
+
+      if (base64.length > READ_RESPONSE_MAX_BYTES) {
+        return {
+          success: false,
+          error: `图片转 base64 后 ${base64.length} 字节，超过单次回传上限 ${READ_RESPONSE_MAX_BYTES} 字节（文件已保存在 ${filePath}）`,
+          code: 'FILE_TOO_LARGE',
+          size: stat.size,
+        };
+      }
+      if (msg.deleteAfterRead === true) {
+        try { fs.unlinkSync(filePath); } catch { /* 删不掉不影响已读到的内容 */ }
+      }
+      return {
+        success: true,
+        base64,
+        mimeType,
+        size: data.length,
+        sourceSize: raw.length,
+        converted: !!converted,
+      };
+    } catch (e) {
+      return { success: false, error: e.message, code: e.code || 'READ_FILE_FAILED' };
+    }
   },
 
   async bringToFront(msg) {

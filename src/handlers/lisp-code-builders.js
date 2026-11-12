@@ -67,15 +67,17 @@ const lispList = (arr) => `(${arr.join(' ')})`;
  * （实测目标 CAD 会话可能未加载 @lisp lib，`require`、`string:parse-by-lst` 等会直接报错）。
  * 两条路径语义一致（match-all/fields 同规则，三处标准表同源，见单测守卫）。
  *
- * 识别有**三条通道**（属性块优先，因为图签属性比几何推测权威）：
- *  - 几何通道（source="polyline"）：闭合 4 顶点矩形多段线；
+ * 识别有**四条通道**（属性块优先，因为图签属性比几何推测权威）：
+ *  - 几何通道（source="polyline"）：闭合矩形多段线（4 顶点按对角线等长；>4 顶点要求顶点落在包围盒四边）；
  *  - 属性块通道（source="attr-block"）：`INSERT` 中 `vla-get-HasAttributes` 为真的参照，
  *    bbox 用 vla-getboundingbox（失败时 lib 路径回退 frame:ref-box），
  *    比例优先从属性 `比例/出图比例/SCALE` 取（解析出分母），
  *    图幅优先几何匹配、退化时按块名关键词（A0~A4）兜底。
- *  - 非属性块通道（source="block"，仅 lib 路径）：无属性 INSERT，按块名去重后用
- *    `frame:ref-box` 包围盒 + `frame:match-all` 判定，准入要求短边 >= 2000 或块内含图签文字
- *    （`frame:title-block-p`），防尺寸偶然命中。
+ *  - 非属性块通道（source="block"）：无属性 INSERT（普通块/XREF），按块名去重后用
+ *    包围盒 + `frame:match-all` 判定，准入要求短边 >= 2000（lib 可用时额外用块内图签文字
+ *    `frame:title-block-p` 放宽准入），防尺寸偶然命中。
+ *  - 直线通道（source="line"）：4 条 LINE 拼成的轴对齐矩形（图框被炸开后的形态）；水平线按
+ *    x 跨度分组配对 + 竖直线索引校验。全图 LINE 超过 `@fr:max-lines` 时跳过并回传 lineSkipped。
  * 同一位置多者都命中时保留属性块那条，几何那条丢弃（见 @fr:covered）。
  *
  * 识别流程：
@@ -107,6 +109,7 @@ const lispList = (arr) => `(${arr.join(' ')})`;
  * @param {number} [options.limit=0] frames 每页条数，0 = 不分页
  * @param {boolean} [options.includeInner=false] true 则保留内框并标 inner=true
  * @param {boolean} [options.includeUnmatched=true] true 则返回配不上标准表的候选
+ * @param {boolean} [options.includeLines=true] true 则启用直线通道（4 条 LINE 拼成的轴对齐矩形）
  */
 export function buildFramesCode(options = {}) {
   const layers = parseLayerList(options.layer);
@@ -118,8 +121,11 @@ export function buildFramesCode(options = {}) {
   const scales = parseScaleList(options.scales);
   const includeInner = options.includeInner === true || options.includeInner === 'true';
   const includeUnmatched = options.includeUnmatched !== false && options.includeUnmatched !== 'false';
+  // 直线通道默认开启：图框被炸开后只剩 4 条 LINE，前三条通道都看不见。
+  // 大图上的 LINE 可能上万条，通道内部有 @fr:max-lines 上限，超限跳过并回传 lineSkipped。
+  const includeLines = options.includeLines !== false && options.includeLines !== 'false';
 
-  // 图层过滤片段被两个通道共用（几何：多段线；属性块：INSERT）。
+  // 图层过滤片段被三个通道共用（几何：多段线；属性/普通块：INSERT；直线：LINE）。
   // 多图层用 (-4 . "<OR") 组合，而不是 (cons 8 "A,B")：图层名里的逗号/通配符会被 ssget
   // 当模式字符解释，逐个 (cons 8 name) 更不容易误伤。
   const layerFilter = [];
@@ -132,6 +138,7 @@ export function buildFramesCode(options = {}) {
   }
   const polyFilter = `(list ${['(cons 0 "LWPOLYLINE,POLYLINE")', ...layerFilter].join(' ')})`;
   const insFilter = `(list ${['(cons 0 "INSERT")', ...layerFilter].join(' ')})`;
+  const lineFilter = `(list ${['(cons 0 "LINE")', ...layerFilter].join(' ')})`;
   // 非属性块通道第二遍按命中块名精查（块名放运行时变量 @fr:bn）
   const insNameFilter = `(list ${['(cons 0 "INSERT")', '(cons 2 @fr:bn)', ...layerFilter].join(' ')})`;
 
@@ -146,6 +153,94 @@ export function buildFramesCode(options = {}) {
     (setq @fr:unmatched (reverse @fr:cut))))`
     : '(setq @fr:unmatched nil)';
 
+  // 直线通道（source="line"）：图框被炸开成 4 条 LINE 时，前三个通道都看不见。
+  // 性能/噪声控制：单次扫描全部 LINE（可带图层过滤），水平线按 x 跨度分组后组内配对，
+  // 竖直线用 assoc 索引校验；超过 @fr:max-lines 条直接跳过并回传 lineSkipped。
+  const lineChannel = includeLines
+    ? `;; ---- 1d) 直线通道：4 条 LINE 拼成的轴对齐矩形（图框被炸开后的常见形态） ----
+;; 坐标按 0.01 量化后做键（容忍 0.01 以内的浮点/捕捉误差）；水平线按 x 跨度分组，
+;; 组内上下边配对，再用竖直线索引校验两腰。所有图元只 entget 一次，避免大图 O(n²)。
+(defun @ln:q (v / n)
+  (setq n (* v 100.0))
+  (fix (if (>= n 0.0) (+ n 0.5) (- n 0.5))))
+(defun @ln:pair (grp / one two w h alts kx1 kx2 ky1 ky2)
+  (if (<= (length grp) @fr:max-span)
+    (progn
+      (setq one grp)
+      (while one
+        (setq two (cdr one))
+        (while two
+          (setq w (abs (- (cadr (car one)) (car (car one))))
+                h (abs (- (caddr (car two)) (caddr (car one)))))
+          (if (and (> w 0) (> h 0) (>= (min w h) @fr:min-size))
+            (progn
+              (setq alts (@fr:match-all w h)
+                    ky1 (itoa (@ln:q (caddr (car one))))
+                    ky2 (itoa (@ln:q (caddr (car two))))
+                    kx1 (strcat (itoa (@ln:q (car (car one)))) "|" ky1 "|" ky2)
+                    kx2 (strcat (itoa (@ln:q (cadr (car one)))) "|" ky1 "|" ky2))
+              (if (and alts (assoc kx1 @ln:v) (assoc kx2 @ln:v))
+                (setq @fr:cands
+                      (cons (list (nth 3 (car one)) (nth 4 (car one))
+                                  (car (car one)) (caddr (car one))
+                                  (cadr (car one)) (caddr (car two))
+                                  w h
+                                  (nth 0 (car alts)) (nth 1 (car alts)) (nth 2 (car alts))
+                                  nil (length @fr:cands)
+                                  "line" nil nil nil (cdr alts))
+                            @fr:cands)))))
+          (setq two (cdr two)))
+        (setq one (cdr one))))
+    nil))
+(setq @fr:line-skipped nil)
+(setq @ln:ss (ssget "_X" ${lineFilter}))
+(if @ln:ss
+  (progn
+    (setq @ln:cnt (sslength @ln:ss) @ln:i 0 @ln:h nil @ln:v nil)
+    (if (> @ln:cnt @fr:max-lines)
+        (setq @fr:line-skipped 1)
+      (progn
+        (while (< @ln:i @ln:cnt)
+          (setq @ln:ent (ssname @ln:ss @ln:i) @ln:ed (entget @ln:ent)
+                @ln:p1 (cdr (assoc 10 @ln:ed)) @ln:p2 (cdr (assoc 11 @ln:ed)))
+          (if (and @ln:p1 @ln:p2)
+            (progn
+              (setq @ln:x1 (car @ln:p1) @ln:y1 (cadr @ln:p1)
+                    @ln:x2 (car @ln:p2) @ln:y2 (cadr @ln:p2))
+              (cond
+                ;; 水平边：记录 (xa xb y handle layer)，组内按 y 排序
+                ((equal @ln:y1 @ln:y2 0.01)
+                 (setq @ln:xa (min @ln:x1 @ln:x2) @ln:xb (max @ln:x1 @ln:x2))
+                 (if (> (- @ln:xb @ln:xa) 0)
+                   (setq @ln:h (cons (list @ln:xa @ln:xb @ln:y1
+                                           (cdr (assoc 5 @ln:ed)) (cdr (assoc 8 @ln:ed)))
+                                     @ln:h))))
+                ;; 竖直边：x|y1|y2 索引（assoc 查找）
+                ((equal @ln:x1 @ln:x2 0.01)
+                 (setq @ln:ya (min @ln:y1 @ln:y2) @ln:yb (max @ln:y1 @ln:y2))
+                 (if (> (- @ln:yb @ln:ya) 0)
+                   (setq @ln:v (cons (cons (strcat (itoa (@ln:q @ln:x1)) "|"
+                                                   (itoa (@ln:q @ln:ya)) "|"
+                                                   (itoa (@ln:q @ln:yb))) 1)
+                                     @ln:v)))))))
+          (setq @ln:i (1+ @ln:i)))
+        ;; 按 x 跨度排序（数值比较，避免对字符串用 <）：同跨度的上下边相邻；
+        ;; 全序比较器防止 vl-sort 丢元素。
+        (setq @ln:h (vl-sort @ln:h '(lambda (a b)
+          (cond ((< (car a) (car b)) 1) ((> (car a) (car b)) nil)
+                ((< (cadr a) (cadr b)) 1) ((> (cadr a) (cadr b)) nil)
+                ((< (caddr a) (caddr b)) 1) ((> (caddr a) (caddr b)) nil)
+                (t nil)))))
+        (setq @ln:grp nil)
+        (foreach @ln:rec @ln:h
+          (if (and @ln:grp
+                   (equal (car @ln:rec) (car (car @ln:grp)) 0.01)
+                   (equal (cadr @ln:rec) (cadr (car @ln:grp)) 0.01))
+              (setq @ln:grp (cons @ln:rec @ln:grp))
+            (progn (@ln:pair (reverse @ln:grp)) (setq @ln:grp (list @ln:rec)))))
+        (@ln:pair (reverse @ln:grp))))))`
+    : '(setq @fr:line-skipped nil)';
+
   return `(progn
 (vl-load-com)
 ;; 图框标准表（冻结）：与 packages/at-plot/frame-recognition.lsp、lib 侧 frame: 命名空间同源
@@ -158,6 +253,13 @@ export function buildFramesCode(options = {}) {
 (setq @fr:min-size ${minSize})
 (setq @fr:offset ${offset} @fr:limit ${limit})
 (setq @fr:inner ${includeInner ? '1' : 'nil'} @fr:max-unmatched ${FRAME_STANDARDS.maxUnmatched})
+(setq @fr:max-lines 20000)
+;; 同 x 跨度水平线条数上限：真实图框只有上下两条，组内两两配对是 O(k²)；
+;; 超过 200 条说明是同跨度的表格线/构造线，直接跳过该组（防止 k²×竖线查找拖死大图）。
+(setq @fr:max-span 200)
+;; >4 顶点的矩形判定上限：带多余共线点的图框通常只有几个到十几个顶点；
+;; 超过 64 个顶点的闭合多段线（边界/填充轮廓）按非图框处理，避免逐点取参拖慢大图。
+(setq @fr:max-box-pts 64)
 ;; 属性块字段别名表：回落路径必须内联（缺失 lib 时不能调 frame:aliases）
 (setq @fr:aliases ${frameAliasesLisp()})
 
@@ -205,17 +307,9 @@ export function buildFramesCode(options = {}) {
 ;; 注意变量名是 @fr:vpts：AutoLISP 里同一符号如果既绑定了列表值、又被当函数名调用，
 ;; 运行时会直接报「语法错误」（实测 (setq @fr:pts (list ...)) 之后再 (@fr:pts ...) 即触发），
 ;; 所以顶点列表变量与函数 @fr:pts 必须用不同符号。
-(defun @fr:pts (ent ed / r p k)
-  (setq r nil)
-  (foreach g ed (if (= 10 (car g)) (setq r (cons (cdr g) r))))
-  (setq r (reverse r))
-  (if (= 4 (length r)) r
-    (progn
-      (setq r nil k 0)
-      (while (< k 4)
-        (setq p (vl-catch-all-apply 'vlax-curve-getPointAtParam (list ent k)))
-        (if (vl-catch-all-error-p p) (setq r nil k 99) (setq r (cons p r) k (1+ k))))
-      (if (= 4 (length r)) (reverse r) nil))))
+(defun @fr:pts (ent ed / r)
+  (setq r (@fr:allpts ent ed 4))
+  (if (= 4 (length r)) r nil))
 
 ;; 矩形判定：4 顶点 + 两对角线等长（容差 0.001×对角线），与 at-plot @plot:framep 同思路。
 (defun @fr:rect (pts / d02 d13)
@@ -223,6 +317,50 @@ export function buildFramesCode(options = {}) {
     (progn
       (setq d02 (distance (nth 0 pts) (nth 2 pts)) d13 (distance (nth 1 pts) (nth 3 pts)))
       (and (> d02 0) (equal d02 d13 (* 0.001 d02))))))
+
+;; 全部顶点坐标（>4 顶点矩形：边框被炸开/分成多段，或顶点带多余共线点时常见）。
+;; LWPOLYLINE 直接取 entget 的 10 组码；旧式 POLYLINE 顶点是独立实体，按曲线参数逐点取。
+(defun @fr:allpts (ent ed n / r p k)
+  (setq r nil)
+  (foreach g ed (if (= 10 (car g)) (setq r (cons (cdr g) r))))
+  (setq r (reverse r))
+  (if (= n (length r)) r
+    (progn
+      (setq r nil k 0)
+      (while (< k n)
+        (setq p (vl-catch-all-apply 'vlax-curve-getPointAtParam (list ent k)))
+        (if (vl-catch-all-error-p p) (setq r nil k 999999)
+          (setq r (cons p r) k (1+ k))))
+      (if (= n (length r)) (reverse r) nil))))
+
+;; 轴对齐矩形（顶点数 > 4）：所有顶点都落在包围盒四边上、四边都有顶点，
+;; 且多段线面积 ≈ 包围盒面积（挡住沿边框来回折返的退化图形）。
+;; 四个边标志用独立 if 判断（角点同时属于两条边，不能用 cond 互斥）。
+(defun @fr:rectbox (ent pts bb / tol x y on lb rb bt tp ok o a ar)
+  (setq tol (max 1e-6 (* 1e-6 (max (- (caddr bb) (car bb)) (- (cadddr bb) (cadr bb)))))
+        ok 1 lb nil rb nil bt nil tp nil)
+  (foreach p pts
+    (setq x (car p) y (cadr p) on nil)
+    (if (and (equal x (car bb) tol) (>= y (- (cadr bb) tol)) (<= y (+ (cadddr bb) tol)))
+        (setq lb 1 on 1))
+    (if (and (equal x (caddr bb) tol) (>= y (- (cadr bb) tol)) (<= y (+ (cadddr bb) tol)))
+        (setq rb 1 on 1))
+    (if (and (equal y (cadr bb) tol) (>= x (- (car bb) tol)) (<= x (+ (caddr bb) tol)))
+        (setq bt 1 on 1))
+    (if (and (equal y (cadddr bb) tol) (>= x (- (car bb) tol)) (<= x (+ (caddr bb) tol)))
+        (setq tp 1 on 1))
+    (if (null on) (setq ok nil)))
+  (if (and ok lb rb bt tp)
+    (progn
+      (setq o (vl-catch-all-apply 'vlax-ename->vla-object (list ent)))
+      (if (vl-catch-all-error-p o) 1
+        (progn
+          (setq a (vl-catch-all-apply 'vla-get-Area (list o)))
+          (if (vl-catch-all-error-p a) 1
+            (progn
+              (setq ar (* (- (caddr bb) (car bb)) (- (cadddr bb) (cadr bb))))
+              (and (> ar 0) (equal a ar (* 0.01 ar))))))))
+    nil))
 
 ;; 图幅解读：返回**全部**几何一致解读 (paperSize elongation scale)，按图幅面积降序（大图/小比例在前）。
 ;; 同一矩形可有多种解读（实测 1:100 的 A1 与 1:200 的 A3 是同一个矩形，84100x59400 vs 84000x59400
@@ -371,8 +509,11 @@ export function buildFramesCode(options = {}) {
 
 ;; frame:title-block-p 封装：块内是否含图签类文字（有限公司/工程名称/图名/图号…）
 (defun @fr:title-p (ent / r)
-  (setq r (vl-catch-all-apply 'frame:title-block-p (list ent nil)))
-  (if (vl-catch-all-error-p r) nil r))
+  (if @fr:lib
+      (progn
+        (setq r (vl-catch-all-apply 'frame:title-block-p (list ent nil)))
+        (if (vl-catch-all-error-p r) nil r))
+    nil))
 
 ;; 图框四点（bbox 角点）范围内取散文字，按「键→值同排配对」转语义字段。
 ;; frame:title-fields 返回 ((键文本 值文本 值点) ...)：键文本按别名表归一化
@@ -457,7 +598,7 @@ export function buildFramesCode(options = {}) {
     (list "ratio" (/ (max (nth 6 rec) (nth 7 rec)) (float (min (nth 6 rec) (nth 7 rec)))))
     (list "source" (nth 13 rec)) (list "blockName" (nth 14 rec))))
 
-;; ---- 1a) 几何通道：闭合 4 顶点矩形多段线 ----
+;; ---- 1a) 几何通道：闭合矩形多段线（4 顶点旋转矩形；>4 顶点轴对齐矩形） ----
 (setq @fr:cands nil)
 (setq @fr:ss (ssget "_X" ${polyFilter})
       @fr:cnt (if @fr:ss (sslength @fr:ss) 0) @fr:i 0)
@@ -465,10 +606,15 @@ export function buildFramesCode(options = {}) {
   (setq @fr:ent (ssname @fr:ss @fr:i) @fr:ed (entget @fr:ent))
   (setq @fr:f70 (cdr (assoc 70 @fr:ed)))
   (if (null @fr:f70) (setq @fr:f70 0))
-  (if (and (= 1 (logand 1 @fr:f70)) (= 4 (@fr:vcount @fr:ent @fr:ed)))
+  (setq @fr:nv (@fr:vcount @fr:ent @fr:ed))
+  (if (and (= 1 (logand 1 @fr:f70)) (>= @fr:nv 4))
     (progn
-      (setq @fr:bb (@fr:bbox @fr:ent) @fr:vpts (@fr:pts @fr:ent @fr:ed))
-      (if (and @fr:bb @fr:vpts (@fr:rect @fr:vpts))
+      (setq @fr:bb (@fr:bbox @fr:ent))
+      (setq @fr:vpts (if (and @fr:bb (or (= @fr:nv 4) (<= @fr:nv @fr:max-box-pts)))
+                         (@fr:allpts @fr:ent @fr:ed @fr:nv) nil))
+      (if (and @fr:bb @fr:vpts
+               (or (and (= 4 @fr:nv) (@fr:rect @fr:vpts))
+                   (and (> @fr:nv 4) (@fr:rectbox @fr:ent @fr:vpts @fr:bb))))
         (progn
           (setq @fr:w (abs (- (caddr @fr:bb) (car @fr:bb))) @fr:h (abs (- (cadddr @fr:bb) (cadr @fr:bb))))
           (if (and (> @fr:w 0) (> @fr:h 0) (>= (min @fr:w @fr:h) @fr:min-size))
@@ -522,15 +668,14 @@ export function buildFramesCode(options = {}) {
                                      @fr:cands)))))))
       (setq @fr:i (1+ @fr:i)))))
 
-;; ---- 1c) 非属性块通道（仅 lib 可用）：图框画成无属性块的情况 ----
+;; ---- 1c) 非属性块通道：图框画成无属性块 / 普通块 / XREF 的情况 ----
 ;; 与 at-plot 同思路两遍扫：第一遍按**块名**只判定一次（包围盒 + 标准表匹配，同 frame:ref-p 语义），
 ;; 命中的块名第二遍再逐参照记录——块参照可能几千个而唯一块名只有几十个，逐参照重算是把 CAD 拖死的主因。
-;; 准入（防尺寸偶然命中的符号块）：短边 >= 2000 或块内含图签文字（frame:title-block-p），
-;; 与 at-plot 的 (or size>=2000 attributes title-block-p) 对齐（本通道定义即无属性）。
+;; 准入（防尺寸偶然命中的符号块）：短边 >= 2000，或块内含图签文字（@fr:title-p，仅 lib 可用时有效）。
+;; 自包含：无 lib 时用 vla-getboundingbox + 内联 match-all；只有 bbox 取不到才回退 frame:ref-box。
 ;; 几何配不上标准表的无属性块不进 unmatched（匹配失败即不录，避免噪声；
 ;; 属性块通道的 unmatched 兜底不受影响）。
-(if @fr:lib
-  (progn
+(progn
     (setq @fr:ss (ssget "_X" ${insFilter})
           @fr:seen nil @fr:hits nil)
     (if @fr:ss
@@ -575,7 +720,9 @@ export function buildFramesCode(options = {}) {
                                             "block" @fr:bn nil nil
                                             (cdr @fr:alts))
                                       @fr:cands)))))
-                  (setq @fr:j (1+ @fr:j))))))))))
+                  (setq @fr:j (1+ @fr:j)))))))))
+
+${lineChannel}
 
 ;; ---- 2) 图框块优先去重：同位置的几何候选丢弃（属性块/非属性块信息更权威）----
 (setq @fr:abf nil)
@@ -630,6 +777,8 @@ ${unmatchedTail}
         (list "nextOffset" (+ @fr:offset (length @fr:page)))
         ;; 走了哪条路径（1 = lib，nil = 回落自包含），供调用方诊断
         (list "lib" @fr:lib)
+        ;; 直线通道是否因 LINE 超过 @fr:max-lines 被跳过（1 = 跳过，nil = 正常/未启用）
+        (list "lineSkipped" @fr:line-skipped)
         (list "frames" (mapcar '@fr:emit-frame @fr:page))
         (list "unmatched" (mapcar '@fr:emit-unmatched @fr:unmatched)))))`;
 }

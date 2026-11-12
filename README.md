@@ -879,7 +879,7 @@ atlisp-mcp --no-auto-install-atlisp
 | `atlisp://dwg/block-refs/{blockName}{?offset,limit}` | 按块名分页读块参照 |
 | `atlisp://dwg/tbl/{tbl}` | 查询单张符号表 |
 | `atlisp://dwg/analysis{?type}` | 图纸统计 summary/detailed |
-| `atlisp://dwg/frames{?layer,minSize,scales,offset,limit,includeInner,includeUnmatched}` | 图框识别与分页 |
+| `atlisp://dwg/frames{?layer,minSize,scales,offset,limit,includeInner,includeUnmatched,includeLines}` | 图框识别与分页 |
 | `atlisp://tools/industries{?name}` | 按行业推荐工具 |
 | `atlisp://standards/{standard}` | 按 key 读规范（drafting/coding/architectural/…） |
 
@@ -959,7 +959,8 @@ atlisp-mcp --no-auto-install-atlisp
 | `RESOURCE_CACHE_TTL` | `5000` | 资源缓存 TTL (ms) |
 | `FUNCTION_LIB_CACHE_TTL` | `300000` | 函数库缓存 TTL (ms) |
 | `DEBUG` | `false` | 调试模式 |
-| `DEBUG_FILE` | — | 调试日志文件路径 |
+| `DEBUG_FILE` | 临时目录 `mcp-server-debug.log` | 调试日志文件路径；**显式设置该路径会自动开启文件日志** |
+| `LOG_FILE_ENABLED` | `false` | 是否把 log/error/warn 写入调试日志文件（默认关闭，可用 true/1/on 开启；`DEBUG_FILE` 已设置时默认开启） |
 | `FUNCTION_LIB_URL` | `http://s3.atlisp.cn/json/functions.json` | 函数库 URL |
 | `CONFIG_FILE` | `~/.atlisp/atlisp.config.json` | 配置文件路径 |
 | `METRICS_ENABLED` | `true` | 启用 /metrics 端点 |

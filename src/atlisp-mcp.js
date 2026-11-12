@@ -141,7 +141,8 @@ Environment Variables:
   MCP_API_KEY           API key for authentication
   ENABLE_SSE            Enable SSE (true/false, default: true)
   DEBUG                 Enable debug logging (true/false)
-  DEBUG_FILE            Debug log file path
+  DEBUG_FILE            Debug log file path (setting it enables file logging)
+  LOG_FILE_ENABLED      Write log/error/warn to file (default: false)
   METRICS_ENABLED       Enable /metrics endpoint (true/false, default: true)
   SSL_KEY_PATH          SSL key file path
   SSL_CERT_PATH         SSL certificate file path

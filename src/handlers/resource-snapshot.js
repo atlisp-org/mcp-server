@@ -291,10 +291,11 @@ export function normalizeFrameRecord(value) {
   };
 }
 
-// 来源归一：只认 "attr-block"/"block"（lib 路径的非属性块通道），其余（含历史记录缺字段）当 "polyline"
+// 来源归一：attr-block（属性块）/ block（非属性块）/ line（4 条 LINE 拼接的矩形），
+// 其余（含历史记录缺字段）当 polyline（几何通道）。
 function normalizeSource(value) {
   const s = String(value ?? '');
-  return s === 'attr-block' || s === 'block' ? s : 'polyline';
+  return s === 'attr-block' || s === 'block' || s === 'line' ? s : 'polyline';
 }
 
 // tag→value alist（或 fields 的 语义字段→值 alist）→ 普通对象；空 → null
@@ -363,12 +364,12 @@ function payloadToObject(parsed) {
  * @param {unknown} parsed parseLispRecursive 的结果
  * @param {{offset:number, limit:number}} options 生效的 offset/limit（LISP 已切片，这里只回填）
  */
-/** 同一图框可能多通道各报一次；全量响应按 bbox 去重，权威级 attr-block > block > polyline。 */
+/** 同一图框可能多通道各报一次；全量响应按 bbox 去重，权威级 attr-block > block > line > polyline。 */
 function dedupeFrameRecords(frames) {
   const out = [];
   const index = new Map();
-  // 通道权威级：属性块（图签属性）> 非属性块（块包围盒 + 图签文字指纹）> 纯几何推测
-  const rank = (s) => (s === 'attr-block' ? 2 : s === 'block' ? 1 : 0);
+  // 通道权威级：属性块（图签属性）> 非属性块（块包围盒 + 图签文字指纹）> 直线几何 > 多段线几何
+  const rank = (s) => (s === 'attr-block' ? 3 : s === 'block' ? 2 : s === 'line' ? 1 : 0);
 
   for (const f of frames) {
     const key = Array.isArray(f.bbox) ? f.bbox.map((n) => Math.round(Number(n) || 0)).join(',') : `h:${f.handle || ''}`;
@@ -399,12 +400,14 @@ export function normalizeFramesPayload(parsed, options = {}) {
   const frames = full ? dedupeFrameRecords(framesRaw) : framesRaw;
   const total = full ? frames.length : totalRaw;
   // sources 统计**本页** frames 的来源分布（与 frameCount 同口径）；
-  // 属性块/块通道优先，三项之和恒等于 frames.length。
-  const sources = { 'attr-block': 0, block: 0, polyline: 0 };
+  // 属性块/块通道优先，四项之和恒等于 frames.length。
+  const sources = { 'attr-block': 0, block: 0, line: 0, polyline: 0 };
   for (const f of frames) sources[f.source] += 1;
   return {
     // 本次识别走的路径：true = 调用了 lib frame:*，false = 回落自包含内联实现
     lib: toBool(raw.lib),
+    // 直线通道（source="line"）是否因 LINE 数量超过上限被跳过
+    lineSkipped: toBool(raw.lineSkipped),
     total,
     totalRaw,
     deduped: framesRaw.length - frames.length,
@@ -422,12 +425,13 @@ export function normalizeFramesPayload(parsed, options = {}) {
 
 const EMPTY_FRAMES = {
   lib: false,
+  lineSkipped: false,
   total: 0,
   totalRaw: 0,
   deduped: 0,
   frameCount: 0,
   unmatchedCount: 0,
-  sources: { 'attr-block': 0, block: 0, polyline: 0 },
+  sources: { 'attr-block': 0, block: 0, line: 0, polyline: 0 },
   frames: [],
   unmatched: [],
 };
@@ -464,14 +468,16 @@ export function buildFramesOptions(params = {}) {
     limit: Math.max(0, Math.floor(coerceNumber(params.limit, FRAMES_DEFAULT_LIMIT))),
     includeInner: coerceBool(params.includeInner, false),
     includeUnmatched: coerceBool(params.includeUnmatched, true),
+    // 直线通道默认开启（图框被炸开成 LINE 时也能识别）；大图可用 includeLines=false 关闭
+    includeLines: coerceBool(params.includeLines, true),
   };
 }
 
 /**
  * 图框识别（atlisp://dwg/frames / list_frames）。
  *
- * 识别规则见 buildFramesCode 的注释：闭合 4 顶点矩形 + 宽高比命中加长比例表 +
- * 短边命中「图幅短边 × 比例表」→ paperSize/elongation/scale；
+ * 识别规则见 buildFramesCode 的注释：四条通道（属性块 / 非属性块 / 直线 / 多段线），
+ * 尺寸命中「图幅短边 × 比例表」、宽高比命中加长比例表 → paperSize/elongation/scale；
  * 默认丢弃被其它候选包含的内框（includeInner=true 保留并标 inner=true）；
  * 配不上标准表的候选进 unmatched（按面积降序，最多 FRAME_STANDARDS.maxUnmatched 条）。
  */
@@ -480,6 +486,7 @@ export async function getFrames(params = {}) {
   // 缓存键必须覆盖所有影响 LISP 的选项，否则换个图层/参数会命中上一份结果的缓存
   const cacheKey = `dwg:frames:${options.layer}:${options.minSize}:${options.tolRatio}:${options.tolLen}`
     + `:${options.offset}:${options.limit}:${options.includeInner ? 1 : 0}:${options.includeUnmatched ? 1 : 0}`
+    + `:${options.includeLines ? 1 : 0}`
     + `:${Array.isArray(options.scales) ? options.scales.join(',') : 'default'}`;
   const cached = getCached(cacheKey);
   if (cached) return cached;

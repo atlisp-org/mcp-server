@@ -72,6 +72,32 @@ const FLATTENED = '(("total" 1)'
   + ' "elongation" "" "scale" 100 "inner" :vlax-true))'
   + ' ("unmatched" nil))';
 
+// 从 start 位置的左括号找到匹配右括号的下标（跳过字符串/注释）。
+// 用于守住「while 必须在 sort 前闭合」——旧写法漏一个右括号时，sort/配对会被吞进
+// while 循环体，括号平衡检查能过（末尾还有多余右括号），但真机会挂死。
+function matchingParenIndex(src, start) {
+  let depth = 0;
+  let inStr = false;
+  let inComment = false;
+  for (let i = start; i < src.length; i++) {
+    const ch = src[i];
+    if (inComment) { if (ch === '\n') inComment = false; continue; }
+    if (inStr) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === ';') { inComment = true; continue; }
+    if (ch === '"') { inStr = true; continue; }
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
 let sentCodes = [];
 
 beforeEach(() => {
@@ -110,18 +136,19 @@ describe('buildFramesCode', () => {
     }
   });
 
-  it('lib 路径增强：非属性块通道 / 包围盒回退 / 图签散文字补全（全部受 @fr:lib 守卫）', () => {
+  it('非属性块通道：自包含可用；lib 可用时额外用图签文字指纹', () => {
     const code = buildFramesCode({ layer: 'PUB_TITLE' });
     // 1c 非属性块通道：块名去重 + 包围盒/match-all 判定 + 准入（短边>=2000 或图签文字指纹）
     expect(code).toContain('"block" @fr:bn');
     expect(code).toContain("'frame:ref-box");
     expect(code).toContain("'frame:title-block-p");
-    expect(code).toContain('(>= (min @fr:w @fr:h) 2000)');
+    expect(code).toContain('(or (>= (min @fr:w @fr:h) 2000) (@fr:title-p @fr:ent))');
     expect(code).toContain('(not (wcmatch @fr:bn');
-    expect(code.indexOf('"block" @fr:bn')).toBeGreaterThan(code.indexOf('(if @fr:lib'));
+    // 不再被 (if @fr:lib ...) 整体包住：无 lib 时按尺寸准入也能识别普通块/XREF
+    expect(code).toContain(';; ---- 1c) 非属性块通道：图框画成无属性块 / 普通块 / XREF 的情况');
+    expect(code).toContain('(defun @fr:ref-hit');
     // 包围盒回退：vla-getboundingbox 失败时用 frame:ref-box（BCS→WCS）
     expect(code).toContain('(defun @fr:bbox-ref');
-    expect(code).toContain("'frame:ref-box");
     // 图签散文字补全：frame:title-fields 配对 + 属性优先合并（只补缺失键）
     expect(code).toContain("'frame:title-fields");
     expect(code).toContain('(defun @fr:title-text-fields');
@@ -129,8 +156,55 @@ describe('buildFramesCode', () => {
     expect(code).toContain('(@fr:setidx @fr:rec 16');
   });
 
+  it('直线通道：4 条 LINE 拼成的矩形（source="line"），可关闭，超限跳过', () => {
+    const code = buildFramesCode({ layer: 'PUB_TITLE' });
+    // 扫 LINE 也带组码 0 + 图层过滤（不能全量 ssget）
+    expect(code).toContain('(ssget "_X" (list (cons 0 "LINE") (cons 8 "PUB_TITLE")))');
+    // 水平边按 x 跨度分组 + 竖直线索引，不用全图两两配对
+    expect(code).toContain('(defun @ln:q');
+    expect(code).toContain('(defun @ln:pair');
+    expect(code).toContain('@ln:v (cons (cons (strcat');
+    expect(code).toContain('"line" nil nil nil');
+    // 超过上限跳过并回传 lineSkipped（避免大图卡死）
+    expect(code).toContain('(setq @fr:max-lines 20000)');
+    expect(code).toContain('(setq @fr:max-span 200)');
+    expect(code).toContain('(list "lineSkipped" @fr:line-skipped)');
+
+    // includeLines=false 时完全不扫 LINE，响应仍带 lineSkipped=false
+    const off = buildFramesCode({ includeLines: false });
+    expect(off).not.toContain('(cons 0 "LINE")');
+    expect(off).not.toContain('(defun @ln:pair');
+    expect(off).toContain('(setq @fr:line-skipped nil)');
+    expect(checkParens(off).valid).toBe(true);
+  });
+
+  it('直线通道：while 必须在排序/配对前闭合（否则会被吞进循环体）', () => {
+    const code = buildFramesCode({ layer: 'PUB_TITLE' });
+    const whileIdx = code.indexOf('(while (< @ln:i @ln:cnt)');
+    const sortIdx = code.indexOf('(setq @ln:h (vl-sort @ln:h');
+    const incIdx = code.indexOf('(setq @ln:i (1+ @ln:i))');
+    expect(whileIdx).toBeGreaterThan(0);
+    expect(incIdx).toBeGreaterThan(whileIdx);
+    expect(sortIdx).toBeGreaterThan(incIdx);
+    // 循环的匹配右括号必须落在自增之后、排序之前
+    const whileEnd = matchingParenIndex(code, whileIdx);
+    expect(whileEnd).toBeGreaterThan(incIdx);
+    expect(whileEnd).toBeLessThan(sortIdx);
+  });
+
+  it('多段线通道：4 顶点支持旋转矩形，>4 顶点按包围盒四边 + 面积判定', () => {
+    const code = buildFramesCode({});
+    expect(code).toContain('(defun @fr:allpts');
+    expect(code).toContain('(defun @fr:rectbox');
+    expect(code).toContain('(setq @fr:max-box-pts 64)');
+    expect(code).toContain('(and (= 4 @fr:nv) (@fr:rect @fr:vpts))');
+    expect(code).toContain('(and (> @fr:nv 4) (@fr:rectbox @fr:ent @fr:vpts @fr:bb))');
+    // 用 vla-get-Area 挡沿边框来回折返的退化图形（不是只看 bbox）
+    expect(code).toContain("'vla-get-Area");
+  });
+
   it('括号平衡（CAD 侧按括号数解析，缺一个就是"括号错误"）', () => {
-    for (const opts of [{}, { layer: 'A,B' }, { includeInner: true }, { includeUnmatched: false }]) {
+    for (const opts of [{}, { layer: 'A,B' }, { includeInner: true }, { includeUnmatched: false }, { includeLines: false }]) {
       expect(checkParens(buildFramesCode(opts)).valid).toBe(true);
     }
   });
@@ -148,9 +222,10 @@ describe('buildFramesCode', () => {
     const code = buildFramesCode({});
     expect(code).toContain("'vla-getboundingbox");
     expect(code).toContain('vl-catch-all-error-p');
-    expect(code).not.toContain('(assoc 11');
+    expect(code).not.toContain('(assoc 11 @fr:ed');
     // 顶点列表变量不能与函数 @fr:pts 同名（同名会触发 AutoLISP「语法错误」）
-    expect(code).toContain('(setq @fr:bb (@fr:bbox @fr:ent) @fr:vpts (@fr:pts @fr:ent @fr:ed))');
+    expect(code).toContain('(setq @fr:bb (@fr:bbox @fr:ent))');
+    expect(code).toContain('@fr:vpts (if (and @fr:bb (or (= @fr:nv 4) (<= @fr:nv @fr:max-box-pts)))');
   });
 
   it('单图层用 (cons 8)，多图层用 (-4 . "<OR") 组合', () => {
@@ -317,7 +392,7 @@ describe('归一化（normalizeFramesPayload / normalizeFrameRecord）', () => {
     expect(res.nextOffset).toBe(2);
     expect(res.frameCount).toBe(2);
     expect(res.unmatchedCount).toBe(1);
-    expect(res.sources).toEqual({ 'attr-block': 0, block: 0, polyline: 2 });
+    expect(res.sources).toEqual({ 'attr-block': 0, block: 0, line: 0, polyline: 2 });
     expect(res.frames[0]).toMatchObject({
       handle: '51EB', layer: 'PUB_TITLE', width: 84100, height: 59400,
       ratio: 1.4158, paperSize: 'A1', elongation: '', scale: 100, inner: false,
@@ -349,7 +424,7 @@ describe('归一化（normalizeFramesPayload / normalizeFrameRecord）', () => {
       + ' ("unmatched" nil))';
     const res = normalizeFramesPayload(parseLispRecursive(payload), { offset: 0, limit: 500 });
     expect(res.frameCount).toBe(3);
-    expect(res.sources).toEqual({ 'attr-block': 1, block: 0, polyline: 2 });
+    expect(res.sources).toEqual({ 'attr-block': 1, block: 0, line: 0, polyline: 2 });
     const ab = res.frames.find(f => f.source === 'attr-block');
     expect(ab).toMatchObject({
       handle: 'A9', blockName: 'TK_A3',
@@ -414,7 +489,7 @@ describe('归一化（normalizeFramesPayload / normalizeFrameRecord）', () => {
     expect(res.total).toBe(1);
     expect(res.totalRaw).toBe(2);
     expect(res.frames[0].source).toBe('attr-block');
-    expect(res.sources).toEqual({ 'attr-block': 1, block: 0, polyline: 0 });
+    expect(res.sources).toEqual({ 'attr-block': 1, block: 0, line: 0, polyline: 0 });
   });
 
   it('source="block"（lib 路径非属性块）：归一化并计入 sources.block', () => {
@@ -432,7 +507,40 @@ describe('归一化（normalizeFramesPayload / normalizeFrameRecord）', () => {
     expect(res.frames[0]).toMatchObject({
       source: 'block', blockName: 'TK_A1', attributes: null, fields: { title: '总平面图' },
     });
-    expect(res.sources).toEqual({ 'attr-block': 0, block: 1, polyline: 0 });
+    expect(res.sources).toEqual({ 'attr-block': 0, block: 1, line: 0, polyline: 0 });
+  });
+
+  it('source="line"（4 条 LINE 拼成的矩形）：归一化并计入 sources.line', () => {
+    const res = normalizeFramesPayload([
+      ['lib', 0],
+      ['lineSkipped', 1],
+      ['total', 1],
+      ['frames', [[
+        ['handle', 'L1'], ['layer', '图框'], ['bbox', [0, 0, 42000, 29700]],
+        ['width', 42000], ['height', 29700], ['ratio', 1.4141],
+        ['paperSize', 'A3'], ['elongation', ''], ['scale', 100], ['inner', null],
+        ['source', 'line'], ['blockName', null], ['attributes', null],
+        ['fields', null], ['alternatives', []],
+      ]]],
+      ['unmatched', null],
+    ], { offset: 0, limit: 500 });
+    expect(res.lineSkipped).toBe(true);
+    expect(res.frames[0]).toMatchObject({ source: 'line', paperSize: 'A3', scale: 100 });
+    expect(res.sources).toEqual({ 'attr-block': 0, block: 0, line: 1, polyline: 0 });
+  });
+
+  it('去重优先级：line 优先于 polyline（同 bbox 只留一条）', () => {
+    const rec = (handle, source) => [
+      ['handle', handle], ['bbox', [0, 0, 100, 100]], ['source', source],
+      ['width', 100], ['height', 100], ['paperSize', 'A2'], ['scale', 100],
+    ];
+    const res = normalizeFramesPayload([
+      ['total', 2],
+      ['frames', [rec('P', 'polyline'), rec('L', 'line')]],
+      ['unmatched', null],
+    ], { offset: 0, limit: 500 });
+    expect(res.frameCount).toBe(1);
+    expect(res.frames[0].handle).toBe('L');
   });
 
   it('全量去重优先级：attr-block > block > polyline', () => {
@@ -464,7 +572,7 @@ describe('归一化（normalizeFramesPayload / normalizeFrameRecord）', () => {
     const res = normalizeFramesPayload([['total', 0], ['frames', null], ['unmatched', null]], { offset: 0, limit: 500 });
     expect(res).toMatchObject({
       total: 0, frameCount: 0, unmatchedCount: 0,
-      sources: { 'attr-block': 0, block: 0, polyline: 0 }, frames: [], unmatched: [],
+      sources: { 'attr-block': 0, block: 0, line: 0, polyline: 0 }, frames: [], unmatched: [],
     });
     expect(normalizeFramesPayload(null)).toMatchObject({ total: 0, frames: [], unmatched: [] });
     expect(normalizeFrameRecord(null)).toBeNull();
@@ -480,6 +588,10 @@ describe('buildFramesOptions（query 字符串与 JSON 入参统一收敛）', (
     expect(buildFramesOptions({}).limit).toBe(500);
     expect(buildFramesOptions({ limit: 0 }).limit).toBe(0);
     expect(buildFramesOptions({ includeInner: 'no' }).includeInner).toBe(false);
+    // 直线通道默认开启；显式 false / "false" / "0" 关闭
+    expect(buildFramesOptions({}).includeLines).toBe(true);
+    expect(buildFramesOptions({ includeLines: false }).includeLines).toBe(false);
+    expect(buildFramesOptions({ includeLines: '0' }).includeLines).toBe(false);
   });
 });
 
@@ -488,7 +600,7 @@ describe('getFrames', () => {
     const res = await getFrames({ layer: 'PUB_TITLE' });
     expect(res.connected).toBe(true);
     expect(res).toMatchObject({ total: 2, offset: 0, limit: 500, nextOffset: 2, frameCount: 2, unmatchedCount: 1 });
-    expect(res.sources).toEqual({ 'attr-block': 0, block: 0, polyline: 2 });
+    expect(res.sources).toEqual({ 'attr-block': 0, block: 0, line: 0, polyline: 2 });
     expect(sentCodes[0]).toContain('(cons 8 "PUB_TITLE")');
     // 内框去重、unmatched 上限、比例/短边容差都写进了 LISP
     expect(sentCodes[0]).toContain('(defun @fr:contained-p');
@@ -519,7 +631,8 @@ describe('getFrames', () => {
     expect(cadMock.sendCommandWithResult).toHaveBeenCalledTimes(1);
     await getFrames({ layer: 'PUB_TITLE', includeInner: true });
     await getFrames({ layer: 'PUB_TITLE', limit: 1 });
-    expect(cadMock.sendCommandWithResult).toHaveBeenCalledTimes(3);
+    await getFrames({ layer: 'PUB_TITLE', includeLines: false });
+    expect(cadMock.sendCommandWithResult).toHaveBeenCalledTimes(4);
   });
 
   it('资源入口（readResource）走的是同一实现，query 字符串参数生效', async () => {

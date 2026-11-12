@@ -271,6 +271,7 @@ npm publish                           # 发布到 npm（prepublishOnly 会重新
 | `src/handler-utils.js` | 工具函数：`validateFilePath`、`escapeLispString`、`parseLispList`、`ensureCadConnected` |
 | `src/tools/index.js` | 工具 Schema 聚合（39+ 文件合并）及 readOnlyHint/destructiveHint + category 注解 |
 | `src/streaming.js` | 分页流式读取（单 `streamEntities()` 替代原先 3 个函数） |
+| `src/bmp-to-png.js` | BMP → PNG 转码（纯 zlib）：`export_bmp` 把截图回传给 Agent 前压缩，worker 内执行；构建时需随 `cad-worker.js` 一起拷进 `dist` |
 | `src/handlers/meta-handlers.js` | 元工具处理器：search_tools / list_tools_by_category / get_tool_info |
 | `src/handlers/skill-handlers.js` | Skill 管理器注册/搜索/安装/卸载 |
 | `src/handlers/resource-handlers.js` | 资源读取器：16+ 个 URI 的读写逻辑 |

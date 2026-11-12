@@ -39,6 +39,10 @@ const envSchema = z.object({
     FUNCTION_LIB_CACHE_TTL: z.coerce.number().optional().default(300000),
     DEBUG: z.coerce.boolean().optional().default(false),
     DEBUG_FILE: z.string().optional().default(''),
+    // 调试日志文件默认关闭：log/error/warn 每行都会落盘，长时间运行会把
+    // 临时目录里的 mcp-server-debug.log 涨到几十 MB。需要排查时再显式开启
+    //（LOG_FILE_ENABLED=true，或指定 DEBUG_FILE 路径）。
+    LOG_FILE_ENABLED: z.string().optional(),
     FUNCTION_LIB_URL: z.string().optional().default('http://s3.atlisp.cn/json/functions.json'),
     CONFIG_FILE: z.string().optional().default(''),
     API_KEY_RATE_LIMIT: z.coerce.number().optional().default(1000),
@@ -134,6 +138,7 @@ const configSchema = z.object({
     functionLibCacheTtl: z.number().optional(),
     debug: z.boolean().optional(),
     debugFile: z.string().optional(),
+    logFileEnabled: z.boolean().optional(),
     functionLibUrl: z.string().optional(),
     configFile: z.string().optional(),
     apiKeyRateLimit: z.number().optional(),
@@ -331,6 +336,10 @@ const config = {
     functionLibCacheTtl: fileConfig?.functionLibCacheTtl ?? env.FUNCTION_LIB_CACHE_TTL,
     debug: fileConfig?.debug ?? env.DEBUG,
     debugFile: fileConfig?.debugFile ?? env.DEBUG_FILE,
+    // 默认不写日志文件（见 LOG_FILE_ENABLED 注释）；显式给了 DEBUG_FILE 路径
+    // 视为「我要这个文件」，此时默认开启，显式 LOG_FILE_ENABLED=false 仍可关闭。
+    fileLogEnabled: fileConfig?.logFileEnabled
+      ?? parseBool(env.LOG_FILE_ENABLED, Boolean(env.DEBUG_FILE)),
     functionLibUrl: fileConfig?.functionLibUrl ?? env.FUNCTION_LIB_URL,
     configFile: configFilePath,
     apiKeyRateLimit: fileConfig?.apiKeyRateLimit ?? env.API_KEY_RATE_LIMIT,

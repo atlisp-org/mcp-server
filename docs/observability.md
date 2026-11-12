@@ -64,7 +64,7 @@ scrape_configs:
 
 | 条件 | 含义 | 处理 |
 |---|---|---|
-| `rate(atlisp_mcp_errors_total[5m]) > 0.1` | 持续报错 | 查 `~/.atlisp/logs/audit.log` 与 `debug.log` |
+| `rate(atlisp_mcp_errors_total[5m]) > 0.1` | 持续报错 | 查 `~/.atlisp/logs/audit.log`；需要逐行日志时设 `LOG_FILE_ENABLED=true` 后看 `debug.log` |
 | `atlisp_mcp_heap_used_ratio > 0.8` | 内存接近上限 | 检查是否有超大查询；`GET /health/full` 看 RSS |
 | `atlisp_mcp_cad_connected == 0` 超过 5 分钟 | CAD 断开 | 检查 CAD 进程/Worker 日志 |
 | `atlisp_mcp_tool_duration_ms_p95 > 30000` | CAD 响应异常 | 看是否弹窗阻塞或命令队列积压 |

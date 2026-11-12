@@ -209,7 +209,7 @@ export const TOOL_HANDLERS = {
     export_dxf:           lazy('export_dxf', (a) => [a?.outputPath, a?.version]),
     export_dwf:           lazy('export_dwf', (a) => a?.outputPath),
     export_svg: lazy('export_svg', (a) => [a.outputPath, a.layout]),
-    export_bmp: lazy('export_bmp', (a) => a.outputPath),
+    export_bmp: lazy('export_bmp', (a) => [a?.outputPath || null, a?.returnBase64 !== false]),
     export_stl: lazy('export_stl', (a) => [a.outputPath, a.handle]),
     export_dgn:            lazy('export_dgn', (a) => a?.filePath),
 

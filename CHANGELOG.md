@@ -2,6 +2,27 @@
 
 本文件由 `scripts/release.mjs` 自动维护（`npm run release <patch|minor|major>`）。
 
+## [1.13.4] - 2026-11-12
+
+### 更新内容
+
+- fix(logger): 调试日志文件默认关闭，不再持续写临时目录 `mcp-server-debug.log`；需要时用 `LOG_FILE_ENABLED=true` 开启（显式设置 `DEBUG_FILE` 仍自动开启）
+- feat(frames): 新增直线通道 `source="line"`，识别 4 条 LINE 拼成的轴对齐矩形（图框被炸开后的形态），默认开启
+- feat(frames): 多段线通道支持 >4 顶点矩形（顶点落在包围盒四边 + 面积校验），超过 64 顶点按非图框处理
+- perf(frames): 全图 LINE 超过 20000 条时跳过直线通道并回传 `lineSkipped`；同跨度水平线超过 200 条跳过该组，避免 O(k²) 拖慢大图
+- fix(export_bmp): 读回截图失败时重试 3 次（SAVEIMG 落盘延迟）；读回/转码失败只降级为文本，不判整次调用失败
+- test: 新增直线通道 / 矩形判定 / export_bmp 降级 / 日志文件开关用例
+
+## [1.13.3] - 2026-11-11
+
+### 更新内容
+
+- feat(export_bmp): 截图转 PNG base64 并以 MCP `image` 内容块返回，AI 可直接看到当前视图
+- feat(export_bmp): `outputPath` 改为可选，省略时在 CAD 机器临时目录落盘、读后即删（远程部署可用）
+- perf(worker): BMP→PNG 在 worker 内完成，避免未压缩 BMP 的 base64 撞 8MB 单响应上限
+- fix(export_bmp): 仅对 `.bmp` 路径内嵌图片，防止 SAVEIMG 失败时误读路径上的无关文件
+- test: 新增 BMP→PNG 转码、截图内嵌、临时文件回收用例
+
 ## [1.13.2] - 2026-11-10
 
 ### 更新内容
