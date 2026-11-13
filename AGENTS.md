@@ -192,6 +192,11 @@ npm publish                           # 发布到 npm（prepublishOnly 会重新
 > `tray/exe-baseline.json` 核对（白名单按文件哈希，重建即失效）；确需重建设 `TRAY_REBUILD=true`。
 > `workflow_dispatch` 的构建验证默认允许跳过。
 > publish job 用 `npm publish --ignore-scripts`，避免重编译覆盖已签名产物。手动签名见 `tray/README.md`。
+>
+> 本地签名（Certum SimplySign 云签名证书，不经过 CI）：`npm run build:tray:signed`
+> （编译 + 自动选证书签名 + 生成清单）或 `npm run sign:tray`（只重签已有
+> `dist/AtlispTray.exe`）；底层是 `tray/sign.ps1`（`/fd SHA256 /tr <时间戳> /td SHA256`
+> 后用 `signtool verify /pa` 校验）。激活/取指纹/排错/发布顺序见 `docs/local-signing.md`。
 ```
 
 ## Lint 代码分析
@@ -284,10 +289,15 @@ npm publish                           # 发布到 npm（prepublishOnly 会重新
 | `src/trigger-engine.js` | 触发器引擎：CAD 变更事件注册/等待 |
 | `src/webhook-engine.js` | Webhook 引擎：事件驱动 HTTP 回调，持久化到 `~/.atlisp/webhooks.json` |
 | `src/html/*.html` | UI 模板：API 文档、调试面板、Playground（`__KEY__` 占位符） |
-| `tray/AtlispTray.cs` | Windows 托盘管理工具：启停服务、检查更新/定时自动升级、按 manifest 判断托盘更新（交给 atlisp-tray 执行，不自我替换）、知识库（Python）自动安装/升级/自愈、Node.js 安装（zip 校 SHA256 / MSI 校签名 / 手动优先 winget）、日志/面板、自启动（单文件 C# 5，见 `tray/README.md`） |
+| `tray/AtlispTray.cs` | Windows 托盘管理工具：启停服务、检查更新/定时自动升级、按 manifest 判断托盘更新（交给 atlisp-tray 执行，不自我替换）、知识库（Python）自动安装/升级/自愈、Node.js 安装（zip 校 SHA256 / MSI 校签名 / 手动优先 winget）、日志/面板、自启动（单文件 C# 5，见 `tray/README.md`）；**部署中心**逐项自检 + 单独修复、装完 `require('edge-js')` 真机自检、一键写入 MCP 客户端配置（Claude/Cursor/VSCode/opencode/WorkBuddy，合并 + 备份）、生成批量部署脚本 |
 | `tray/CodeSign.cs` | `WinVerifyTrust` 封装：校验下载到的安装包与托盘 exe 的 Authenticode 签名 |
-| `tray/build.ps1` | Windows 托盘构建脚本：用系统自带 csc.exe 编译到 `dist/AtlispTray.exe`，`-Install` 复制到用户目录并建快捷方式 |
-| `scripts/build-tray.mjs` | 跨平台托盘构建：Windows 调用 `tray/build.ps1`，Linux/macOS 用 dotnet + net48 参考程序集交叉编译 |
+| `tray/build.ps1` | Windows 托盘构建脚本：用系统自带 csc.exe 编译到 `dist/AtlispTray.exe`，`-Install` 复制到用户目录并建快捷方式；`-Sign` / `-SignThumbprint` 转调 `tray/sign.ps1` |
+| `tray/sign.ps1` | 本地 Authenticode 签名：从 `Cert:\CurrentUser\My` 自动选代码签名证书（SimplySign/UKey/PFX 通用），`signtool sign /fd SHA256 /tr <时间戳> /td SHA256` + `verify /pa` 校验 |
+| `scripts/sign-tray.mjs` | `npm run sign:tray` 入口：重签已有的 `dist/AtlispTray.exe`，非 Windows 直接拒绝，签完复核 PE 证书表 |
+| `docs/local-signing.md` | 本地签名指南：SimplySign 激活/TOTP、取指纹、签名与验证、只做本地签时的发布顺序、排错表 |
+| `scripts/release-signed.mjs` | 本地手签发版流水线：检查 → 测试 → 编译+签名 → 校验 → 更新基线 → release(tag，含基线) → 重建 dist → 清单 → 上传；**不自动 publish / 不自动推 tag** |
+| `scripts/update-tray-baseline.mjs` | 用签名后的 exe 重写 `tray/exe-baseline.json`（sha256/大小/`signed`），未签名默认拒绝 |
+| `scripts/build-tray.mjs` | 跨平台托盘构建：Windows 调用 `tray/build.ps1`（支持 `--sign` / `--thumbprint`），Linux/macOS 用 dotnet + net48 参考程序集交叉编译 |
 | `scripts/build-tray-manifest.mjs` | 生成 `dist/tray-manifest.json`（版本 + 每个 exe 的 SHA256/大小/`signed` + 下载源列表）与 `dist/SHASUMS256.txt`；签名后必须重新生成（`signed` 由 `scripts/pe-signature.mjs` 判定，下载页据此显示真实签名状态） |
 | `scripts/upload-tray.mjs` | 把 exe/manifest 上传到 atlisp.cn `/upload`，对外地址 `https://atlisp.cn/download/<文件名>`（国内主源）。**上传前校验 Authenticode，未签名直接拒绝**（`--allow-unsigned` 才放行） |
 | `tray/tray-download.js` | 托盘二进制下载器（仅存仓库，**npm 包不再包含**）：按 manifest 校验 SHA256 后落到 `%LOCALAPPDATA%\Programs\atlisp-mcp`；下载源按 `baseUrls` 顺序尝试（atlisp.cn/download → GitHub），`ATLISP_TRAY_BASE_URL` 可强制单源 |

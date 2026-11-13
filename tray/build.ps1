@@ -12,14 +12,17 @@
 # 并在开始菜单创建快捷方式（不会自动写入开机启动项，可在托盘菜单里开启）。
 #
 # 代码签名（降低杀软误报、消掉 SmartScreen「未知发布者」）：
-#   powershell -File tray\build.ps1 -SignThumbprint <证书指纹>
+#   powershell -File tray\build.ps1 -Sign                 # 自动选证书（仅一张时）
+#   powershell -File tray\build.ps1 -SignThumbprint <指纹> # 指定证书
 #   或设环境变量 ATLISP_TRAY_SIGN_THUMBPRINT 后直接 npm run build:tray
-# 需要 Windows SDK 的 signtool.exe，以及带私钥的代码签名证书（OV/EV）。
+# 需要 Windows SDK 的 signtool.exe，以及带私钥的代码签名证书（OV/EV，含
+# Certum SimplySign 云签名）。签名逻辑集中在 tray/sign.ps1（可单独重签已有 exe）。
 
 param(
     [string]$Output = '',
     [switch]$Install,
     [switch]$NoOptimize,
+    [switch]$Sign,
     [string]$SignThumbprint = $env:ATLISP_TRAY_SIGN_THUMBPRINT,
     [string]$TimestampUrl = $(if ($env:ATLISP_TRAY_TIMESTAMP_URL) { $env:ATLISP_TRAY_TIMESTAMP_URL } else { 'http://timestamp.digicert.com' })
 )
@@ -127,37 +130,15 @@ Write-Host "构建完成：$Output" -ForegroundColor Green
 
 # Authenticode 签名：未签名的 exe 在 Defender/SmartScreen 眼里永远是「未知发布者」，
 # 每个新构建的 hash 都没有信誉，这是托盘被杀软误报的根因之一。
-if ($SignThumbprint) {
-    $signtool = $null
-    $kitsRoot = @(
-        "${env:ProgramFiles(x86)}\Windows Kits\10\bin",
-        "$env:ProgramFiles\Windows Kits\10\bin"
-    )
-    foreach ($root in $kitsRoot) {
-        if (-not (Test-Path $root)) { continue }
-        $found = Get-ChildItem -Path $root -Filter signtool.exe -Recurse -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
-            Sort-Object FullName -Descending |
-            Select-Object -First 1
-        if ($found) {
-            $signtool = $found.FullName
-            break
-        }
+# 具体签名/校验/时间戳逻辑在 tray/sign.ps1，这里只负责把参数传下去。
+if ($Sign -or $SignThumbprint) {
+    $signScript = Join-Path $PSScriptRoot 'sign.ps1'
+    if (-not (Test-Path $signScript)) {
+        throw "找不到签名脚本：$signScript"
     }
-    if (-not $signtool) {
-        $cmd = Get-Command signtool.exe -ErrorAction SilentlyContinue
-        if ($cmd) { $signtool = $cmd.Source }
-    }
-    if (-not $signtool) {
-        throw "找不到 signtool.exe（需要 Windows 10/11 SDK）。可先不签名：去掉 -SignThumbprint。"
-    }
-    foreach ($artifact in @($Output)) {
-        Write-Host "签名 $artifact ..." -ForegroundColor Cyan
-        & $signtool sign /sha1 $SignThumbprint /fd SHA256 /tr $TimestampUrl /td SHA256 $artifact
-        if ($LASTEXITCODE -ne 0) {
-            throw "签名失败：$artifact（signtool 退出码 $LASTEXITCODE）。请确认证书已插入/解锁且指纹正确。"
-        }
-        Write-Host "已签名：$artifact" -ForegroundColor Green
+    & $signScript -Path $Output -Thumbprint $SignThumbprint -TimestampUrl $TimestampUrl
+    if ($LASTEXITCODE -ne 0) {
+        throw "签名失败：$Output（tray/sign.ps1 退出码 $LASTEXITCODE）。"
     }
 }
 

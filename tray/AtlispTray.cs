@@ -295,6 +295,12 @@ namespace Atlisp.Tray
             get { return Path.Combine(DataDir, "bootstrap.state"); }
         }
 
+        /// <summary>批量部署脚本目录（deploy-atlisp-mcp.ps1 + README.txt）。</summary>
+        public static string DeployDir
+        {
+            get { return Path.Combine(DataDir, "deploy"); }
+        }
+
         /// <summary>托盘启动的知识库服务 PID（用于停止；仅记托盘自己起的进程）。</summary>
         public static string DwgKbPidPath
         {
@@ -612,6 +618,12 @@ namespace Atlisp.Tray
         /// 仅当地址是本机且已安装包时生效；升级前会停掉托盘启动的知识库进程，完成后自动拉起。
         /// </summary>
         public bool DwgKbAutoUpgrade { get; set; }
+        /// <summary>
+        /// 运行环境就绪后，自动把 atlisp 条目写入已检测到的 MCP 客户端配置
+        /// （Claude Desktop / Cursor / VSCode / opencode）。默认关闭：
+        /// 修改别人的编辑器配置属于「越界」操作，首次请在部署中心里手动点一次。
+        /// </summary>
+        public bool AutoConfigureClients { get; set; }
 
         public TrayConfig()
         {
@@ -642,6 +654,7 @@ namespace Atlisp.Tray
             // 与 AutoUpgrade 同理：后台静默 `pip install` 再重启服务是「下载并执行」
             // 形态，默认关掉，只在菜单里手动升级。
             DwgKbAutoUpgrade = false;
+            AutoConfigureClients = false;
         }
 
         public static TrayConfig Load()
@@ -712,6 +725,7 @@ namespace Atlisp.Tray
             PythonPath = other.PythonPath;
             DwgKbAutoStart = other.DwgKbAutoStart;
             DwgKbAutoUpgrade = other.DwgKbAutoUpgrade;
+            AutoConfigureClients = other.AutoConfigureClients;
             Normalize();
         }
 
@@ -1173,6 +1187,16 @@ namespace Atlisp.Tray
         public static string Run(string fileName, string arguments, int timeoutMs,
             out int exitCode, Encoding encoding)
         {
+            return Run(fileName, arguments, timeoutMs, out exitCode, encoding, null);
+        }
+
+        /// <summary>
+        /// 带工作目录的版本：`require(...)` 解析依赖时按 cwd 找 node_modules，
+        /// 自检 edge-js 必须把 cwd 设成包目录（否则全局安装的依赖找不到）。
+        /// </summary>
+        public static string Run(string fileName, string arguments, int timeoutMs,
+            out int exitCode, Encoding encoding, string workingDirectory)
+        {
             Process process = null;
             StringBuilder output = new StringBuilder();
             try
@@ -1184,6 +1208,10 @@ namespace Atlisp.Tray
                 info.CreateNoWindow = true;
                 info.RedirectStandardOutput = true;
                 info.RedirectStandardError = true;
+                if (!string.IsNullOrEmpty(workingDirectory))
+                {
+                    info.WorkingDirectory = workingDirectory;
+                }
                 if (encoding != null)
                 {
                     info.StandardOutputEncoding = encoding;
@@ -1861,6 +1889,67 @@ namespace Atlisp.Tray
                 return "edge-js 原生文件已就绪（无需复制）";
             }
             return "edge-js 原生文件已补齐（复制 " + copied + " 个 DLL）";
+        }
+
+        /// <summary>
+        /// 原生文件在不在（只看文件，不跑 node）。用于部署中心的低成本刷新：
+        /// 装完包但 DLL 没补齐时，用户看到的是「服务起来但连不上 CAD」。
+        /// </summary>
+        public static bool NativeFilesPresent(ServerInfo info)
+        {
+            if (info == null || string.IsNullOrEmpty(info.PackageDir)) return false;
+            string edgeDir = FindEdgeJs(info.PackageDir);
+            if (string.IsNullOrEmpty(edgeDir)) return false;
+            string winRoot = Path.Combine(edgeDir, "lib", "native", "win32");
+            if (!Directory.Exists(winRoot)) return false;
+
+            for (int i = 0; i < ArchDirs.Length; i++)
+            {
+                string archDir = Path.Combine(winRoot, ArchDirs[i]);
+                if (!Directory.Exists(archDir)) continue;
+                for (int k = 0; k < RedistDlls.Length; k++)
+                {
+                    if (File.Exists(Path.Combine(archDir, RedistDlls[k]))) return true;
+                }
+                try
+                {
+                    string[] bins = Directory.GetFiles(archDir, "*.node", SearchOption.AllDirectories);
+                    if (bins.Length > 0) return true;
+                }
+                catch
+                {
+                    // 目录读不了就继续看下一个架构
+                }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// 真的让 node 加载一次 edge-js。这是「装完之后到底能不能连 CAD」的唯一可靠判据：
+        /// 缺 VC++ 运行库时 npm 安装照样成功，只有 require 时才报 126/193。
+        /// </summary>
+        public static string ProbeLoad(ServerInfo info, out bool ok)
+        {
+            ok = false;
+            if (info == null || string.IsNullOrEmpty(info.NodePath)) return "未检测到 Node.js";
+            if (string.IsNullOrEmpty(info.PackageDir)) return "未定位到 @lisp/mcp 包目录";
+
+            int code = -1;
+            string output;
+            try
+            {
+                output = ProcessRunner.Run(info.NodePath, "-e \"require('edge-js')\"",
+                    20000, out code, Encoding.UTF8, info.PackageDir);
+            }
+            catch (Exception ex)
+            {
+                return "无法执行 node：" + ex.Message;
+            }
+
+            ok = code == 0;
+            if (ok) return "原生模块可加载（真机验证通过）";
+            string first = DeployInspector.FirstLine(output);
+            return "加载失败（退出码 " + code + "）：" + (first.Length > 0 ? first : "无输出");
         }
 
         private static string FindEdgeJs(string packageDir)
@@ -3484,16 +3573,19 @@ namespace Atlisp.Tray
 
             if (!string.IsNullOrEmpty(_elevatedLog))
             {
-                try
+                /* 提权进程的 stdout 由 cmd 重定向到日志文件。进程刚退出时句柄可能
+                   还没释放（或提权链上的子进程仍持有），直接 File.ReadAllText 会
+                   报「文件正由另一进程使用」——用户看到的是「读取安装日志失败」，
+                   误以为安装失败（2026-11-13 09:41 的日志）。这里用 ReadWrite
+                   共享打开并短暂重试；仍读不到只告警，安装成败以退出码为准。 */
+                string text = ReadSharedText(_elevatedLog);
+                if (text != null)
                 {
-                    if (File.Exists(_elevatedLog))
-                    {
-                        AppendLine(File.ReadAllText(_elevatedLog, Encoding.UTF8));
-                    }
+                    AppendLine(text);
                 }
-                catch (Exception ex)
+                else
                 {
-                    AppendLine("[error] 读取安装日志失败: " + ex.Message);
+                    AppendLine("[warn] 安装日志仍被占用，未能读取完整日志；本次结果以退出码 " + code + " 为准。");
                 }
             }
 
@@ -3513,6 +3605,45 @@ namespace Atlisp.Tray
                 try { _writer.Dispose(); } catch { }
                 _writer = null;
             }
+        }
+
+        /// <summary>
+        /// 以共享读打开日志文件；写入方还持有时重试 6 次（约 1.2 秒）。
+        /// 返回 null 表示始终读不到，调用方降级为告警——不能把「读日志失败」
+        /// 报成「安装失败」。
+        /// </summary>
+        private static string ReadSharedText(string path)
+        {
+            for (int attempt = 0; attempt < 6; attempt++)
+            {
+                try
+                {
+                    using (FileStream stream = new FileStream(path, FileMode.Open,
+                        FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
+                    {
+                        return reader.ReadToEnd();
+                    }
+                }
+                catch (FileNotFoundException)
+                {
+                    /* 提权进程还没把文件建出来：下一轮再试。 */
+                    if (attempt == 5) return "";
+                    try { Thread.Sleep(200); } catch { }
+                }
+                catch (IOException)
+                {
+                    /* 文件正由另一进程使用（cmd 重定向还没释放句柄）。 */
+                    if (attempt == 5) return null;
+                    try { Thread.Sleep(200); } catch { }
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    if (attempt == 5) return null;
+                    try { Thread.Sleep(200); } catch { }
+                }
+            }
+            return null;
         }
 
         public void Dispose()
@@ -4677,6 +4808,1163 @@ namespace Atlisp.Tray
         }
     }
 
+    /// <summary>
+    /// 生成「内网批量部署」用的 PowerShell 脚本。
+    ///
+    /// 为什么不做远程执行：WinRM / SMB 推送安装包在客户端机器上是最典型的
+    /// 「下载并执行」行为，改动防火墙和凭据反而增加被拦风险和运维负担。
+    /// 这里只产出一个**目标机器上本地运行**的脚本 + 说明，可以用 GPO、域登录脚本、
+    /// PDQ/Intune 或 U 盘分发，权限模型和用户手动安装完全一致（普通用户即可）。
+    /// </summary>
+    internal static class BatchDeployScript
+    {
+        public static string ScriptPath
+        {
+            get { return Path.Combine(Paths.DeployDir, "deploy-atlisp-mcp.ps1"); }
+        }
+
+        public static string ReadmePath
+        {
+            get { return Path.Combine(Paths.DeployDir, "README.txt"); }
+        }
+
+        public static string Write(TrayConfig config)
+        {
+            Directory.CreateDirectory(Paths.DeployDir);
+            File.WriteAllText(ScriptPath, ScriptText(config), new UTF8Encoding(true));
+            File.WriteAllText(ReadmePath, ReadmeText(config), new UTF8Encoding(true));
+            return ScriptPath;
+        }
+
+        private static string ReadmeText(TrayConfig config)
+        {
+            return
+                "@lisp MCP Server 批量部署\r\n" +
+                "=========================\r\n\r\n" +
+                "生成的脚本：deploy-atlisp-mcp.ps1\r\n\r\n" +
+                "用途：在一台或多台 Windows 机器上安装 Node.js（免安装版）与 @lisp/mcp，\r\n" +
+                "      供 GPO 登录脚本、PDQ Deploy、Intune 或 U 盘分发使用。\r\n\r\n" +
+                "用法（目标机器上，普通用户权限即可；不需要管理员）：\r\n" +
+                "  powershell -ExecutionPolicy Bypass -File .\\deploy-atlisp-mcp.ps1\r\n\r\n" +
+                "常用参数：\r\n" +
+                "  -NodeVersion 22.12.0                          Node.js 版本（默认跟托盘配置一致）\r\n" +
+                "  -NodeMirror  https://npmmirror.com/mirrors/node\r\n" +
+                "  -Registry    https://registry.atlisp.cn        npm 源（固定官方源）\r\n" +
+                "  -InstallDir  <目录>                            默认 %LOCALAPPDATA%\\atlisp-mcp\r\n" +
+                "  -SkipNode                                      已装 Node.js 时跳过下载\r\n\r\n" +
+                "脚本行为：\r\n" +
+                "  1. 没有 Node.js → 下载官方 zip，按 SHASUMS256.txt 校验 SHA256 后解压到\r\n" +
+                "     %LOCALAPPDATA%\\atlisp-mcp\\node（不写注册表、不弹 UAC）\r\n" +
+                "  2. npm install -g @atlisp/mcp@latest --registry=<官方源>\r\n" +
+                "     （没有 .NET SDK 时自动加 --ignore-scripts，并补齐 edge-js 的 VC 运行库 DLL）\r\n" +
+                "  3. 自检：node --version、require('edge-js')、包版本\r\n" +
+                "  4. 失败时以非 0 退出码结束，便于批量工具收集结果\r\n\r\n" +
+                "装完之后：在该机器上运行 AtlispTray.exe（托盘会自动拉起服务，并可在\r\n" +
+                "「部署与接入」里一键写入 MCP 客户端配置）。\r\n\r\n" +
+                "默认配置：Node v" + config.NodeVersion + " / " + config.NodeMirror + "\r\n";
+        }
+
+        private static string ScriptText(TrayConfig config)
+        {
+            return
+                "<#\r\n" +
+                "  @lisp MCP Server 内网批量部署脚本（由托盘生成）\r\n\r\n" +
+                "  用法：\r\n" +
+                "    powershell -ExecutionPolicy Bypass -File .\\deploy-atlisp-mcp.ps1\r\n" +
+                "    powershell -ExecutionPolicy Bypass -File .\\deploy-atlisp-mcp.ps1 -NodeVersion 22.12.0\r\n\r\n" +
+                "  参数：\r\n" +
+                "    -NodeVersion  要安装的 Node.js 版本（默认 " + config.NodeVersion + "）\r\n" +
+                "    -NodeMirror   Node.js zip 镜像（默认 " + config.NodeMirror + "）\r\n" +
+                "    -Registry     npm 源（默认 " + NpmRunner.DefaultRegistry + "）\r\n" +
+                "    -InstallDir   安装目录（默认 %LOCALAPPDATA%\\atlisp-mcp）\r\n" +
+                "    -SkipNode     已装 Node.js 时跳过下载\r\n" +
+                "#>\r\n" +
+                "param(\r\n" +
+                "    [string]$NodeVersion = '" + config.NodeVersion + "',\r\n" +
+                "    [string]$NodeMirror  = '" + config.NodeMirror + "',\r\n" +
+                "    [string]$Registry    = '" + NpmRunner.DefaultRegistry + "',\r\n" +
+                "    [string]$InstallDir  = '',\r\n" +
+                "    [switch]$SkipNode\r\n" +
+                ")\r\n" +
+                "\r\n" +
+                "$ErrorActionPreference = 'Stop'\r\n" +
+                "try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }\r\n" +
+                "\r\n" +
+                "function Log([string]$message) { Write-Host ('[atlisp] ' + $message) }\r\n" +
+                "function Fail([string]$message) {\r\n" +
+                "    Write-Host ('[atlisp] 失败：' + $message) -ForegroundColor Red\r\n" +
+                "    exit 1\r\n" +
+                "}\r\n" +
+                "\r\n" +
+                "if ([string]::IsNullOrEmpty($InstallDir)) {\r\n" +
+                "    $InstallDir = Join-Path $env:LOCALAPPDATA 'atlisp-mcp'\r\n" +
+                "}\r\n" +
+                "$nodeDir = Join-Path $InstallDir 'node'\r\n" +
+                "$nodeExe = Join-Path $nodeDir 'node.exe'\r\n" +
+                "\r\n" +
+                "# ---------- 1. Node.js ----------\r\n" +
+                "$systemNode = Get-Command node.exe -ErrorAction SilentlyContinue\r\n" +
+                "if ((-not (Test-Path $nodeExe)) -and $systemNode) {\r\n" +
+                "    $nodeExe = $systemNode.Source\r\n" +
+                "    Log ('使用已安装的 Node.js：' + $nodeExe)\r\n" +
+                "}\r\n" +
+                "if (-not (Test-Path $nodeExe)) {\r\n" +
+                "    if ($SkipNode) { Fail '未检测到 Node.js，且指定了 -SkipNode' }\r\n" +
+                "    if ([Environment]::Is64BitOperatingSystem) { $arch = 'x64' } else { $arch = 'x86' }\r\n" +
+                "    $zipName = 'node-v' + $NodeVersion + '-win-' + $arch + '.zip'\r\n" +
+                "    $zipPath = Join-Path $env:TEMP $zipName\r\n" +
+                "    $url = $NodeMirror.TrimEnd('/') + '/v' + $NodeVersion + '/' + $zipName\r\n" +
+                "    Log ('下载 ' + $url)\r\n" +
+                "    try { Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing }\r\n" +
+                "    catch { Fail ('下载失败：' + $_.Exception.Message) }\r\n" +
+                "\r\n" +
+                "    # SHA256 必须对上，否则拒绝解压（与托盘同一策略：拿不到清单也不解压）\r\n" +
+                "    $sums = $null\r\n" +
+                "    foreach ($base in @($NodeMirror.TrimEnd('/'), 'https://nodejs.org/dist')) {\r\n" +
+                "        try {\r\n" +
+                "            $sums = (Invoke-WebRequest -Uri ($base + '/v' + $NodeVersion + '/SHASUMS256.txt') -UseBasicParsing).Content\r\n" +
+                "            if ($sums) { break }\r\n" +
+                "        } catch { }\r\n" +
+                "    }\r\n" +
+                "    if (-not $sums) { Fail '拿不到 SHASUMS256.txt，无法校验安装包' }\r\n" +
+                "    $line = ($sums -split '\\r?\\n' | Where-Object { $_ -match [regex]::Escape($zipName) } | Select-Object -First 1)\r\n" +
+                "    if (-not $line) { Fail ('SHASUMS256.txt 里没有 ' + $zipName) }\r\n" +
+                "    $expected = ($line.Trim() -split '\\s+')[0].ToLower()\r\n" +
+                "    $actual = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()\r\n" +
+                "    if ($expected -ne $actual) { Fail ('SHA256 不匹配：期望 ' + $expected + '，实际 ' + $actual) }\r\n" +
+                "\r\n" +
+                "    Log ('解压到 ' + $InstallDir)\r\n" +
+                "    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null\r\n" +
+                "    Expand-Archive -Path $zipPath -DestinationPath $InstallDir -Force\r\n" +
+                "    $extracted = Join-Path $InstallDir ('node-v' + $NodeVersion + '-win-' + $arch)\r\n" +
+                "    if (Test-Path (Join-Path $extracted 'node.exe')) {\r\n" +
+                "        if (Test-Path $nodeDir) { Remove-Item $nodeDir -Recurse -Force }\r\n" +
+                "        Move-Item -Path $extracted -Destination $nodeDir\r\n" +
+                "    }\r\n" +
+                "    Remove-Item -Path $zipPath -Force -ErrorAction SilentlyContinue\r\n" +
+                "    $nodeExe = Join-Path $nodeDir 'node.exe'\r\n" +
+                "    if (-not (Test-Path $nodeExe)) { Fail '解压后找不到 node.exe' }\r\n" +
+                "}\r\n" +
+                "\r\n" +
+                "$nodeBin = Split-Path -Parent $nodeExe\r\n" +
+                "if ($env:PATH -notlike ('*' + $nodeBin + '*')) { $env:PATH = $nodeBin + ';' + $env:PATH }\r\n" +
+                "Log ((& $nodeExe --version) + ' @ ' + $nodeExe)\r\n" +
+                "\r\n" +
+                "# ---------- 2. npm 全局安装 ----------\r\n" +
+                "$npmCmd = Join-Path $nodeBin 'npm.cmd'\r\n" +
+                "if (-not (Test-Path $npmCmd)) { $npmCmd = 'npm.cmd' }\r\n" +
+                "\r\n" +
+                "# edge-js 的安装脚本在 Windows 上会 spawn `dotnet build`；没装 .NET SDK 的机器\r\n" +
+                "# 会以 ENOENT 让 npm 退出码 1。此时跳过安装脚本，装完自己补 VC 运行库 DLL\r\n" +
+                "#（与托盘 EdgeNativeSupport.InstallArgs/Repair 同一策略）。\r\n" +
+                "$hasDotnet = $null -ne (Get-Command dotnet.exe -ErrorAction SilentlyContinue)\r\n" +
+                "$npmArgs = @('install', '-g', '@atlisp/mcp@latest', '--loglevel=error', ('--registry=' + $Registry))\r\n" +
+                "if (-not $hasDotnet) { $npmArgs += '--ignore-scripts' }\r\n" +
+                "Log ('安装 @lisp/mcp（源 ' + $Registry + '，dotnet=' + $hasDotnet + '）')\r\n" +
+                "& $npmCmd @npmArgs\r\n" +
+                "if ($LASTEXITCODE -ne 0) { Fail ('npm install 失败（退出码 ' + $LASTEXITCODE + '）') }\r\n" +
+                "\r\n" +
+                "# ---------- 3. 自检 ----------\r\n" +
+                "$root = (& $npmCmd root -g | Out-String).Trim()\r\n" +
+                "$manifest = Join-Path $root '@atlisp\\mcp\\package.json'\r\n" +
+                "if (-not (Test-Path $manifest)) { Fail ('安装后找不到 ' + $manifest) }\r\n" +
+                "$version = (Get-Content $manifest -Raw | ConvertFrom-Json).version\r\n" +
+                "Log ('已安装 @lisp/mcp ' + $version)\r\n" +
+                "\r\n" +
+                "if (-not $hasDotnet) {\r\n" +
+                "    # 被 --ignore-scripts 跳过的安装脚本本该做的事：把 lib\\native\\win32\\<arch>\\*.dll\r\n" +
+                "    # 复制到各 node-abi 子目录（缺 msvcp140.dll 时 require('edge-js') 会直接失败）\r\n" +
+                "    $edgeCandidates = @((Join-Path $root 'edge-js'), (Join-Path $root '@atlisp\\mcp\\node_modules\\edge-js'))\r\n" +
+                "    foreach ($edgeDir in $edgeCandidates) {\r\n" +
+                "        if (-not (Test-Path $edgeDir)) { continue }\r\n" +
+                "        $winRoot = Join-Path $edgeDir 'lib\\native\\win32'\r\n" +
+                "        if (-not (Test-Path $winRoot)) { continue }\r\n" +
+                "        foreach ($archDir in Get-ChildItem -Path $winRoot -Directory -ErrorAction SilentlyContinue) {\r\n" +
+                "            foreach ($dll in @('concrt140.dll', 'msvcp140.dll', 'vccorlib140.dll', 'vcruntime140.dll')) {\r\n" +
+                "                $dllPath = Join-Path $archDir.FullName $dll\r\n" +
+                "                if (-not (Test-Path $dllPath)) { continue }\r\n" +
+                "                foreach ($abiDir in Get-ChildItem -Path $archDir.FullName -Directory -ErrorAction SilentlyContinue) {\r\n" +
+                "                    Copy-Item -Path $dllPath -Destination (Join-Path $abiDir.FullName $dll) -Force\r\n" +
+                "                }\r\n" +
+                "            }\r\n" +
+                "        }\r\n" +
+                "    }\r\n" +
+                "    Log '已补齐 edge-js 原生 DLL'\r\n" +
+                "}\r\n" +
+                "\r\n" +
+                "Log '自检：edge-js 原生模块'\r\n" +
+                "& $nodeExe -e 'require(''edge-js'')'\r\n" +
+                "if ($LASTEXITCODE -ne 0) {\r\n" +
+                "    Write-Host '[atlisp] 警告：edge-js 加载失败，CAD 连接不可用；请安装 VC++ 2015-2022 运行库后重装 @atlisp/mcp。' -ForegroundColor Yellow\r\n" +
+                "}\r\n" +
+                "\r\n" +
+                "Write-Host ''\r\n" +
+                "Log '完成。下一步：'\r\n" +
+                "Write-Host '  1) 在本机运行托盘 AtlispTray.exe（自动拉起服务，菜单里可写入客户端配置）；'\r\n" +
+                "Write-Host '  2) 或在 MCP 客户端里手工添加 stdio 服务（把下面整行粘进配置）：'\r\n" +
+                "Write-Host ('     {\"mcpServers\":{\"atlisp\":{\"command\":\"' + $nodeExe + '\",\"args\":[\"' + (Join-Path $root '@atlisp\\mcp\\src\\atlisp-mcp.js') + '\"]}}}')\r\n" +
+                "exit 0\r\n";
+        }
+    }
+
+    /// <summary>本机检测到的一个 MCP 客户端（只负责写配置，不启动它）。</summary>
+    internal sealed class ClientTarget
+    {
+        public string Key;
+        public string Title;
+        public string ConfigPath;
+        /// <summary>顶层容器键：mcpServers / servers / mcp。</summary>
+        public string Container;
+        /// <summary>true 写 HTTP(url)；false 写 stdio(command/args)。</summary>
+        public bool HttpStyle;
+        /// <summary>
+        /// HTTP 条目只写 url，不写 type（WorkBuddy 的官方示例就是纯 url；
+        /// VSCode 要求 type=http，opencode 要 type=remote，各有各的写法）。
+        /// </summary>
+        public bool UrlOnly;
+        /// <summary>写完之后要提醒用户做的一步（例如 WorkBuddy 的「信任」）。</summary>
+        public string TrustNote;
+    }
+
+    /// <summary>
+    /// 把「@lisp/mcp 已装好」变成「客户端里真的能用」。
+    ///
+    /// 托盘以前只装服务，用户还得自己去翻各客户端的配置文件手写 JSON——这是整个
+    /// 自动部署链条里最后、也最容易断的一环。这里只做**合并写入**：
+    ///   · 保留文件里已有的其它 server / 其它顶层键；
+    ///   · 写之前先备份成 &lt;文件&gt;.bak-时间戳；
+    ///   · 文件不是合法 JSON 时一律跳过，绝不清空用户配置。
+    ///
+    /// 结构化客户端写 HTTP（复用托盘已启动的服务，避免再起一个进程抢 CAD）；
+    /// 只支持 stdio 的客户端（Claude Desktop / Cursor）写 node + 脚本路径。
+    /// </summary>
+    internal static class ClientConfigurator
+    {
+        public const string ServerName = "atlisp";
+
+        public static List<ClientTarget> Detect()
+        {
+            List<ClientTarget> list = new List<ClientTarget>();
+            string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+            AddIfPresent(list, Make("claude", "Claude Desktop",
+                Path.Combine(appData, "Claude", "claude_desktop_config.json"),
+                "mcpServers", false), Path.Combine(appData, "Claude"));
+
+            AddIfPresent(list, Make("cursor", "Cursor",
+                Path.Combine(profile, ".cursor", "mcp.json"),
+                "mcpServers", false), Path.Combine(profile, ".cursor"));
+
+            AddIfPresent(list, Make("vscode", "VSCode",
+                Path.Combine(appData, "Code", "User", "mcp.json"),
+                "servers", true), Path.Combine(appData, "Code", "User"));
+
+            AddIfPresent(list, Make("opencode", "opencode",
+                Path.Combine(profile, ".config", "opencode", "opencode.json"),
+                "mcp", true), Path.Combine(profile, ".config", "opencode"));
+
+            DetectWorkBuddy(list, profile);
+
+            return list;
+        }
+
+        /// <summary>
+        /// WorkBuddy 有两个发行版，配置目录不同（都是 mcpServers + stdio 结构）：
+        ///   国内版（workbuddy.cn）      → %USERPROFILE%\.workbuddy\mcp.json
+        ///   国际版（WorkBuddy AI）      → %USERPROFILE%\.workbuddy-ai\mcp.json
+        /// 先看配置目录在不在；都没有再看安装清单，避免给没装的版本凭空建目录。
+        /// </summary>
+        private static void DetectWorkBuddy(List<ClientTarget> list, string profile)
+        {
+            string cnDir = Path.Combine(profile, ".workbuddy");
+            string intlDir = Path.Combine(profile, ".workbuddy-ai");
+
+            bool cn = PathExists(cnDir) || PathExists(Path.Combine(cnDir, "mcp.json"));
+            bool intl = PathExists(intlDir) || PathExists(Path.Combine(intlDir, "mcp.json"));
+
+            if (!cn && !intl)
+            {
+                bool? international = DetectWorkBuddyEdition();
+                if (international == true) intl = true;
+                else if (international == false) cn = true;
+            }
+
+            if (cn)
+            {
+                list.Add(MakeWorkBuddy("workbuddy", "WorkBuddy（国内版）",
+                    Path.Combine(cnDir, "mcp.json")));
+            }
+            if (intl)
+            {
+                list.Add(MakeWorkBuddy("workbuddy-ai", "WorkBuddy AI（国际版）",
+                    Path.Combine(intlDir, "mcp.json")));
+            }
+        }
+
+        private static ClientTarget MakeWorkBuddy(string key, string title, string configPath)
+        {
+            ClientTarget target = Make(key, title, configPath, "mcpServers", true);
+            // WorkBuddy 的远程条目就是纯 {"url": "..."}（腾讯位置服务官方示例如此）：
+            // 复用托盘已经在跑的服务，不再另起一个 atlisp-mcp 进程去抢 CAD。
+            target.UrlOnly = true;
+            target.TrustNote = "首次写入后需在 WorkBuddy「连接器」里点一次「信任」才会启用";
+            return target;
+        }
+
+        /// <summary>
+        /// 从「应用和功能」清单判断装的是哪个版本。判断不出来返回 null。
+        /// DisplayName 形如 "WorkBuddy"/"WorkBuddy AI"；只扫 HKCU（Electron 应用
+        /// 默认按用户安装），读不了注册表就当没装。
+        /// </summary>
+        private static bool? DetectWorkBuddyEdition()
+        {
+            try
+            {
+                using (RegistryKey root = Registry.CurrentUser.OpenSubKey(
+                    @"Software\Microsoft\Windows\CurrentVersion\Uninstall"))
+                {
+                    if (root == null) return null;
+                    string[] names = root.GetSubKeyNames();
+                    for (int i = 0; i < names.Length; i++)
+                    {
+                        using (RegistryKey sub = root.OpenSubKey(names[i]))
+                        {
+                            if (sub == null) continue;
+                            string display = sub.GetValue("DisplayName") as string;
+                            if (string.IsNullOrEmpty(display)) continue;
+                            if (display.IndexOf("WorkBuddy", StringComparison.OrdinalIgnoreCase) < 0)
+                            {
+                                continue;
+                            }
+                            return display.IndexOf("AI", StringComparison.OrdinalIgnoreCase) >= 0;
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLog.Write("探测 WorkBuddy 版本失败: " + ex.Message);
+            }
+            return null;
+        }
+
+        private static bool PathExists(string path)
+        {
+            try
+            {
+                return Directory.Exists(path) || File.Exists(path);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static ClientTarget Make(string key, string title, string configPath,
+            string container, bool httpStyle)
+        {
+            ClientTarget target = new ClientTarget();
+            target.Key = key;
+            target.Title = title;
+            target.ConfigPath = configPath;
+            target.Container = container;
+            target.HttpStyle = httpStyle;
+            return target;
+        }
+
+        private static void AddIfPresent(List<ClientTarget> list, ClientTarget target, string dir)
+        {
+            bool present = false;
+            try
+            {
+                present = Directory.Exists(dir) || File.Exists(target.ConfigPath);
+            }
+            catch
+            {
+            }
+            if (present) list.Add(target);
+        }
+
+        public static bool IsConfigured(ClientTarget target)
+        {
+            try
+            {
+                if (!File.Exists(target.ConfigPath)) return false;
+                string text = File.ReadAllText(target.ConfigPath, Encoding.UTF8);
+                if (string.IsNullOrEmpty(text.Trim())) return false;
+                JavaScriptSerializer serializer = new JavaScriptSerializer();
+                Dictionary<string, object> root =
+                    serializer.Deserialize<Dictionary<string, object>>(text);
+                if (root == null) return false;
+                object containerObj;
+                if (!root.TryGetValue(target.Container, out containerObj)) return false;
+                Dictionary<string, object> container = containerObj as Dictionary<string, object>;
+                return container != null && container.ContainsKey(ServerName);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>写入（或更新）atlisp 条目。返回一行结果，成功以「已写入」开头。</summary>
+        public static string Apply(ClientTarget target, ServerInfo info, int port)
+        {
+            if (target == null) return "跳过：客户端为空";
+            if (!target.HttpStyle &&
+                (info == null || string.IsNullOrEmpty(info.NodePath) ||
+                 string.IsNullOrEmpty(info.ScriptPath)))
+            {
+                return "跳过 " + target.Title + "：未安装 @lisp/mcp（stdio 配置需要 node + 脚本路径）";
+            }
+
+            try
+            {
+                Dictionary<string, object> root = new Dictionary<string, object>();
+                bool hadFile = File.Exists(target.ConfigPath);
+                if (hadFile)
+                {
+                    string text = File.ReadAllText(target.ConfigPath, Encoding.UTF8);
+                    if (!string.IsNullOrEmpty(text.Trim()))
+                    {
+                        try
+                        {
+                            JavaScriptSerializer serializer = new JavaScriptSerializer();
+                            Dictionary<string, object> loaded =
+                                serializer.Deserialize<Dictionary<string, object>>(text);
+                            if (loaded != null) root = loaded;
+                        }
+                        catch (Exception ex)
+                        {
+                            return "跳过 " + target.Title + "：配置文件不是合法 JSON（未改动）：" +
+                                ex.Message;
+                        }
+                    }
+                    Backup(target.ConfigPath);
+                }
+
+                object containerObj;
+                Dictionary<string, object> container;
+                if (root.TryGetValue(target.Container, out containerObj))
+                {
+                    container = containerObj as Dictionary<string, object>;
+                    if (container == null)
+                    {
+                        return "跳过 " + target.Title + "：配置里的 \"" + target.Container +
+                            "\" 不是对象（未改动）";
+                    }
+                }
+                else
+                {
+                    container = new Dictionary<string, object>();
+                    root[target.Container] = container;
+                }
+
+                container[ServerName] = BuildEntry(target, info, port);
+                string dir = Path.GetDirectoryName(target.ConfigPath);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                File.WriteAllText(target.ConfigPath, JsonPretty.Write(root) + Environment.NewLine,
+                    new UTF8Encoding(false));
+                string note = string.IsNullOrEmpty(target.TrustNote) ? "" : "；" + target.TrustNote;
+                return "已写入 " + target.Title + "：" + target.ConfigPath + note;
+            }
+            catch (Exception ex)
+            {
+                return "写入 " + target.Title + " 失败：" + ex.Message;
+            }
+        }
+
+        private static Dictionary<string, object> BuildEntry(ClientTarget target,
+            ServerInfo info, int port)
+        {
+            Dictionary<string, object> entry = new Dictionary<string, object>();
+            if (string.Equals(target.Key, "opencode", StringComparison.OrdinalIgnoreCase))
+            {
+                // opencode：本地服务用 remote 描述，enabled 必须显式给
+                entry["type"] = "remote";
+                entry["url"] = "http://127.0.0.1:" + port + "/mcp";
+                entry["enabled"] = true;
+                return entry;
+            }
+            if (target.HttpStyle)
+            {
+                entry["url"] = "http://127.0.0.1:" + port + "/mcp";
+                if (!target.UrlOnly)
+                {
+                    entry["type"] = "http";
+                }
+                return entry;
+            }
+
+            entry["command"] = info.NodePath;
+            entry["args"] = new object[] { info.ScriptPath };
+            return entry;
+        }
+
+        private static void Backup(string path)
+        {
+            try
+            {
+                string backup = path + ".bak-" + DateTime.Now.ToString("yyyyMMdd-HHmmss");
+                File.Copy(path, backup, true);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Write("备份客户端配置失败（继续写入）: " + ex.Message);
+            }
+        }
+    }
+
+    /// <summary>
+    /// 极简 JSON 美化输出（JavaScriptSerializer 只会输出一行）。
+    /// 客户端配置是要被人手工编辑的，一行 JSON 没法用；这里只处理
+    /// Dictionary/数组/字符串/数字/布尔/null 这几种 JavaScriptSerializer 会产出的类型。
+    /// </summary>
+    internal static class JsonPretty
+    {
+        public static string Write(object value)
+        {
+            StringBuilder builder = new StringBuilder();
+            WriteValue(builder, value, 0);
+            return builder.ToString();
+        }
+
+        private static void WriteValue(StringBuilder builder, object value, int indent)
+        {
+            if (value == null)
+            {
+                builder.Append("null");
+                return;
+            }
+
+            string text = value as string;
+            if (text != null)
+            {
+                builder.Append(Quote(text));
+                return;
+            }
+            if (value is bool)
+            {
+                builder.Append(((bool)value) ? "true" : "false");
+                return;
+            }
+            if (value is int || value is long || value is decimal || value is double ||
+                value is float || value is short || value is byte)
+            {
+                builder.Append(Convert.ToString(value, CultureInfo.InvariantCulture));
+                return;
+            }
+            // JavaScriptSerializer 会把「像日期的字符串」反序列化成 DateTime，
+            // 直接 ToString 会输出不带引号的值，把整份配置变成非法 JSON。
+            if (value is DateTime)
+            {
+                builder.Append(Quote(((DateTime)value).ToString("o", CultureInfo.InvariantCulture)));
+                return;
+            }
+
+            Dictionary<string, object> map = value as Dictionary<string, object>;
+            if (map != null)
+            {
+                if (map.Count == 0)
+                {
+                    builder.Append("{}");
+                    return;
+                }
+                builder.Append('{');
+                int index = 0;
+                foreach (KeyValuePair<string, object> pair in map)
+                {
+                    if (index > 0) builder.Append(',');
+                    builder.AppendLine();
+                    Indent(builder, indent + 1);
+                    builder.Append(Quote(pair.Key)).Append(": ");
+                    WriteValue(builder, pair.Value, indent + 1);
+                    index++;
+                }
+                builder.AppendLine();
+                Indent(builder, indent);
+                builder.Append('}');
+                return;
+            }
+
+            System.Collections.IEnumerable sequence = value as System.Collections.IEnumerable;
+            if (sequence != null)
+            {
+                List<object> items = new List<object>();
+                foreach (object item in sequence) items.Add(item);
+                if (items.Count == 0)
+                {
+                    builder.Append("[]");
+                    return;
+                }
+                builder.Append('[');
+                for (int i = 0; i < items.Count; i++)
+                {
+                    if (i > 0) builder.Append(',');
+                    builder.AppendLine();
+                    Indent(builder, indent + 1);
+                    WriteValue(builder, items[i], indent + 1);
+                }
+                builder.AppendLine();
+                Indent(builder, indent);
+                builder.Append(']');
+                return;
+            }
+
+            builder.Append(Quote(Convert.ToString(value, CultureInfo.InvariantCulture)));
+        }
+
+        private static void Indent(StringBuilder builder, int indent)
+        {
+            for (int i = 0; i < indent; i++) builder.Append("  ");
+        }
+
+        private static string Quote(string value)
+        {
+            StringBuilder builder = new StringBuilder(value.Length + 2);
+            builder.Append('"');
+            for (int i = 0; i < value.Length; i++)
+            {
+                char ch = value[i];
+                switch (ch)
+                {
+                    case '"': builder.Append("\\\""); break;
+                    case '\\': builder.Append("\\\\"); break;
+                    case '\n': builder.Append("\\n"); break;
+                    case '\r': builder.Append("\\r"); break;
+                    case '\t': builder.Append("\\t"); break;
+                    default:
+                        if (ch < ' ')
+                        {
+                            builder.Append("\\u");
+                            builder.Append(((int)ch).ToString("x4", CultureInfo.InvariantCulture));
+                        }
+                        else
+                        {
+                            builder.Append(ch);
+                        }
+                        break;
+                }
+            }
+            builder.Append('"');
+            return builder.ToString();
+        }
+    }
+
+    /// <summary>部署自检的一行：状态 + 说明 + 是否可一键修复。</summary>
+    internal sealed class DeployCheck
+    {
+        public string Key;
+        public string Title;
+        public string Detail;
+        public bool Ok;
+        public bool Fixable;
+        /// <summary>「修复」菜单/按钮上显示的动作名，例如「安装 Node.js」。</summary>
+        public string FixText;
+    }
+
+    /// <summary>
+    /// 部署自检：把「装完能不能用」拆成可逐项修复的检查项。
+    ///
+    /// 自动补齐（AutoBootstrap）只关心「缺什么装什么」，装完就没下文了；
+    /// 实际踩过的坑是「装成功但跑不起来」——edge-js 原生 DLL 没补齐、npm 装成了
+    /// 镜像上的旧版本、客户端配置没写导致用户以为没装。这里把这些都变成显式检查项，
+    /// 让部署中心能一眼看出断在哪一步。
+    ///
+    /// probe=false 时只用本地文件/路径判断（不 spawn 进程），供界面定时刷新；
+    /// probe=true 才真的跑 `node --version` 和 `require('edge-js')`。
+    /// </summary>
+    internal static class DeployInspector
+    {
+        public const int MinNodeMajor = 18;
+
+        public static List<DeployCheck> Inspect(TrayConfig config, ServerInfo info,
+            bool probe, bool serviceOk)
+        {
+            List<DeployCheck> list = new List<DeployCheck>();
+            if (info == null) info = new ServerInfo();
+
+            list.Add(InspectNode(info, probe));
+            list.Add(InspectNpm(info));
+            list.Add(InspectPackage(info));
+            list.Add(InspectEdgeJs(info, probe));
+            list.Add(InspectService(config, serviceOk));
+            list.Add(InspectClients(info, config));
+            list.Add(InspectAutostart());
+            list.Add(InspectDeployScript());
+            return list;
+        }
+
+        private static DeployCheck Create(string key, string title, bool fixable, string fixText)
+        {
+            DeployCheck check = new DeployCheck();
+            check.Key = key;
+            check.Title = title;
+            check.Fixable = fixable;
+            check.FixText = fixText;
+            return check;
+        }
+
+        private static DeployCheck InspectNode(ServerInfo info, bool probe)
+        {
+            DeployCheck check = Create("node", "Node.js 运行时", true, "安装 Node.js");
+            if (string.IsNullOrEmpty(info.NodePath))
+            {
+                check.Ok = false;
+                check.Detail = "未检测到（托盘会自动下载免安装版，不需要管理员权限）";
+                return check;
+            }
+            if (!probe)
+            {
+                check.Ok = true;
+                check.Detail = info.NodePath;
+                return check;
+            }
+
+            int code = -1;
+            string output = "";
+            try
+            {
+                output = ProcessRunner.Run(info.NodePath, "--version", 8000, out code).Trim();
+            }
+            catch (Exception ex)
+            {
+                output = ex.Message;
+            }
+            int major = ParseMajor(output);
+            check.Ok = code == 0 && major >= MinNodeMajor;
+            check.Detail = (string.IsNullOrEmpty(output) ? "无法执行" : output) + " · " + info.NodePath;
+            if (!check.Ok)
+            {
+                check.Detail += "（需要 v" + MinNodeMajor + " 及以上）";
+            }
+            return check;
+        }
+
+        private static DeployCheck InspectNpm(ServerInfo info)
+        {
+            DeployCheck check = Create("npm", "npm 包管理器", true, "安装 Node.js");
+            bool ok = !string.IsNullOrEmpty(info.NpmPath) || !string.IsNullOrEmpty(info.NpmCliPath);
+            check.Ok = ok;
+            check.Detail = ok
+                ? (string.IsNullOrEmpty(info.NpmCliPath) ? info.NpmPath : info.NpmCliPath)
+                : "未检测到（随 Node.js 一起安装）";
+            return check;
+        }
+
+        private static DeployCheck InspectPackage(ServerInfo info)
+        {
+            DeployCheck check = Create("mcp", "@lisp/mcp 服务包", true, "安装 @lisp/mcp");
+            if (!info.IsInstalled)
+            {
+                check.Ok = false;
+                check.Detail = "未安装（托盘会自动执行 npm install -g @atlisp/mcp）";
+                return check;
+            }
+            check.Ok = true;
+            check.Detail = info.VersionText + " · " + info.ScriptPath;
+            return check;
+        }
+
+        private static DeployCheck InspectEdgeJs(ServerInfo info, bool probe)
+        {
+            DeployCheck check = Create("edge", "edge-js 原生模块（连接 CAD）", true, "补齐原生文件");
+            bool present = EdgeNativeSupport.NativeFilesPresent(info);
+            if (probe && info.IsInstalled && !string.IsNullOrEmpty(info.NodePath))
+            {
+                bool ok;
+                check.Detail = EdgeNativeSupport.ProbeLoad(info, out ok);
+                check.Ok = ok;
+                return check;
+            }
+            check.Ok = present;
+            check.Detail = present
+                ? "原生文件已就位（点「刷新」实际加载验证）"
+                : "缺少原生文件（先装 @lisp/mcp，再点修复）";
+            return check;
+        }
+
+        private static DeployCheck InspectService(TrayConfig config, bool serviceOk)
+        {
+            DeployCheck check = Create("server", "MCP 服务（端口 " + config.Port + "）", true, "启动服务");
+            check.Ok = serviceOk;
+            check.Detail = serviceOk ? "健康检查通过" : "未运行 / 无响应";
+            return check;
+        }
+
+        private static DeployCheck InspectClients(ServerInfo info, TrayConfig config)
+        {
+            DeployCheck check = Create("clients", "AI 客户端接入", true, "写入客户端配置");
+            List<ClientTarget> targets = ClientConfigurator.Detect();
+            if (targets.Count == 0)
+            {
+                check.Ok = true;
+                check.Fixable = false;
+                check.Detail = "未检测到 Claude Desktop / Cursor / VSCode / opencode / WorkBuddy（跳过）";
+                return check;
+            }
+
+            int configured = 0;
+            StringBuilder builder = new StringBuilder();
+            for (int i = 0; i < targets.Count; i++)
+            {
+                bool done = ClientConfigurator.IsConfigured(targets[i]);
+                if (done) configured++;
+                if (builder.Length > 0) builder.Append("、");
+                builder.Append(targets[i].Title);
+                builder.Append(done ? " ✓" : " ✗");
+            }
+            check.Ok = configured == targets.Count;
+            check.Detail = "检测到 " + targets.Count + " 个：" + builder +
+                (check.Ok ? "" : "（点修复写入 atlisp 条目）") +
+                (config.AutoConfigureClients ? " · 启动时自动写入" : "");
+            return check;
+        }
+
+        private static DeployCheck InspectAutostart()
+        {
+            DeployCheck check = Create("autostart", "随 Windows 启动", true, "开启开机自启");
+            bool enabled = AutostartHelper.IsEnabled();
+            check.Ok = enabled;
+            check.Detail = enabled ? "已开启" : "未开启（重启后托盘不会自动运行）";
+            return check;
+        }
+
+        private static DeployCheck InspectDeployScript()
+        {
+            DeployCheck check = Create("script", "批量部署脚本", true, "生成部署脚本");
+            string path = BatchDeployScript.ScriptPath;
+            bool exists = false;
+            try { exists = File.Exists(path); } catch { }
+            check.Ok = exists;
+            check.Detail = exists ? path : "未生成（给局域网内其它机器用的 PowerShell 脚本）";
+            return check;
+        }
+
+        public static string ToText(IEnumerable<DeployCheck> checks)
+        {
+            StringBuilder builder = new StringBuilder();
+            builder.AppendLine("@lisp 部署自检  " +
+                DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
+            int pending = 0;
+            if (checks != null)
+            {
+                foreach (DeployCheck check in checks)
+                {
+                    if (!check.Ok) pending++;
+                    builder.AppendLine((check.Ok ? "[√] " : "[×] ") +
+                        check.Title + "：" + check.Detail);
+                }
+            }
+            builder.AppendLine();
+            builder.AppendLine(pending == 0 ? "结论：全部就绪。" : "结论：" + pending + " 项待处理。");
+            builder.AppendLine("托盘日志：" + Paths.TrayLogPath);
+            return builder.ToString();
+        }
+
+        private static int ParseMajor(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return -1;
+            Match match = Regex.Match(text, @"v?(\d+)\.");
+            if (!match.Success) return -1;
+            int major;
+            if (!int.TryParse(match.Groups[1].Value, NumberStyles.Integer,
+                CultureInfo.InvariantCulture, out major))
+            {
+                return -1;
+            }
+            return major;
+        }
+
+        public static string FirstLine(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            string[] lines = text.Replace("\r", "").Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i].Trim();
+                if (line.Length > 0) return line;
+            }
+            return "";
+        }
+    }
+
+    /// <summary>
+    /// 部署中心：把自动部署的每一步显式列出来，能看出「断在哪」，并能单独重跑。
+    ///
+    /// 只读自检走本地文件判断（2 秒刷新一次不心疼）；点「刷新/一键部署」才跑
+    /// `node --version` 和 `require('edge-js')`（后台线程，避免卡界面）。
+    /// </summary>
+    internal sealed class DeployCenterForm : Form
+    {
+        private readonly TrayApplication _owner;
+        private readonly ListView _list;
+        private readonly Label _summary;
+        private readonly Button _deployButton;
+        private readonly Button _fixButton;
+        private readonly Button _clientsButton;
+        private readonly Button _scriptButton;
+        private readonly Button _copyButton;
+        private readonly Button _refreshButton;
+        private readonly System.Windows.Forms.Timer _timer;
+
+        private List<DeployCheck> _checks = new List<DeployCheck>();
+        private volatile List<DeployCheck> _pending;
+        private volatile bool _probing;
+        private string _selectedKey;
+
+        public DeployCenterForm(TrayApplication owner)
+        {
+            _owner = owner;
+            Text = "@lisp 部署中心";
+            Width = 880;
+            Height = 500;
+            MinimumSize = new Size(720, 380);
+            StartPosition = FormStartPosition.CenterScreen;
+            ShowInTaskbar = true;
+            Icon = IconFactory.Create(ServerState.Starting);
+
+            _summary = new Label();
+            _summary.Dock = DockStyle.Fill;
+            _summary.AutoSize = false;
+            _summary.Padding = new Padding(12, 9, 12, 4);
+            _summary.Text = "正在自检…";
+
+            _list = new ListView();
+            _list.Dock = DockStyle.Fill;
+            _list.View = View.Details;
+            _list.FullRowSelect = true;
+            _list.MultiSelect = false;
+            _list.HideSelection = false;
+            _list.HeaderStyle = ColumnHeaderStyle.Nonclickable;
+            _list.ShowItemToolTips = true;
+            _list.Columns.Add("检查项", 210, HorizontalAlignment.Left);
+            _list.Columns.Add("状态", 60, HorizontalAlignment.Left);
+            _list.Columns.Add("说明", 560, HorizontalAlignment.Left);
+            _list.SelectedIndexChanged += delegate
+            {
+                if (_list.SelectedItems.Count == 0) return;
+                _selectedKey = _list.SelectedItems[0].Name;
+                UpdateButtons();
+            };
+            _list.DoubleClick += delegate
+            {
+                if (!string.IsNullOrEmpty(_selectedKey)) FixSelected();
+            };
+
+            _deployButton = MakeButton("一键部署", 100);
+            _deployButton.Click += delegate
+            {
+                _owner.StartOneClickDeploy();
+                StartProbe();
+            };
+
+            _fixButton = MakeButton("修复选中", 100);
+            _fixButton.Enabled = false;
+            _fixButton.Click += delegate { FixSelected(); };
+
+            _clientsButton = MakeButton("接入客户端", 110);
+            _clientsButton.Click += delegate
+            {
+                _owner.ConfigureClients();
+                StartProbe();
+            };
+
+            _scriptButton = MakeButton("批量脚本", 100);
+            _scriptButton.Click += delegate
+            {
+                _owner.WriteBatchDeployScript();
+                StartProbe();
+            };
+
+            _refreshButton = MakeButton("刷新", 80);
+            _refreshButton.Click += delegate { StartProbe(); };
+
+            _copyButton = MakeButton("复制报告", 100);
+            _copyButton.Click += delegate
+            {
+                try { Clipboard.SetText(DeployInspector.ToText(_checks)); }
+                catch (Exception ex) { AppLog.Write("复制部署报告失败: " + ex.Message); }
+            };
+
+            Button closeButton = MakeButton("关闭", 80);
+            closeButton.Click += delegate { Close(); };
+
+            FlowLayoutPanel buttons = new FlowLayoutPanel();
+            buttons.Dock = DockStyle.Fill;
+            buttons.FlowDirection = FlowDirection.RightToLeft;
+            buttons.WrapContents = false;
+            buttons.Padding = new Padding(0, 6, 10, 6);
+            buttons.Controls.Add(closeButton);
+            buttons.Controls.Add(_copyButton);
+            buttons.Controls.Add(_refreshButton);
+            buttons.Controls.Add(_scriptButton);
+            buttons.Controls.Add(_clientsButton);
+            buttons.Controls.Add(_fixButton);
+            buttons.Controls.Add(_deployButton);
+
+            TableLayoutPanel layout = new TableLayoutPanel();
+            layout.Dock = DockStyle.Fill;
+            layout.ColumnCount = 1;
+            layout.RowCount = 3;
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
+            layout.Controls.Add(_summary, 0, 0);
+            layout.Controls.Add(_list, 0, 1);
+            layout.Controls.Add(buttons, 0, 2);
+            Controls.Add(layout);
+
+            _timer = new System.Windows.Forms.Timer();
+            _timer.Interval = 2000;
+            _timer.Tick += delegate { OnTick(); };
+            _timer.Start();
+
+            Shown += delegate
+            {
+                RefreshCheap();
+                StartProbe();
+            };
+            FormClosed += delegate
+            {
+                try { _timer.Stop(); _timer.Dispose(); } catch { }
+            };
+        }
+
+        private static Button MakeButton(string text, int width)
+        {
+            Button button = new Button();
+            button.Text = text;
+            button.Width = width;
+            button.Height = 28;
+            button.Margin = new Padding(6, 0, 0, 0);
+            return button;
+        }
+
+        private void OnTick()
+        {
+            List<DeployCheck> result = _pending;
+            if (result != null)
+            {
+                _pending = null;
+                _checks = result;
+                Render(true);
+            }
+            else
+            {
+                RefreshCheap();
+            }
+            UpdateButtons();
+        }
+
+        /// <summary>只读刷新：不 spawn 进程，可以 2 秒一次。</summary>
+        private void RefreshCheap()
+        {
+            try
+            {
+                _checks = _owner.InspectDeploy(false);
+                Render(false);
+            }
+            catch (Exception ex)
+            {
+                AppLog.Write("部署中心刷新失败: " + ex.Message);
+            }
+        }
+
+        private void StartProbe()
+        {
+            if (_probing) return;
+            _probing = true;
+            _summary.Text = "正在自检…（node --version / require(edge-js)）";
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    _pending = _owner.InspectDeploy(true);
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Write("部署自检失败: " + ex.Message);
+                }
+                finally
+                {
+                    _probing = false;
+                }
+            });
+        }
+
+        private void Render(bool full)
+        {
+            if (IsDisposed || _list.IsDisposed) return;
+            string keep = _selectedKey;
+            _list.BeginUpdate();
+            try
+            {
+                _list.Items.Clear();
+                int pending = 0;
+                for (int i = 0; i < _checks.Count; i++)
+                {
+                    DeployCheck check = _checks[i];
+                    if (!check.Ok) pending++;
+                    ListViewItem item = new ListViewItem(check.Title);
+                    item.Name = check.Key;
+                    item.SubItems.Add(check.Ok ? "✓" : "×");
+                    item.SubItems.Add(check.Detail ?? "");
+                    item.ToolTipText = check.Detail ?? "";
+                    item.ForeColor = check.Ok ? Color.ForestGreen : Color.Firebrick;
+                    _list.Items.Add(item);
+                    if (!string.IsNullOrEmpty(keep) && keep == check.Key) item.Selected = true;
+                }
+                if (!string.IsNullOrEmpty(keep) && _list.SelectedItems.Count == 0)
+                {
+                    for (int i = 0; i < _list.Items.Count; i++)
+                    {
+                        if (_list.Items[i].Name == keep) { _list.Items[i].Selected = true; break; }
+                    }
+                }
+                string stage = _owner.DeployStageText;
+                if (!string.IsNullOrEmpty(stage))
+                {
+                    _summary.Text = stage;
+                }
+                else if (pending == 0)
+                {
+                    _summary.Text = "全部就绪：" + _checks.Count + " 项检查通过" +
+                        (full ? "（已实际加载 edge-js）" : "");
+                }
+                else
+                {
+                    _summary.Text = "还有 " + pending + " 项待处理（选中一项后点「修复选中」，或直接「一键部署」）";
+                }
+            }
+            finally
+            {
+                _list.EndUpdate();
+            }
+        }
+
+        private void UpdateButtons()
+        {
+            DeployCheck selected = null;
+            for (int i = 0; i < _checks.Count; i++)
+            {
+                if (_checks[i].Key == _selectedKey) { selected = _checks[i]; break; }
+            }
+            _fixButton.Enabled = selected != null && selected.Fixable && !selected.Ok;
+            _fixButton.Text = (selected != null && selected.Fixable && !string.IsNullOrEmpty(selected.FixText))
+                ? selected.FixText
+                : "修复选中";
+        }
+
+        private void FixSelected()
+        {
+            if (string.IsNullOrEmpty(_selectedKey)) return;
+            _owner.FixDeployItem(_selectedKey);
+            StartProbe();
+        }
+    }
+
     internal sealed class TrayApplication : ApplicationContext
     {
         private const string AgentChatUrl = "https://atlisp.cn/agent/chat";
@@ -4712,6 +6000,19 @@ namespace Atlisp.Tray
         private readonly ToolStripMenuItem _diagItem;
         private readonly ToolStripMenuItem _autoInstallItem;
         private readonly ToolStripMenuItem _autoUpgradeItem;
+
+        // 部署与接入：自检 / 重试 / 客户端配置 / 批量脚本
+        private readonly ToolStripMenuItem _deployMenu;
+        private readonly ToolStripMenuItem _deployCenterItem;
+        private readonly ToolStripMenuItem _retryDeployItem;
+        private readonly ToolStripMenuItem _clientsItem;
+        private readonly ToolStripMenuItem _autoClientsItem;
+        private readonly ToolStripMenuItem _batchDeployItem;
+        private DeployCenterForm _deployForm;
+        private string _deployStage;
+        private bool _clientsAutoConfigured;
+        private bool _runtimeSelfChecked;
+        private bool _firstDeployPromptDone;
 
         // 图纸知识库（atlisp-dwg-kb）子菜单。状态在后台线程检测、UI 线程渲染，
         // 与 HealthMonitor 的分工一致：菜单永远不因为知识库慢而卡住。
@@ -4902,6 +6203,34 @@ namespace Atlisp.Tray
             _autoUpgradeItem = new ToolStripMenuItem("自动升级 @lisp/mcp");
             _autoUpgradeItem.Click += delegate { ToggleAutoUpgrade(); };
 
+            _deployMenu = CreateSubmenu("部署与接入");
+            _deployCenterItem = new ToolStripMenuItem("部署中心 / 环境自检…");
+            _deployCenterItem.ToolTipText = "逐项列出 Node.js / @lisp/mcp / edge-js / 客户端配置 / 自启 / 服务状态，可单独修复";
+            _deployCenterItem.Click += delegate { ShowDeployCenter(); };
+
+            _retryDeployItem = new ToolStripMenuItem("立即重试自动部署");
+            _retryDeployItem.ToolTipText = "清掉失败退避并重新检测/安装（网络恢复后用这个，不必等 30 分钟）";
+            _retryDeployItem.Click += delegate { RetryAutoDeploy(); };
+
+            _clientsItem = new ToolStripMenuItem("写入 AI 客户端配置");
+            _clientsItem.ToolTipText = "把 atlisp 条目合并进已检测到的 Claude Desktop / Cursor / VSCode / opencode 配置（写前备份）";
+            _clientsItem.Click += delegate { ConfigureClients(); };
+
+            _autoClientsItem = new ToolStripMenuItem("环境就绪后自动写入客户端配置");
+            _autoClientsItem.Click += delegate { ToggleAutoConfigureClients(); };
+
+            _batchDeployItem = new ToolStripMenuItem("生成批量部署脚本…");
+            _batchDeployItem.ToolTipText = "生成可在其它 Windows 机器上运行的 PowerShell 部署脚本（GPO/PDQ/U 盘分发）";
+            _batchDeployItem.Click += delegate { WriteBatchDeployScript(); };
+
+            _deployMenu.DropDownItems.Add(_deployCenterItem);
+            _deployMenu.DropDownItems.Add(_retryDeployItem);
+            _deployMenu.DropDownItems.Add(new ToolStripSeparator());
+            _deployMenu.DropDownItems.Add(_clientsItem);
+            _deployMenu.DropDownItems.Add(_autoClientsItem);
+            _deployMenu.DropDownItems.Add(new ToolStripSeparator());
+            _deployMenu.DropDownItems.Add(_batchDeployItem);
+
             _dwgKbStatusItem = new ToolStripMenuItem("图纸知识库：检测中…");
             _dwgKbStatusItem.Enabled = false;
 
@@ -5027,6 +6356,7 @@ namespace Atlisp.Tray
             _menu.Items.Add(_dwgKbMenu);
             _menu.Items.Add(_logsMenu);
             _menu.Items.Add(_settingsMenu);
+            _menu.Items.Add(_deployMenu);
             _menu.Items.Add(_updateMenu);
             _menu.Items.Add(new ToolStripSeparator());
             _menu.Items.Add(aboutItem);
@@ -5183,6 +6513,7 @@ namespace Atlisp.Tray
                 {
                     _autoInstallDone = true;
                     _bootstrapMode = false;
+                    _deployStage = null;
                     if (_autoInstallFailures > 0)
                     {
                         _autoInstallFailures = 0;
@@ -5190,6 +6521,16 @@ namespace Atlisp.Tray
                     }
                     AppLog.Write("auto-install: 运行环境就绪 node=" + info.NodePath +
                         " version=" + info.VersionText);
+
+                    // 装完 ≠ 能用：真正 require 一次 edge-js（后台线程，不阻塞 UI）
+                    RunRuntimeSelfCheckAsync();
+
+                    // 只写已检测到的客户端，且默认关闭（改别人的编辑器配置属于越界操作）
+                    if (_config.AutoConfigureClients && !_clientsAutoConfigured)
+                    {
+                        _clientsAutoConfigured = true;
+                        ConfigureClients();
+                    }
 
                     if (_config.AutoStartServer || _startServerOnLaunch) EnsureServerStartedOnLaunch();
                     return;
@@ -5199,11 +6540,25 @@ namespace Atlisp.Tray
 
                 if (string.IsNullOrEmpty(info.NodePath))
                 {
+                    /* 看门狗：上一轮尝试既没有进行中的下载/任务，也没把环境装好，
+                       说明它半路死在某个早退分支里（例如 MSI 分支 TaskBusy 提前返回）。
+                       不在这里兜底的话，AutoBootstrap 每到 1 秒就调一次 StartPortableNode，
+                       而它因为 _portableNodeAttempted 直接 return —— 表现为「一直在按
+                       计划重试，实际什么都不做」。 */
+                    bool idle = _downloadJob == null && !TaskBusy() &&
+                        (_portableJob == null || _portableJob.Finished);
+                    if (_portableNodeAttempted && idle)
+                    {
+                        AppLog.Write("auto-install: 上一轮 Node.js 安装没有产出结果，转入退避重试");
+                        ScheduleAutoInstallRetry();
+                        return;
+                    }
                     StartPortableNode();
                     return;
                 }
 
                 _bootstrapMode = true;
+                _deployStage = "部署中：安装 @lisp/mcp";
                 AppLog.Write("auto-install: 正在安装 @lisp/mcp");
                 InstallServer();
             }
@@ -5220,9 +6575,21 @@ namespace Atlisp.Tray
             int minutes = _autoInstallFailures <= 1 ? 1 :
                 (_autoInstallFailures <= 2 ? 5 : 30);
             _autoInstallRetryAt = DateTime.UtcNow.AddMinutes(minutes);
+            _deployStage = _autoInstallFailures >= AutoInstallMaxFailures
+                ? "部署未完成（已重试 " + _autoInstallFailures + " 次，菜单「部署与接入」可手动重试）"
+                : "部署失败，" + minutes + " 分钟后自动重试";
+
+            /* 关键修复：以前 portable 下载失败后 _portableNodeAttempted 一直为 true，
+               之后每轮重试都在 StartPortableNode 里直接 return —— 看起来在退避，
+               实际上什么都不会再做，只能重启托盘。这里每轮重置，保证「下载 → MSI →
+               winget」这条降级链每次重试都重新走一遍。 */
+            _portableNodeAttempted = false;
+            _msiFallbackTried = false;
+
             AppLog.Write("auto-install 第 " + _autoInstallFailures +
                 " 次失败，" + minutes + " 分钟后重试");
             SaveBootstrapState();
+            ServerLocator.Invalidate();
         }
 
         /// <summary>
@@ -5276,6 +6643,292 @@ namespace Atlisp.Tray
             }
         }
 
+        // ---------- 部署与接入 ----------
+
+        /// <summary>部署中心标题栏用的一句话状态；为空表示没有正在进行的部署。</summary>
+        internal string DeployStageText
+        {
+            get
+            {
+                if (!string.IsNullOrEmpty(_deployStage)) return _deployStage;
+                if (_bootstrapMode) return "部署中…";
+                return null;
+            }
+        }
+
+        /// <summary>probe=true 会真的跑 node --version / require('edge-js')（慢，别在 UI 线程高频调用）。</summary>
+        internal List<DeployCheck> InspectDeploy(bool probe)
+        {
+            ServerInfo info = ServerLocator.Resolve(_config, false);
+            HealthSnapshot snapshot = _health.Snapshot;
+            bool serviceOk = snapshot != null && snapshot.Ok;
+            if (!serviceOk && _server != null)
+            {
+                serviceOk = _server.State == ServerState.Running;
+            }
+            return DeployInspector.Inspect(_config, info, probe, serviceOk);
+        }
+
+        private void ShowDeployCenter()
+        {
+            if (_deployForm != null && !_deployForm.IsDisposed)
+            {
+                _deployForm.Activate();
+                return;
+            }
+            _deployForm = new DeployCenterForm(this);
+            _deployForm.FormClosed += delegate { _deployForm = null; };
+            _deployForm.Show();
+        }
+
+        /// <summary>
+        /// 首次引导：环境不完整时问一次。只问一次（标记文件），静默启动不问，
+        /// 避免每次登录都弹框；之后仍可从菜单进入部署中心。
+        /// </summary>
+        private void MaybePromptFirstDeploy()
+        {
+            ServerInfo info = ServerLocator.Resolve(_config, false);
+            if (info.IsInstalled && !string.IsNullOrEmpty(info.NodePath)) return;
+
+            string marker = Path.Combine(Paths.DataDir, "deploy-prompted.txt");
+            try
+            {
+                if (File.Exists(marker)) return;
+            }
+            catch
+            {
+                // 读不了标记就按「没问过」处理
+            }
+            try
+            {
+                Directory.CreateDirectory(Paths.DataDir);
+                File.WriteAllText(marker, DateTime.Now.ToString("o", CultureInfo.InvariantCulture),
+                    new UTF8Encoding(false));
+            }
+            catch
+            {
+                // 标记写不了最多多问一次，不影响部署
+            }
+
+            DialogResult result = MessageBox.Show(
+                "检测到 @lisp MCP 的运行环境还不完整（Node.js / @lisp/mcp / 客户端配置）。\r\n\r\n" +
+                "是否现在打开部署中心并一键补齐？\r\n" +
+                "缺什么装什么，普通用户权限即可，不需要管理员。",
+                "@lisp MCP 托盘",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question);
+            if (result == DialogResult.Yes)
+            {
+                ShowDeployCenter();
+                StartOneClickDeploy();
+            }
+        }
+
+        /// <summary>一键部署 = 打开自动补齐开关 + 清退避 + 立即跑一轮。</summary>
+        internal void StartOneClickDeploy()
+        {
+            _config.AutoInstall = true;
+            _config.AutoStartServer = true;
+            _config.Save();
+            _autoInstallItem.Checked = true;
+            RetryAutoDeploy();
+        }
+
+        /// <summary>
+        /// 手动重试：清空失败计数与退避（含落盘的 bootstrap.state）。
+        /// 网络恢复后不必等 30 分钟，也不必重启托盘。
+        /// </summary>
+        internal void RetryAutoDeploy()
+        {
+            _autoInstallFailures = 0;
+            _autoInstallRetryAt = DateTime.MinValue;
+            _autoInstallDone = false;
+            _bootstrapMode = false;
+            _portableNodeAttempted = false;
+            _msiFallbackTried = false;
+            _runtimeSelfChecked = false;
+            _clientsAutoConfigured = false;
+            _deployStage = null;
+            try
+            {
+                if (File.Exists(Paths.BootstrapStatePath)) File.Delete(Paths.BootstrapStatePath);
+            }
+            catch
+            {
+                // 删不掉就靠内存里的计数，下次失败会重新写
+            }
+            ServerLocator.Invalidate();
+
+            // 点「重试自动部署」就等于要求自动补齐：把开关一起打开，否则
+            // AutoBootstrap 会在第一行因为 AutoInstall=false 直接返回，
+            // 用户看到「开始部署」的气泡却什么也没发生。
+            if (!_config.AutoInstall)
+            {
+                _config.AutoInstall = true;
+                _config.Save();
+                _autoInstallItem.Checked = true;
+            }
+
+            if (TaskBusy())
+            {
+                Balloon("请稍候", "已有下载/安装任务正在进行，完成后再点重试。", ToolTipIcon.Info);
+                return;
+            }
+
+            AppLog.Write("deploy: 手动重试自动部署");
+            Balloon("开始部署", "正在检测运行环境，缺什么会自动安装。", ToolTipIcon.Info);
+            AutoBootstrap();
+        }
+
+        /// <summary>部署中心里某一项的「修复」动作。</summary>
+        internal void FixDeployItem(string key)
+        {
+            if (string.IsNullOrEmpty(key)) return;
+            try
+            {
+                switch (key)
+                {
+                    case "node":
+                        _deployStage = "部署中：安装 Node.js";
+                        StartPortableNode();
+                        break;
+                    case "npm":
+                    case "mcp":
+                        _bootstrapMode = true;
+                        _deployStage = "部署中：安装 @lisp/mcp";
+                        InstallServer();
+                        break;
+                    case "edge":
+                        {
+                            // 只有这一项需要包目录，别为「开启自启」这种瞬时动作付一次 npm 探测
+                            ServerInfo info = ServerLocator.Resolve(_config, true);
+                            string note = EdgeNativeSupport.Repair(info);
+                            AppLog.Write("deploy: " + note);
+                            ServerLocator.Invalidate();
+                            Balloon("edge-js 原生文件", note, ToolTipIcon.Info);
+                        }
+                        break;
+                    case "server":
+                        EnsureServerStartedOnLaunch();
+                        break;
+                    case "clients":
+                        ConfigureClients();
+                        break;
+                    case "autostart":
+                        AutostartHelper.SetEnabled(true);
+                        _trayAutoItem.Checked = true;
+                        Balloon("已开启开机自启", "下次登录 Windows 时托盘会自动运行。", ToolTipIcon.Info);
+                        break;
+                    case "script":
+                        WriteBatchDeployScript();
+                        break;
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLog.Write("deploy: 修复 " + key + " 失败: " + ex.Message);
+                ShowError("修复失败", ex.Message);
+            }
+        }
+
+        /// <summary>把 atlisp 条目合并写入已检测到的客户端配置（写前备份，失败不动原文件）。</summary>
+        internal string ConfigureClients()
+        {
+            ServerInfo info = ServerLocator.Resolve(_config, true);
+            List<ClientTarget> targets = ClientConfigurator.Detect();
+            if (targets.Count == 0)
+            {
+                string none = "未检测到已安装的 AI 客户端（Claude Desktop / Cursor / VSCode / opencode / WorkBuddy）。";
+                AppLog.Write("deploy: " + none);
+                Balloon("没有可写入的客户端", none, ToolTipIcon.Info);
+                return none;
+            }
+
+            int port = _activePort > 0 ? _activePort : _config.Port;
+            StringBuilder detail = new StringBuilder();
+            int written = 0;
+            for (int i = 0; i < targets.Count; i++)
+            {
+                string result = ClientConfigurator.Apply(targets[i], info, port);
+                if (result.StartsWith("已写入", StringComparison.Ordinal)) written++;
+                detail.AppendLine("· " + result);
+            }
+            string summary = detail.ToString().TrimEnd();
+            AppLog.Write("deploy: 客户端配置" + Environment.NewLine + summary);
+            if (written > 0)
+            {
+                Balloon("已接入 " + written + " 个客户端",
+                    "重启对应客户端后生效；原配置已备份为 *.bak-时间戳。", ToolTipIcon.Info);
+            }
+            else
+            {
+                Balloon("客户端配置未写入",
+                    DeployInspector.FirstLine(summary), ToolTipIcon.Warning);
+            }
+            return summary;
+        }
+
+        /// <summary>生成可在其它 Windows 机器上直接运行的部署脚本。</summary>
+        internal string WriteBatchDeployScript()
+        {
+            try
+            {
+                string path = BatchDeployScript.Write(_config);
+                AppLog.Write("deploy: 批量部署脚本 " + path);
+                Balloon("已生成批量部署脚本",
+                    "目录：" + Paths.DeployDir + "（README.txt 里有用法）", ToolTipIcon.Info);
+                OpenPath(Paths.DeployDir);
+                return path;
+            }
+            catch (Exception ex)
+            {
+                AppLog.Write("deploy: 生成批量部署脚本失败 " + ex.Message);
+                ShowError("生成批量部署脚本失败", ex.Message);
+                return null;
+            }
+        }
+
+        private void ToggleAutoConfigureClients()
+        {
+            _config.AutoConfigureClients = !_config.AutoConfigureClients;
+            _autoClientsItem.Checked = _config.AutoConfigureClients;
+            _config.Save();
+            if (_config.AutoConfigureClients && !_clientsAutoConfigured)
+            {
+                _clientsAutoConfigured = true;
+                ConfigureClients();
+            }
+        }
+
+        /// <summary>
+        /// 环境就绪后跑一次真机自检：require('edge-js') 失败时自动补齐原生 DLL。
+        /// 放后台线程（要 spawn node，20 秒超时），结果只写日志 + 部署中心。
+        /// </summary>
+        private void RunRuntimeSelfCheckAsync()
+        {
+            if (_runtimeSelfChecked) return;
+            _runtimeSelfChecked = true;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try
+                {
+                    ServerInfo info = ServerLocator.Resolve(_config, false);
+                    bool ok;
+                    string detail = EdgeNativeSupport.ProbeLoad(info, out ok);
+                    AppLog.Write("deploy self-check: edge-js " + detail);
+                    if (!ok)
+                    {
+                        string repair = EdgeNativeSupport.Repair(info);
+                        AppLog.Write("deploy self-check: 自动补齐 " + repair);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Write("deploy self-check 异常: " + ex.Message);
+                }
+            });
+        }
+
         /// <summary>下载并解压免管理员的 portable Node.js。</summary>
         private void StartPortableNode()
         {
@@ -5288,6 +6941,8 @@ namespace Atlisp.Tray
             string url = BuildNodeZipUrl(version, arch);
             string filePath = Path.Combine(Paths.DownloadDir,
                 "node-v" + version + "-win-" + arch + ".zip");
+
+            _deployStage = "部署中：下载 Node.js v" + version;
 
             _downloadKind = "portable";
             _downloadVersion = version;
@@ -5369,6 +7024,14 @@ namespace Atlisp.Tray
                 PollDownload();
                 PollPortableInstall();
                 PollTask();
+
+                // 首次引导：环境不完整时问一次要不要一键部署（静默启动不打扰）
+                if (!_firstDeployPromptDone && !_silent &&
+                    (DateTime.UtcNow - _createdAt).TotalSeconds > 5)
+                {
+                    _firstDeployPromptDone = true;
+                    MaybePromptFirstDeploy();
+                }
 
                 // 知识库重建结果由后台线程产生，气泡只能在这里（UI 线程）弹
                 if (_dwgKbBalloonPending)
@@ -5474,6 +7137,11 @@ namespace Atlisp.Tray
                     break;
             }
             stateText += " · 端口 " + _config.Port;
+            string deployStage = DeployStageText;
+            if (!string.IsNullOrEmpty(deployStage))
+            {
+                stateText += " · " + deployStage;
+            }
             if (snapshot != null && snapshot.Ok)
             {
                 stateText += " · " + snapshot.CadSummary();
@@ -5524,6 +7192,7 @@ namespace Atlisp.Tray
             _mirrorItem.Checked = NpmRunner.MirrorFallbackEnabled(_config);
             _autoInstallItem.Checked = _config.AutoInstall;
             _autoUpgradeItem.Checked = _config.AutoUpgrade;
+            _autoClientsItem.Checked = _config.AutoConfigureClients;
             _autoUpgradeItem.Text = "自动升级 @lisp/mcp（每 " +
                 (_config.AutoUpgradeHours > 0 ? _config.AutoUpgradeHours : 24) + " 小时）";
 
@@ -7825,6 +9494,17 @@ namespace Atlisp.Tray
             {
                 _installStopRetries = 0;
                 AppLog.Write("edge-js: " + EdgeNativeSupport.Repair(info));
+
+                // 装完 ≠ 能用：跑一次 require('edge-js')；失败会自动补 DLL 并在部署中心标红
+                _runtimeSelfChecked = false;
+                RunRuntimeSelfCheckAsync();
+
+                // 只有用户显式打开「环境就绪后自动写入客户端配置」才动别人的编辑器配置
+                if (_config.AutoConfigureClients && !_clientsAutoConfigured)
+                {
+                    _clientsAutoConfigured = true;
+                    ConfigureClients();
+                }
             }
 
             if (action == "check" || action == "check-silent" || action == "check-auto")
@@ -8302,8 +9982,12 @@ namespace Atlisp.Tray
         private string NewTaskLogFile(string prefix)
         {
             Directory.CreateDirectory(Paths.LogDir);
+            /* 带上托盘进程 PID：同一秒内连点「安装」两次（或升级/安装并发）时，
+               只靠时间戳会写进同一个文件，两个进程互相占用，读回就是
+               「文件正由另一进程使用」（2026-11-13 09:41）。 */
             return Path.Combine(Paths.LogDir,
-                prefix + "-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".log");
+                prefix + "-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + "-" +
+                Process.GetCurrentProcess().Id.ToString() + ".log");
         }
 
         private string NewMsiLogFile()

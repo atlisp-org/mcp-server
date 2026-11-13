@@ -6,6 +6,9 @@
 //              参考程序集交叉编译（首次构建会下载约 21 MB，之后走缓存，
 //              见 scripts/net48-refs.mjs）。
 //
+// 签名（仅 Windows）：--sign 自动选证书，--thumbprint <指纹> 指定证书。
+// 也可用环境变量 ATLISP_TRAY_SIGN_THUMBPRINT。详见 docs/local-signing.md。
+//
 // exe 不再随 npm 包发布：构建产物由 CI/发布机上传到 atlisp.cn 与 GitHub Release。
 
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -25,6 +28,18 @@ const packageVersion = JSON.parse(
   fs.readFileSync(path.join(root, 'package.json'), 'utf8')
 ).version;
 
+const argv = process.argv.slice(2);
+const sign = argv.includes('--sign');
+const thumbprint = readOption(argv, '--thumbprint') ?? process.env.ATLISP_TRAY_SIGN_THUMBPRINT ?? '';
+
+function readOption(args, name) {
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === name && i + 1 < args.length) return args[i + 1];
+    if (args[i].startsWith(`${name}=`)) return args[i].slice(name.length + 1);
+  }
+  return undefined;
+}
+
 function log(message) {
   console.log(`[build:tray] ${message}`);
 }
@@ -41,11 +56,18 @@ fs.mkdirSync(outDir, { recursive: true });
 
 if (process.platform === 'win32') {
   const script = path.join(root, 'tray', 'build.ps1');
-  const result = spawnSync(
-    'powershell',
-    ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, '-Output', output],
-    { stdio: 'inherit' }
-  );
+  const args = [
+    '-NoProfile',
+    '-ExecutionPolicy', 'Bypass',
+    '-File', script,
+    '-Output', output,
+  ];
+  if (thumbprint) {
+    args.push('-SignThumbprint', thumbprint);
+  } else if (sign) {
+    args.push('-Sign');
+  }
+  const result = spawnSync('powershell', args, { stdio: 'inherit' });
   if (result.error) {
     fail(`调用 PowerShell 失败：${result.error.message}`);
   }
@@ -53,6 +75,10 @@ if (process.platform === 'win32') {
     fail(`tray/build.ps1 退出码 ${result.status}`);
   }
 } else {
+  if (sign || thumbprint) {
+    fail('签名只能在 Windows 上做（需要 Windows SDK 的 signtool.exe + 证书私钥）。' +
+      '可以在这里构建，然后把 dist/AtlispTray.exe 拷到 Windows 上运行 npm run sign:tray。');
+  }
   await buildWithDotnet();
 }
 

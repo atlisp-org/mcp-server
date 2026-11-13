@@ -114,6 +114,7 @@ npm pack --dry-run
   图纸知识库 ▸
   日志与诊断 ▸
   设置 ▸
+  部署与接入 ▸
   更新与安装 ▸（有新版本时标题提示）
   ────────────────────────────
   关于 @lisp MCP…
@@ -150,6 +151,12 @@ npm pack --dry-run
     - ☐ 使用 npmmirror 国内镜像
     - 重新加载配置
     - 打开配置文件
+  - **部署与接入** ▸（见下方「部署中心与一键部署」）
+    - 部署中心 / 环境自检…（逐项状态 + 单独修复）
+    - 立即重试自动部署（清退避，网络恢复后不用等 / 重启托盘）
+    - 写入 AI 客户端配置（Claude Desktop / Cursor / VSCode / opencode）
+    - ☐ 环境就绪后自动写入客户端配置（默认关闭）
+    - 生成批量部署脚本…（给其它 Windows 机器用）
   - **关于 @lisp MCP…**：版本、端口、项目主页
   - **退出托盘**
 
@@ -191,7 +198,8 @@ npm pack --dry-run
 | `PythonMirror` | `https://registry.npmmirror.com/-/binary/python` | Python 安装包镜像；留空则用 python.org |
 | `PythonPath` | `""` | 手动指定 `python.exe` 路径（留空自动检测：托盘目录 → PATH → `py` 启动器） |
 | `DwgKbAutoStart` | `true` | 托盘启动时自动拉起本地知识库服务（仅本机地址；没装 Python/包且 `AutoInstall=true` 时自动安装） |
-| `DwgKbAutoUpgrade` | `true` | 定时检查 PyPI 上的 `atlisp-dwg-kb` 新版本并静默升级；间隔复用 `AutoUpgradeHours` |
+| `DwgKbAutoUpgrade` | `false` | 定时检查 PyPI 上的 `atlisp-dwg-kb` 新版本并静默升级；间隔复用 `AutoUpgradeHours`（默认关闭，后台静默 `pip install` 属于「下载并执行」形态，需在菜单里开启） |
+| `AutoConfigureClients` | `false` | 运行环境就绪后自动把 `atlisp` 条目写入已检测到的 MCP 客户端配置（Claude Desktop / Cursor / VSCode / opencode；写前备份）。默认关闭，可在「部署与接入」里手动执行一次 |
 
 修改后可从托盘菜单选择 **重新加载配置**（端口等设置立即生效）。
 
@@ -208,11 +216,101 @@ npm pack --dry-run
 
 第 4 步只在 `AutoInstall=true`（默认）时执行；把知识库地址配成局域网服务器后不再在本机装包。
 
+**装完会自检**：环境就绪后托盘在后台跑一次 `node -e "require('edge-js')"`。这一步很关键——
+缺 VC++ 运行库时 `npm install` 照样成功，但服务起来后连不上 CAD；自检失败会自动补齐
+edge-js 的原生 DLL（`EdgeNativeSupport.Repair`），并把结果写进托盘日志和「部署中心」。
+
+**失败不再卡死**：以前 portable Node 下载失败一次后，后续每轮重试都会在入口直接返回
+（内部标记没重置），表现为「一直在退避，但什么都不做」，只能重启托盘。现在每次重试都会
+重新走「portable zip → MSI（弹一次 UAC）→ winget」的降级链。3 次失败后停止自动重试，
+但菜单 **部署与接入 → 立即重试自动部署** 可以随时清零退避（也会删掉
+`%APPDATA%\atlisp-mcp\bootstrap.state`），网络恢复后立刻能继续。
+
 Node.js 探测顺序：`tray.json` 的 `NodePath` → `%ProgramFiles%\nodejs` / fnm / nvm / scoop → **portable 目录** → `PATH`。portable 排在 `PATH` 之前是为了修复「刚装完 Node.js 但 Explorer 环境没刷新」的情况；同时托盘会在调用 npm 前把 Node.js 目录补进自身 `PATH`（否则 `edge-js` 等依赖的安装脚本会报 `'node' 不是内部或外部命令`）。
 
 失败退避：1 分钟 → 5 分钟 → 30 分钟，累计 3 次后停止自动安装并给出提示。退避状态写入 `%APPDATA%\atlisp-mcp\bootstrap.state`，避免每次开机重复下载 35 MB。环境一旦就绪（即使是你手动装的），托盘仍会自动启动服务。
 
 菜单 **设置 → 启动时自动补齐运行环境** 可开关该行为。
+
+## 部署中心与一键部署
+
+菜单 **部署与接入 → 部署中心 / 环境自检…** 把「自动部署」的每一步变成可检查、可单独重跑的条目：
+
+| 检查项 | 判定方式 | 修复动作 |
+|---|---|---|
+| Node.js 运行时 | `node --version` ≥ 18（点「刷新」时真跑） | 下载免安装版 zip |
+| npm 包管理器 | 探测 `npm.cmd` / `npm-cli.js` | 同「安装 Node.js」 |
+| @lisp/mcp 服务包 | 找到 `src/atlisp-mcp.js` 并读出版本 | `npm install -g @atlisp/mcp@latest`（官方源） |
+| edge-js 原生模块 | `node -e "require('edge-js')"` | 补齐 VC++ 运行库 DLL |
+| MCP 服务 | `/health` 或托盘进程状态 | 启动服务 |
+| AI 客户端接入 | 检测客户端目录 + 配置里有没有 `atlisp` 条目 | 合并写入配置 |
+| 随 Windows 启动 | 注册表 Run 项 | 开启开机自启 |
+| 批量部署脚本 | 文件是否存在 | 生成脚本 |
+
+- **一键部署**：打开自动补齐开关、清空退避、立刻跑一轮；之后每 2 秒自动刷新
+  （低成本检查只读文件，不 spawn 进程；点「刷新」才做 `node --version` / `require('edge-js')` 的真实验证）
+- **首次引导**：托盘首次启动（非静默）发现环境不完整时会问一次要不要一键补齐；
+  标记写在 `%APPDATA%\atlisp-mcp\deploy-prompted.txt`，只问一次，之后从菜单进入
+- **修复选中 / 双击某一行**：只重跑这一项，不影响其它已就绪的环节
+- **复制报告**：整份自检结果（含日志路径）复制到剪贴板，反馈问题直接贴
+- 部署进行中，托盘状态行会显示阶段，例如 `MCP 服务：启动中 · 端口 8110 · 部署中：下载 Node.js v22.12.0`
+
+## 接入 AI 客户端
+
+菜单 **部署与接入 → 写入 AI 客户端配置**（或部署中心里「AI 客户端接入」那一行的修复）：
+
+| 客户端 | 配置文件 | 写入形式 |
+|---|---|---|
+| Claude Desktop | `%APPDATA%\Claude\claude_desktop_config.json` | stdio：`command` = node，`args` = [atlisp-mcp.js] |
+| Cursor | `%USERPROFILE%\.cursor\mcp.json` | 同上 |
+| VSCode | `%APPDATA%\Code\User\mcp.json` | HTTP：`url` = `http://127.0.0.1:<端口>/mcp` |
+| opencode | `%USERPROFILE%\.config\opencode\opencode.json` | remote：`type` = `remote` + `url` |
+| WorkBuddy（国内版） | `%USERPROFILE%\.workbuddy\mcp.json` | HTTP：`url` = `http://127.0.0.1:<端口>/mcp`（纯 url，不带 type） |
+| WorkBuddy AI（国际版） | `%USERPROFILE%\.workbuddy-ai\mcp.json` | 同上 |
+
+规则：
+
+- **只合并，不覆盖**：保留文件里其它 server 与其它顶层键，只写（或更新）名为 `atlisp` 的条目
+- 写入前备份为 `<文件>.bak-<时间戳>`
+- 文件不是合法 JSON → 跳过并提示，绝不清空用户已有配置
+- 只处理**已检测到**的客户端（目录存在），不会给没装的客户端凭空创建配置
+- VSCode / opencode / WorkBuddy 走 HTTP，**复用托盘已启动的服务**（同一个 CAD 会话，
+  不会再起第二个 `atlisp-mcp` 进程）；只支持 stdio 的 Claude Desktop / Cursor 会各自拉起
+  一个独立实例（此时 CAD 会话归属由最后连接的那个实例决定）
+- WorkBuddy 的 HTTP 条目写成纯 `{"url": "http://127.0.0.1:<端口>/mcp"}`（官方示例就是不带
+  `type`）；如果某个版本的 WorkBuddy 不认 `url` 条目，可手动改成
+  `{"command": "<node.exe>", "args": ["<atlisp-mcp.js>"], "type": "stdio"}`
+- WorkBuddy 复用托盘服务的前提是**托盘服务在运行**（默认随托盘自动启动）；改了 `Port`
+  之后要重新点一次「写入 AI 客户端配置」，否则配置里还是旧端口
+- **WorkBuddy 有两个发行版**，配置目录不同：国内版（workbuddy.cn）读 `%USERPROFILE%\.workbuddy\`，
+  国际版（WorkBuddy AI）读 `%USERPROFILE%\.workbuddy-ai\`。托盘先看目录在不在，都没有再查
+  「应用和功能」清单判断装的是哪个版本，不会给没装的版本凭空建目录
+- **WorkBuddy 写完还要点一次「信任」**：保存 `mcp.json` 后服务器在「专家 · 技能 · 连接器」里
+  是灰色的，必须手动点「信任」才激活（客户端设计如此，配置文件无法代替这一步）
+- `AutoConfigureClients=true` 时环境就绪后自动写一次；默认关闭，首次请在菜单里手动点
+
+## 批量部署（其它 Windows 机器）
+
+菜单 **部署与接入 → 生成批量部署脚本…**，在 `%APPDATA%\atlisp-mcp\deploy\` 生成：
+
+- `deploy-atlisp-mcp.ps1`：在目标机器上运行的安装脚本
+- `README.txt`：参数与用法
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\deploy-atlisp-mcp.ps1
+powershell -ExecutionPolicy Bypass -File .\deploy-atlisp-mcp.ps1 -NodeVersion 22.12.0 -SkipNode
+```
+
+脚本做的事：没有 Node.js → 下载官方 zip，按 `SHASUMS256.txt` 校验 SHA256 后再解压到
+`%LOCALAPPDATA%\atlisp-mcp\node`（不写注册表、不弹 UAC）；然后
+`npm install -g @atlisp/mcp@latest --registry=<官方源>`——**没有 .NET SDK 时自动加
+`--ignore-scripts`**（否则 edge-js 的安装脚本会 spawn `dotnet build` 报 ENOENT，让 npm 退出码 1），
+并照托盘的做法把 edge-js 的 VC 运行库 DLL 复制到各 node-abi 目录；最后自检 `node --version`、
+`require('edge-js')`、包版本，失败以非 0 退出码结束，便于批量工具收集结果。
+
+**刻意不做远程执行**（WinRM / SMB 推送安装包）：在客户端机器上这是最典型的「下载并执行」
+行为，还会逼你改防火墙和凭据。脚本交给 GPO 登录脚本、PDQ Deploy、Intune 或 U 盘分发即可，
+权限模型和用户手动安装完全一致（普通用户权限足够）。
 
 ## 服务自愈
 
@@ -273,7 +371,8 @@ Node.js 探测顺序：`tray.json` 的 `NodePath` → `%ProgramFiles%\nodejs` / 
 
 **自动升级（PyPI）**
 
-`DwgKbAutoUpgrade` 默认开启，间隔与 `AutoUpgradeHours` 一致（默认 24 小时）：
+`DwgKbAutoUpgrade` 默认关闭（配置版本 v2 起；可在知识库菜单里勾选「自动检查新版本」开启），
+间隔与 `AutoUpgradeHours` 一致（默认 24 小时）：
 
 1. 先用 PyPI JSON（`https://pypi.org/pypi/atlisp-dwg-kb/json`）查最新版本；
    失败时回退 `python -m pip index versions atlisp-dwg-kb`（会走你配置的 pip 镜像/代理）
@@ -525,19 +624,26 @@ portable Node.js：`%LOCALAPPDATA%\atlisp-mcp\node\`
 > 有无签名。只有两件事能改变判定：**签名**（见下）和**向微软提交误报**。想把「包内 exe 被扫」
 > 这条路彻底去掉，只能不把 exe 放进 npm 包（改为单独下载安装）。
 
-1. **代码签名**（唯一根治手段，也是更新器校验链的最后一环）。本项目走
-   **SignPath Foundation**（免费、开源、无地区限制；证书主体是 SignPath Foundation，
-   用户看到的发布者也是它），配置见 `docs/signpath-signing.md`，制品配置源文件
-   `signpath/artifact-configuration.xml`。Azure Artifact Signing 是备选，但
-   **Public Trust 有地区限制（个人仅限美国/加拿大）**，中国大陆主体用不了。
-   自购 OV/EV 证书需硬件 token/HSM，签名后用同一主体持续发布才能积累发布者信誉：
+1. **代码签名**（唯一根治手段，也是更新器校验链的最后一环）。**当前采用本地签名**
+   （Certum SimplySign 云签名证书），完整步骤见
+   [`docs/local-signing.md`](../docs/local-signing.md)。仓库里对应的命令：
+
    ```bat
-   set ATLISP_TRAY_SIGN_THUMBPRINT=<证书指纹，无空格>
-   npm run build:tray
+   npm run build:tray:signed                       :: 编译 + 自动选证书签名 + 生成清单
+   npm run build:tray:signed -- --thumbprint A1B2C3D4...   :: 多张证书时指定指纹
+   npm run sign:tray                               :: 只重签已存在的 dist\AtlispTray.exe
+   npm run release:signed                          :: 发版一条命令（签 + 基线 + 版本/tag + 清单 + 上传）
    ```
-   也可以直接调脚本：`powershell -File tray\build.ps1 -SignThumbprint <指纹> -TimestampUrl http://timestamp.digicert.com`
-   （`build.ps1` 会找 Windows SDK 的 `signtool.exe`，签名 + SHA256 时间戳；证书没插好会直接报错退出）。
-   Linux 交叉编译环境下没有 `signtool`，发布前在 Windows 上补签，或把签名放到 CI 的 Windows runner。
+
+   底层是 `tray/sign.ps1`（`build.ps1 -Sign` / `-SignThumbprint` 会转调它）：
+   自动找 Windows SDK 的 `signtool.exe`，`/fd SHA256 /tr <时间戳> /td SHA256` 签名，
+   然后 `signtool verify /pa` + `Get-AuthenticodeSignature` 双重校验。
+   Certum SimplySign 的要点：证书在 `Cert:\CurrentUser\My` 且 `HasPrivateKey=True`
+   （SimplySign Desktop 已登录），时间戳不能省（证书到期后签名仍要有效）。
+   Linux 交叉编译环境下没有 `signtool`，发布前在 Windows 上 `npm run sign:tray` 补签。
+
+   仓库里另有两条 CI 签名渠道（SignPath Foundation 免费开源 / Azure Artifact Signing 付费），
+   凭据缺失时自动跳过，见 `docs/signpath-signing.md`、`docs/azure-artifact-signing.md`。
 
    **CI 签名**（`.github/workflows/sign-release.yml`，凭据缺失时自动跳过）：两条渠道任选一条，
    签 `AtlispTray.exe`，签完用 `signtool verify /pa` 校验并上传 artifact。
@@ -614,6 +720,9 @@ portable Node.js：`%LOCALAPPDATA%\atlisp-mcp\node\`
 - `IconFactory`：从 exe 提取品牌图标，叠加状态圆点（失败时回退到内置绘制图标）
 - `OutputForm`：任务输出与环境诊断窗口
 - `AutostartHelper`：`HKCU\...\Run` 托盘自启
+- `DeployInspector` / `DeployCenterForm`：部署自检（Node / npm / @lisp/mcp / edge-js / 客户端配置 / 自启 / 脚本）+ 逐项修复、一键部署、首次引导
+- `ClientConfigurator` / `JsonPretty`：把 `atlisp` 条目合并写入 Claude Desktop / Cursor / VSCode / opencode 配置（写前备份、非法 JSON 不覆盖）
+- `BatchDeployScript`：生成内网批量部署的 PowerShell 脚本 + 说明
 
 构建/发布相关：`scripts/build-tray.mjs`（跨平台构建）、`tray/build.ps1`（Windows csc）、`tray/atlisp-tray.js`（npm 全局命令）。
 
