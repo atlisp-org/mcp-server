@@ -69,6 +69,38 @@ describe('meta-handlers', () => {
     });
   });
 
+  describe('search_tools 参数索引模式', () => {
+    it('includeParams=true 时每条带参数名，必填标 *', async () => {
+      const result = await search_tools({ query: 'draw_line', includeParams: true });
+      const item = result.structuredContent.tools[0];
+
+      expect(item.params).toBe('p1*,p2*');
+      expect(item.required).toEqual(['p1', 'p2']);
+      expect(result.content[0].text).toContain('draw_line(p1*,p2*)');
+      /* 只给参数名，不把 schema 全量吐回来 */
+      expect(result.content[0].text).not.toContain('起点坐标');
+    });
+
+    it('offset/limit 翻页，并给出 nextOffset', async () => {
+      const first = await search_tools({ query: '', limit: 2, offset: 0 });
+      const second = await search_tools({ query: '', limit: 2, offset: 2 });
+
+      expect(first.structuredContent.count).toBe(2);
+      expect(first.structuredContent.total).toBe(4);
+      expect(first.structuredContent.nextOffset).toBe(2);
+      expect(first.structuredContent.tools.map(t => t.name)).toEqual(['draw_line', 'eval_lisp']);
+      expect(second.structuredContent.tools.map(t => t.name)).toEqual(['get_entity', 'sandbox_validate']);
+      expect(second.structuredContent.nextOffset).toBeUndefined();
+    });
+
+    it('默认（不传 includeParams）不返回参数名，保持旧摘要格式', async () => {
+      const result = await search_tools({ query: 'draw' });
+
+      expect(result.structuredContent.tools[0].params).toBeUndefined();
+      expect(result.content[0].text).toContain('draw_line: ');
+    });
+  });
+
   describe('list_tools_by_category', () => {
     it('returns category names when no argument', async () => {
       const result = await list_tools_by_category({});
@@ -81,6 +113,13 @@ describe('meta-handlers', () => {
       const result = await list_tools_by_category({ category: '查询' });
       expect(result.content[0].text).toContain('查询');
       expect(result.content[0].text).toContain('get_entity');
+    });
+
+    it('includeParams=true 时列出该分类下工具的参数名', async () => {
+      const result = await list_tools_by_category({ category: '绘图与3D', includeParams: true });
+
+      expect(result.content[0].text).toContain('draw_line(p1*,p2*)');
+      expect(result.structuredContent.tools[0].params).toBe('p1*,p2*');
     });
 
     it('returns message for unknown category', async () => {

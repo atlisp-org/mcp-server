@@ -23,7 +23,7 @@ const resolvedCache = new Map();
  * 清单必须与 src/handlers/*-handlers.js 保持一致；tests/unit/handler-loader
  * 会做一致性检查，新增 handler 时忘了改这里会直接测试失败。 */
 export const HANDLER_MODULE_NAMES = [
-  '3d', 'analysis', 'batch', 'batch-transaction', 'block', 'cad',
+  '3d', 'analysis', 'batch', 'batch-transaction', 'bim', 'block', 'cad',
   'constraint', 'debug', 'dim-hatch', 'draw', 'dwg-kb', 'edit', 'entity',
   'external', 'file', 'frame', 'function', 'layer', 'library', 'lint', 'meta', 'pattern',
   'package', 'parametric', 'pdf-annotation', 'peer', 'plugin', 'prompt',

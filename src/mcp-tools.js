@@ -345,6 +345,17 @@ export const TOOL_HANDLERS = {
     offset_surface:        lazy('offset_surface', (a) => [a?.surfaceHandle, a?.distance]),
     get_3d_solid_info:     lazy('get_3d_solid_info', (a) => a?.handle),
 
+    // === BIM（at-bim 包） ===
+    bim_model_summary:     lazy('bim_model_summary'),
+    bim_schedule:          lazy('bim_schedule'),
+    bim_export_ifc:        lazy('bim_export_ifc', (a) => a?.path),
+    bim_export_json:       lazy('bim_export_json', (a) => a?.path),
+    bim_import_json:       lazy('bim_import_json', (a) => a?.path),
+    bim_levels:            lazy('bim_levels'),
+    bim_add_level:         lazy('bim_add_level', (a) => [a?.id, a?.name, a?.elevation, a?.height]),
+    bim_recognize:         lazy('bim_recognize', (a) => [a?.level, a?.height]),
+    bim_set_pset:          lazy('bim_set_pset', (a) => [a?.handle, a?.key, a?.value]),
+
     // === Styles ===
     create_dimension_style:lazy('create_dimension_style', (a) => [a?.name, a?.color, a?.arrow, a?.textStyle]),
     set_dimstyle_var:      lazy('set_dimstyle_var', (a) => [a?.styleName, a?.variable, a?.value]),

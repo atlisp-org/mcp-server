@@ -15,6 +15,7 @@ import { tools as xdata_tools } from './xdata-tools.js';
 import { tools as sheetset_tools } from './sheetset-tools.js';
 import { tools as sheetset_adv_tools } from './sheetset-adv-tools.js';
 import { tools as three_d_tools } from './3d-tools.js';
+import { tools as bim_tools } from './bim-tools.js';
 import { tools as style_tools } from './style-tools.js';
 import { tools as pdf_tools } from './pdf-tools.js';
 import { tools as xref_tools } from './xref-tools.js';
@@ -159,6 +160,7 @@ function getToolCategory(name) {
   const n = name;
   // 图纸知识库单独成类：它是跨文件的历史库查询，与当前图纸的 CAD 操作不是一回事
   if (/^dwg_kb_/.test(n)) return '图纸知识库';
+  if (/^bim_/.test(n)) return 'BIM';
   // 长任务：提交/查询/取消，属于基础能力，各档位都可见
   if (/^task_/.test(n)) return '任务';
   if (/^(draw_|create_3d_|create_box|create_cone|create_cylinder|create_sphere|create_torus|create_wedge|extrude_|revolve_|boolean_|slice_solid|thicken_|offset_surface|create_loft_|create_region|create_cloud_line|convert_to_cloud_line|get_3d_solid_info|create_mesh)/.test(n)) return '绘图与3D';
@@ -294,6 +296,7 @@ export const tools = [
   ...sheetset_tools,
   ...sheetset_adv_tools,
   ...three_d_tools,
+  ...bim_tools,
   ...style_tools,
   ...pdf_tools,
   ...xref_tools,

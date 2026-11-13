@@ -1,6 +1,6 @@
 ﻿# @lisp MCP Server
 
-MCP (Model Context Protocol) Server for @lisp on CAD — 为 CAD 环境提供 @lisp 包管理服务的 MCP 服务器，同时为 AI Agent 操控 CAD 提供 **392 个调用工具**和通道。自 v1.8.32 起，Windows 自动启动支持后台静默运行（无终端窗口）。
+MCP (Model Context Protocol) Server for @lisp on CAD — 为 CAD 环境提供 @lisp 包管理服务的 MCP 服务器，同时为 AI Agent 操控 CAD 提供 **401 个调用工具**和通道。自 v1.8.32 起，Windows 自动启动支持后台静默运行（无终端窗口）。
 
 支持 **AutoCAD / ZWCAD / GStarCAD / BricsCAD**，通过 COM 互操作与 CAD 通信。
 
@@ -32,7 +32,7 @@ MCP (Model Context Protocol) Server for @lisp on CAD — 为 CAD 环境提供 @l
 
 - **连接多平台 CAD** — AutoCAD / ZWCAD / GStarCAD / BricsCAD
 - **执行 AutoLISP** — 执行 LISP 代码并获取结果
-- **AI Agent 控制 CAD** — 392 个 MCP 工具，涵盖绘图、编辑、查询、管理、长任务
+- **AI Agent 控制 CAD** — 401 个 MCP 工具，涵盖绘图、编辑、查询、管理、长任务
 - **包管理** — 列出、搜索、安装 @lisp 包
 - **自动安装 @lisp** — 连接 CAD 后自动安装/加载核心与函数库（未保存图纸时安全跳过）
 - **批量操作** — 批量复制/移动/旋转/缩放/镜像/偏移/改名/改色/改图层
@@ -1150,6 +1150,14 @@ atlisp-mcp --version
 [ISC License](LICENSE) — 见仓库根目录 `LICENSE` 文件。
 
 ## Code signing policy
+
+Windows 二进制（`dist/AtlispTray.exe`）当前使用**自购代码签名证书本地签名**
+（Certum SimplySign 云签名）：`npm run build:tray:signed`（编译 + 签名 + 清单）或
+`npm run sign:tray`（只重签已有 exe），步骤与排错见 `docs/local-signing.md`。
+签名后的产物即最终发布产物，不重新编译（`npm publish --ignore-scripts`）。
+
+CI 侧另保留两条云端签名渠道（凭据缺失时自动跳过），其中 SignPath Foundation
+渠道的归属声明如下：
 
 **Code signing policy** for the Windows binary (`dist/AtlispTray.exe`):
 

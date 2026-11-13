@@ -427,6 +427,25 @@ export async function startServer() {
             process.exit(1);
         }
 
+        /* listen 的异步失败必须显式处理：没有这个 handler 时 EADDRINUSE 会落到
+           全局 uncaughtException，被「兜底不退出」逻辑吞掉——进程活着但没在监听，
+           托盘只看到「已启动」，用户却怎么也连不上（2026-11-12 22:19 的日志：
+           8110 被从 10-02 起就没退出的旧实例 PID 1680 占着，每次重启都失败）。
+           锁文件只覆盖「新版本实例」，旧版本/其它程序占端口只能靠这里报清楚。 */
+        rawServer.on('error', (err) => {
+            if (err && err.code === 'EADDRINUSE') {
+                console.error(`\n错误: 端口 ${config.host}:${config.port} 已被占用（EADDRINUSE）。`);
+                console.error('通常是一个没有退出的旧 atlisp-mcp 实例。查占用者并结束：');
+                console.error(`  netstat -ano | findstr :${config.port}`);
+                console.error('  taskkill /PID <PID> /F');
+                console.error(`或换端口启动: atlisp-mcp --port <其它端口>\n`);
+            } else {
+                console.error(`\n错误: HTTP 服务启动失败: ${err?.message || err}\n`);
+            }
+            releasePortLock(config.port);
+            process.exit(1);
+        });
+
         // 内存变化监控：RSS/堆变化超过阈值时输出到终端（shutdown 时停止）
         let stopMemWatcher = null;
 
