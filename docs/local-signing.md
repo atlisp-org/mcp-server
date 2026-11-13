@@ -77,7 +77,7 @@ npm run build:tray:signed -- --thumbprint A1B2C3D4E5F6...
 ```powershell
 npm run sign:tray
 npm run sign:tray -- --thumbprint A1B2C3D4E5F6... --path dist/AtlispTray.exe
-npm run build-tray-manifest        # 重签后必须重新生成清单
+npm run build:tray-manifest        # 重签后必须重新生成清单
 ```
 
 适用场景：exe 是在 Linux 上编译后拷过来的；上次签的时候会话过期了；想换时间戳服务重签。
@@ -143,7 +143,7 @@ npm run release:signed -- --no-bump    # 版本已 bump 过，只签+基线+清�
 5. **更新 `tray/exe-baseline.json`**（用签名后的哈希，版本号填目标版本）并 `git add`
 6. `npm run release <bump>`：版本 + CHANGELOG + 提交（**带上已暂存的基线**）+ tag
 7. `npm run build` + `check-build`（`dist/build-meta.json` 对齐新版本）
-8. `npm run build-tray-manifest`（重新生成 `signed: true` 的清单）
+8. `npm run build:tray-manifest`（重新生成 `signed: true` 的清单）
 9. 上传到 atlisp.cn（需要 `ATLISP_UPLOAD_KEY`；没有就停下打印命令，退出码 2）
 10. 打印 `npm publish` 与 tag 推送注意事项（**不会自动发布 / 不会自动推 tag**）
 
@@ -168,7 +168,7 @@ npm run release patch
 # 4. 重建 JS 侧 + 清单
 npm run build
 node scripts/check-build.mjs
-npm run build-tray-manifest
+npm run build:tray-manifest
 
 # 5. 上传（未签名会被拒绝）
 $env:ATLISP_UPLOAD_KEY = "atlisp_xxx"

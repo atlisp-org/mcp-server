@@ -203,7 +203,7 @@ async function main() {
   mustRun(process.execPath, [path.join(root, 'scripts', 'check-build.mjs')], 'check-build');
 
   step('重新生成托盘清单（version=新版本、signed=true）');
-  mustRun(NPM, ['run', 'build-tray-manifest'], 'build-tray-manifest');
+  mustRun(NPM, ['run', 'build:tray-manifest'], 'build-tray-manifest');
 
   step('上传到 atlisp.cn');
   if (!process.env.ATLISP_UPLOAD_KEY) {

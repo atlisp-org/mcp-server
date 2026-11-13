@@ -88,6 +88,6 @@ if (!isAuthenticodeSigned(buffer)) {
 }
 
 log('签名完成。下一步：');
-log('  npm run build-tray-manifest     # 清单里 signed 才会是 true');
+log('  npm run build:tray-manifest     # 清单里 signed 才会是 true');
 log('  node scripts/upload-tray.mjs    # 未签名的 exe 会被拒绝上传（这是好事）');
 log('  npm publish --ignore-scripts    # 不要用 prepublishOnly，会重新编译并覆盖签名');
