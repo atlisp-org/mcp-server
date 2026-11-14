@@ -2,6 +2,15 @@
 
 本文件由 `scripts/release.mjs` 自动维护（`npm run release <patch|minor|major>`）。
 
+## [1.13.6] - 2026-11-14
+
+### 更新内容
+
+- build(sign): cad-rothelper.dll 补版本资源并纳入签名链路 (f23a908)
+- docs(sign-proxy): 注明独立仓库自带 signtool，无需 Windows SDK (fd75a2b)
+- refactor(sign-proxy): 签名代理服务端独立到 sign-proxy 仓库 (867aa19)
+- feat(tray): 内网签名代理（远程签名 + token 鉴权） (fe380b5)
+
 ## [1.13.5] - 2026-11-13
 
 ### 更新内容
