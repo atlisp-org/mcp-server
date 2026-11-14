@@ -135,6 +135,13 @@ jobs:
         if: steps.pick.outputs.signer != 'none' || vars.TRAY_REBUILD == 'true'
         run: npm run build:tray
 
+      # cad-rothelper.dll 也签名：它随 npm 包分发（package.json 的 files 只排除了
+      # *.exe），未签名托管 PE 会被杀软静态扫描盯上，企业 WDAC/AppLocker 也可能拦加载。
+      # 必须在签名的**上传**步骤之前产出，否则签名请求里缺这个文件。
+      - name: 构建 cad-rothelper.dll（待签名）
+        if: steps.pick.outputs.signer != 'none'
+        run: npm run build:rot
+
 
       # ---------- A. Azure Artifact Signing（原 Trusted Signing，2026-01 更名，功能不变）----------
       - name: Azure 登录（OIDC）
@@ -158,14 +165,15 @@ jobs:
           signing-account-name: ${{ secrets.AZURE_TS_ACCOUNT }}
           certificate-profile-name: ${{ secrets.AZURE_TS_CERT_PROFILE }}
           files-folder: ${{ github.workspace }}\dist
-          files-folder-filter: exe
+          # exe + dll：cad-rothelper.dll 随 npm 包分发，同样需要 Authenticode 签名
+          files-folder-filter: exe,dll
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
 
       # ---------- B. SignPath Foundation ----------
       # SignPath 的流程是「上传未签名产物 → 云端签名 → 下载签名产物」，
-      # 所以先把两个 exe 作为 artifact 传上去，签完再覆盖回 dist/。
+      # 所以先把待签名的 exe/dll 作为 artifact 传上去，签完再覆盖回 dist/。
       - name: 上传待签名产物
         id: upload
         if: steps.pick.outputs.signer == 'signpath'
@@ -174,6 +182,7 @@ jobs:
           name: unsigned-binaries
           path: |
             dist/AtlispTray.exe
+            dist/cad-rothelper.dll
           if-no-files-found: error
 
       # 制品配置（artifact-configuration.xml）在 SignPath 控制台里维护，
@@ -198,8 +207,8 @@ jobs:
         if: steps.pick.outputs.signer == 'signpath'
         shell: pwsh
         run: |
-          Copy-Item dist-signed\*.exe dist\ -Force
-          Get-ChildItem dist\*.exe | ForEach-Object { $_.FullName }
+          Copy-Item dist-signed\AtlispTray.exe dist-signed\cad-rothelper.dll dist\ -Force
+          Get-ChildItem dist\AtlispTray.exe,dist\cad-rothelper.dll | ForEach-Object { $_.FullName }
 
       # ---------- 校验 ----------
       - name: 校验签名（signtool verify）
@@ -211,9 +220,9 @@ jobs:
             Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
             Sort-Object FullName -Descending | Select-Object -First 1
           if (-not $signtool) { throw "找不到 signtool.exe（Windows SDK 未安装）" }
-          foreach ($exe in @('dist\AtlispTray.exe')) {
-            & $signtool.FullName verify /pa /v $exe
-            if ($LASTEXITCODE -ne 0) { throw "签名校验失败：$exe" }
+          foreach ($file in @('dist\AtlispTray.exe', 'dist\cad-rothelper.dll')) {
+            & $signtool.FullName verify /pa /v $file
+            if ($LASTEXITCODE -ne 0) { throw "签名校验失败：$file" }
           }
 
       - name: 上传托盘产物（已签名，或显式放行的未签名版本）
@@ -223,6 +232,16 @@ jobs:
           name: tray-binaries-v${{ steps.version.outputs.version }}
           path: |
             dist/AtlispTray.exe
+          if-no-files-found: error
+
+      # dll 单独一个 artifact：未签名放行（unsigned_ok）时 dist 里没有它，
+      # publish job 会自己 build 出未签名版本；混进 tray-binaries 会让上传步骤报缺文件。
+      - name: 上传已签名的 cad-rothelper.dll
+        if: steps.pick.outputs.signer != 'none'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rot-helper-v${{ steps.version.outputs.version }}
+          path: dist/cad-rothelper.dll
           if-no-files-found: error
 
   # 把已签名的 exe 挂到 GitHub Release：`atlisp-tray` 首次运行从这里下载
@@ -302,6 +321,14 @@ jobs:
           name: tray-binaries-v${{ needs.sign.outputs.version }}
           path: dist
 
+      # 已签名的 dll 必须覆盖 npm run build 刚产出的未签名版本（顺序不能反：
+      # 下载在 build 之前，下载完就再也不会重新编译）
+      - uses: actions/download-artifact@v4
+        if: needs.sign.outputs.signer != 'none'
+        with:
+          name: rot-helper-v${{ needs.sign.outputs.version }}
+          path: dist
+
       # 清单必须基于已签名产物生成：用户下载到的是这份，SHA256 要对得上
       - name: 生成托盘下载清单
         run: node scripts/build-tray-manifest.mjs --require-all
@@ -312,6 +339,13 @@ jobs:
       - name: 确认发布的是已签名产物
         run: |
           test -f dist/AtlispTray.exe || { echo "缺少 dist/AtlispTray.exe"; exit 1; }
+          test -f dist/cad-rothelper.dll || { echo "缺少 dist/cad-rothelper.dll"; exit 1; }
+
+      # 廉价复核 PE 证书表：下载 artifact 的步骤被改名/漏掉时，这里会拦下
+      # 被 npm run build 覆盖回未签名的 dll，避免静默发出未签名二进制。
+      - name: 确认二进制确实带 Authenticode 签名
+        if: needs.sign.outputs.signer != 'none'
+        run: node scripts/check-signed.mjs dist/AtlispTray.exe dist/cad-rothelper.dll
 
       - name: npm publish（跳过重编译）
         run: npm publish --access public --ignore-scripts

@@ -9,9 +9,10 @@
 //   5. 更新 tray/exe-baseline.json（用**签名后**的哈希，tag 里必须带上它）
 //   6. npm run release <bump>：版本 + CHANGELOG + 提交（含已暂存的基线）+ tag
 //   7. npm run build + check-build（dist/build-meta.json 对齐新版本）
-//   8. 重新生成 dist/tray-manifest.json（version=新版本、signed=true）
-//   9. 上传到 atlisp.cn（需要 ATLISP_UPLOAD_KEY；没有就停下打印命令）
-//  10. 打印 npm publish 命令（**不自动发布**）与 tag 推送注意事项
+//   8. 签名 cad-rothelper.dll（npm run build 会重新编译成未签名版本，必须补签）
+//   9. 重新生成 dist/tray-manifest.json（version=新版本、signed=true）
+//  10. 上传到 atlisp.cn（需要 ATLISP_UPLOAD_KEY；没有就停下打印命令）
+//  11. 打印 npm publish 命令（**不自动发布**）与 tag 推送注意事项
 //
 // 用法：
 //   npm run release:signed                # patch
@@ -144,7 +145,7 @@ async function main() {
   console.log('@lisp MCP Server 本地签名发版');
   console.log(`  当前版本  ${pkg.version}`);
   console.log(`  目标版本  ${targetVersion}${noBump ? '（--no-bump）' : `（${bump}）`}`);
-  console.log('  产物      dist/AtlispTray.exe（手动签名）+ npm 包');
+  console.log('  产物      dist/AtlispTray.exe + dist/cad-rothelper.dll（手动签名）+ npm 包');
   await confirm('继续？输入 yes 回车：');
 
   step('前置检查');
@@ -201,6 +202,22 @@ async function main() {
   step('重建 dist（build-meta 对齐新版本）');
   mustRun(NPM, ['run', 'build'], 'npm run build');
   mustRun(process.execPath, [path.join(root, 'scripts', 'check-build.mjs')], 'check-build');
+
+  // npm run build 会重新编译 cad-rothelper.dll（未签名），必须在这里补签：
+  // 它随 npm 包分发，未签名托管 PE 会被杀软扫描盯上。
+  step('签名 cad-rothelper.dll（随 npm 包分发）');
+  const rotHelper = path.join(root, 'dist', 'cad-rothelper.dll');
+  if (!fs.existsSync(rotHelper)) {
+    fail('找不到 dist/cad-rothelper.dll：build:rot 未产出（发布机需安装 .NET SDK 才能交叉编译）。');
+  }
+  mustRun('powershell', [
+    '-NoProfile', '-ExecutionPolicy', 'Bypass',
+    '-File', path.join(root, 'tray', 'sign.ps1'),
+    '-Path', rotHelper,
+  ], '签名 cad-rothelper.dll');
+  if (!verifySignature(rotHelper)) {
+    fail('cad-rothelper.dll 签名校验未通过：检查 SimplySign 会话与时间戳服务。');
+  }
 
   step('重新生成托盘清单（version=新版本、signed=true）');
   mustRun(NPM, ['run', 'build:tray-manifest'], 'build-tray-manifest');

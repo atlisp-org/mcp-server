@@ -3,10 +3,12 @@
 //
 // 适用：发布机是 Linux / 或者不想在发布机上登录 SimplySign —— 只要内网里有一台
 // Windows 跑着签名代理（SimplySign Desktop 已登录），就能远程签发。
+// 默认签托盘 exe，也可用 --path 指定其他 PE（例如 dist/cad-rothelper.dll）。
 //
 // 用法：
 //   npm run sign:proxy -- --proxy http://192.168.1.50:9999 --token <token>
 //   npm run sign:proxy -- --path dist/AtlispTray.exe --keep-unsigned
+//   npm run sign:rot:proxy -- --proxy http://192.168.1.50:9999   # 签 cad-rothelper.dll
 //   npm run sign:proxy -- --health           # 只看代理状态和可用证书
 //
 // 环境变量：SIGN_PROXY_URL、SIGN_PROXY_TOKEN
@@ -169,4 +171,8 @@ log(`已签名：${path.relative(root, target)}`);
 log(`  ${signed.length} B · sha256 ${sha256}`);
 log(`  签名者：${decodeHeader(response.headers.get('x-sign-signer')) || '(代理未返回)'}`);
 log(`  时间戳：${decodeHeader(response.headers.get('x-sign-timestamp')) || '(代理未返回)'}`);
-log('下一步：node scripts/update-tray-baseline.mjs && npm run build:tray-manifest');
+if (path.basename(target).toLowerCase() === 'atlisptray.exe') {
+  log('下一步：node scripts/update-tray-baseline.mjs && npm run build:tray-manifest');
+} else {
+  log('下一步：npm publish --ignore-scripts（不要重新构建，会覆盖签名）');
+}

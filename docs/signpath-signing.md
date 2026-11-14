@@ -1,6 +1,6 @@
 ﻿# SignPath Foundation 代码签名配置指南
 
-Windows 二进制（`dist/AtlispTray.exe`）通过
+Windows 二进制（`dist/AtlispTray.exe` 与随 npm 包分发的 `dist/cad-rothelper.dll`）通过
 [SignPath Foundation](https://signpath.org) 免费签名。证书主体是 **SignPath Foundation**
 （不是本项目），用户看到的发布者名称也是它；这是换取「无需自购 OV 证书 + 无地区限制」的代价。
 
@@ -45,7 +45,7 @@ Free code signing provided by SignPath.io, certificate by SignPath Foundation.
 | Website / download page | `https://atlisp.cn` 或 npm 页面 `https://www.npmjs.com/package/@atlisp/mcp` |
 | Description | 一句话：MCP server bridging AI agents and CAD (AutoCAD/ZWCAD/GStarCAD/BricsCAD)；Windows 托盘负责启动本地服务 |
 | Contact / email | 常用邮箱（SignPath 的批准通知、签名请求都会发这里） |
-| 已签名/待签名文件 | `AtlispTray.exe`（WinForms 托盘） |
+| 已签名/待签名文件 | `AtlispTray.exe`（WinForms 托盘）、`cad-rothelper.dll`（ROT 帮助器，随 npm 包） |
 
 审核关注两点，如实说明有帮助：
 
@@ -104,11 +104,13 @@ Project → Artifact Configurations → New：
 配置要点：
 
 - 根元素必须是 `<zip-file>` —— GitHub Actions 上传的 artifact 就是 ZIP
-- 只签 `AtlispTray.exe`（更新器已移除，托盘更新由 atlisp-tray 完成）
+- 签两个 PE：`AtlispTray.exe`（用户直接运行）与 `cad-rothelper.dll`（随 npm 包分发，
+  未签名托管 PE 会被杀软静态扫描盯上）；更新器已移除，托盘更新由 atlisp-tray 完成
 - `product-name` / `product-version` / `file-version` / `company-name` / `copyright` /
-  `original-filename` 是**元数据限制**：exe 的版本资源必须完全匹配，否则签名请求直接失败。
-  这些值来自 `scripts/build-tray.mjs` 的 `writeStamp()`（固定 `1.0.0.0`），
-  **改版本资源就要同步改 XML**
+  `original-filename` 是**元数据限制**：两个 PE 的版本资源都必须完全匹配，否则签名请求
+  直接失败。这些值来自 `scripts/build-tray.mjs` 与 `scripts/build-rot.mjs` 的
+  `writeStamp()`（固定 `1.0.0.0`），**改版本资源就要同步改 XML**
+  （`tests/unit/signpath-artifacts.test.js` 会挡住三处不一致）
 
 ### 3.5 API Token
 
@@ -184,7 +186,8 @@ Get-AuthenticodeSignature dist\AtlispTray.exe | Format-List Status, SignerCertif
 |---|---|
 | `signer=none` | 5 个 secret 缺一个；Environment secrets 不会自动对 job 可见 |
 | `Artifact configuration 'xxx' not found` | `SIGNPATH_ARTIFACT_CONFIG_SLUG` 与实际 slug 不一致 |
-| 签名请求被拒：metadata mismatch | exe 版本资源与 XML 里的 `product-*` 不匹配（改过 `writeStamp()` 没同步 XML） |
+| 签名请求被拒：metadata mismatch | exe/dll 版本资源与 XML 里的 `product-*` 不匹配（改过 `writeStamp()`/`build-rot.mjs` 没同步 XML） |
+| 签名请求被拒：artifact 里有多余文件 | SignPath 控制台的制品配置还是旧版（只声明了 exe）。把仓库里 `signpath/artifact-configuration.xml` 重新粘贴上传 |
 | 签名请求超时 | 没人批准；默认 600s 已调到 1800s，仍需人工点 Approve |
 | `Root element must be zip-file` | artifact 是 ZIP（`upload-artifact` 默认行为），XML 根元素要改成 `<zip-file>` |
 | `Jobs must run on GitHub-hosted runners` | OSS 项目不允许 self-hosted runner 参与签名前的构建 |
@@ -195,18 +198,28 @@ Get-AuthenticodeSignature dist\AtlispTray.exe | Format-List Status, SignerCertif
 
 ## 7. 后续可选项
 
-### 7.1 把 `cad-rothelper.dll` 也签上
+### 7.1 `cad-rothelper.dll` 已纳入签名
 
-当前没签，因为 `scripts/build-rot.mjs` 没给 dll 写程序集属性，过不了元数据限制。
-要做的话：
+`cad-rothelper.dll` 随 npm 包分发（`package.json` 的 `files` 只排除了 `*.exe`），
+未签名托管 PE 会被杀软静态扫描盯上，企业 WDAC/AppLocker 也可能拦加载，所以一并签：
 
-1. 给 `build-rot.mjs` 加一个类似 `writeStamp()` 的 AssemblyInfo 源
-   （`AssemblyProduct("@lisp MCP Server")`、`AssemblyFileVersion("1.0.0.0")` 等），
-   并补 `-deterministic` + `-pathmap`
-2. sign job 里加 `npm run build:rot`，`upload-artifact` 的 path 加上
-   `dist/cad-rothelper.dll`
-3. 制品配置里加对应 `<pe-file path="cad-rothelper.dll">`
-4. publish job 的 `download-artifact` 会覆盖 `npm run build` 刚产出的未签名 dll —— 顺序本来就对
+1. `scripts/build-rot.mjs` 的 `writeStamp()` 写固定版本资源
+   （`AssemblyProduct("@lisp MCP Server")`、`AssemblyFileVersion("1.0.0.0")`、
+   `AssemblyCompany("atlisp.cn")` 等），Roslyn 分支另加 `-deterministic` + `-pathmap`
+   （Windows 自带老 csc 不支持这两个参数，只能保证版本资源正确）
+2. sign job 里先 `npm run build:rot` 再上传 `dist/AtlispTray.exe` + `dist/cad-rothelper.dll`
+3. `signpath/artifact-configuration.xml` 已有 `<include path="cad-rothelper.dll" />`
+4. Azure 渠道的 `files-folder-filter` 改成 `exe,dll`
+5. publish job 的 `download-artifact` 顺序在 `npm run build` 之后，会用已签名 dll
+   覆盖刚编译出的未签名版本；随后 `scripts/check-signed.mjs` 复核 PE 证书表
+
+> **还差一步（手动，每个环境一次）**：把 `signpath/artifact-configuration.xml`
+> 重新粘贴/上传到 SignPath 控制台的 Artifact Configuration。不更新控制台配置，
+> 上传的 artifact 里多出来的 dll 会导致签名请求失败。
+
+本地签名（不走 CI）：`npm run build:rot && npm run sign:rot`，见
+[`docs/local-signing.md`](local-signing.md)。签名后必须
+`npm publish --ignore-scripts`，否则 `prepublishOnly` 会重新编译出未签名 dll 覆盖它。
 
 ### 7.2 版本资源是否需要恢复真实版本号
 

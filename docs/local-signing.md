@@ -91,6 +91,21 @@ powershell -ExecutionPolicy Bypass -File tray\sign.ps1 -Thumbprint A1B2... -Path
 
 环境变量与参数等价：`ATLISP_TRAY_SIGN_THUMBPRINT`、`ATLISP_TRAY_TIMESTAMP_URL`。
 
+### 方式 D：签 `cad-rothelper.dll`（随 npm 包分发）
+
+`dist/cad-rothelper.dll` 是 edge-js 在 Node 进程内加载的托管程序集，不签也能跑，
+但它随 npm 包分发（`files` 只排除了 `*.exe`），未签名的 PE 会被杀软静态扫描盯上，
+企业 WDAC/AppLocker 也可能拦加载：
+
+```powershell
+npm run build:rot   # 产出 dll（版本资源固定 1.0.0.0，签名才能过元数据校验）
+npm run sign:rot    # 等价于 npm run sign:tray -- --path dist/cad-rothelper.dll
+```
+
+dll 不进 `tray-manifest.json`，签完直接发布即可。顺序必须是 build → 签名 →
+`npm publish --ignore-scripts`：任何一次重新构建（含 `prepublishOnly`）都会覆盖签名。
+`npm run release:signed` 已包含这一步。
+
 底层执行的就是 CA 手册里那条命令：
 
 ```
@@ -118,6 +133,12 @@ Get-AuthenticodeSignature dist\AtlispTray.exe |
 - `Signer` 是证书主体 —— 以后用户看到的「发布者」就是这个名字
 - `Timestamp` 不为空才算完整签名
 
+两个二进制一起复核（跨平台，只看 PE 里有没有证书表）：
+
+```powershell
+node scripts/check-signed.mjs dist/AtlispTray.exe dist/cad-rothelper.dll
+```
+
 ## 5. 只做本地签时的发布流程
 
 **不要 push tag。** `sign-release.yml` 在 tag 发布时没配 `AZURE_TS_*` / `SIGNPATH_*`
@@ -143,9 +164,10 @@ npm run release:signed -- --no-bump    # 版本已 bump 过，只签+基线+清�
 5. **更新 `tray/exe-baseline.json`**（用签名后的哈希，版本号填目标版本）并 `git add`
 6. `npm run release <bump>`：版本 + CHANGELOG + 提交（**带上已暂存的基线**）+ tag
 7. `npm run build` + `check-build`（`dist/build-meta.json` 对齐新版本）
-8. `npm run build:tray-manifest`（重新生成 `signed: true` 的清单）
-9. 上传到 atlisp.cn（需要 `ATLISP_UPLOAD_KEY`；没有就停下打印命令，退出码 2）
-10. 打印 `npm publish` 与 tag 推送注意事项（**不会自动发布 / 不会自动推 tag**）
+8. **签名 `cad-rothelper.dll`**（上一步的 build 会把它重编成未签名版本，必须补签）
+9. `npm run build:tray-manifest`（重新生成 `signed: true` 的清单）
+10. 上传到 atlisp.cn（需要 `ATLISP_UPLOAD_KEY`；没有就停下打印命令，退出码 2）
+11. 打印 `npm publish` 与 tag 推送注意事项（**不会自动发布 / 不会自动推 tag**）
 
 两个「必须你自己来」的环节：**登录 SimplySign**、**最后执行 `npm publish`**。
 
@@ -168,6 +190,7 @@ npm run release patch
 # 4. 重建 JS 侧 + 清单
 npm run build
 node scripts/check-build.mjs
+npm run sign:rot          # dll 被上面的 build 重编成未签名，必须补签
 npm run build:tray-manifest
 
 # 5. 上传（未签名会被拒绝）

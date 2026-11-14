@@ -15,7 +15,7 @@ npm start            # node src/atlisp-mcp.js 开发模式
 npm run build:tray   # 构建 Windows 托盘程序 → dist/AtlispTray.exe（跨平台，见 tray/README.md）
 ```
 
-- 构建使用 `esbuild`，`build:main` 打包入口文件，`build:worker` 复制 `cad-worker.js`、`lisp-security.js`、`logger.js`、`config.js`、`console-timestamp.js`、`html/`、`handlers/` 到 `dist/`，`build:rot` 编译 `src/cad-rothelper.cs` → `dist/cad-rothelper.dll`（Windows 用系统 csc.exe；非 Windows 用 dotnet Roslyn + net48 参考程序集交叉编译，缺 dotnet 时告警跳过——发布机需装 .NET SDK，否则 npm 包内缺 dll，Windows 端 CAD 实例发现不可用）
+- 构建使用 `esbuild`，`build:main` 打包入口文件，`build:worker` 复制 `cad-worker.js`、`lisp-security.js`、`logger.js`、`config.js`、`console-timestamp.js`、`html/`、`handlers/` 到 `dist/`，`build:rot` 编译 `src/cad-rothelper.cs` → `dist/cad-rothelper.dll`（带固定版本资源，供签名渠道做元数据校验；Windows 用系统 csc.exe；非 Windows 用 dotnet Roslyn + net48 参考程序集交叉编译，缺 dotnet 时告警跳过——发布机需装 .NET SDK，否则 npm 包内缺 dll，Windows 端 CAD 实例发现不可用）
 - CI 在 `tools/mcp-server` 目录下运行（本仓库在 monorepo 中位于 `tools/mcp-server/`，但当前检出已为根目录）
 
 ## 架构要点
@@ -185,7 +185,10 @@ npm run release <patch|minor|major>   # 版本发布：bump + CHANGELOG + git ta
 npm publish                           # 发布到 npm（prepublishOnly 会重新构建 + 校验 dist 版本）
 
 > 签名发布：`.github/workflows/sign-release.yml` 在 Windows runner 上构建并用
-> Azure Trusted Signing / SignPath 给托盘 exe 签名。**tag 发布或 `publish=true` 时缺凭据默认直接失败**
+> Azure Trusted Signing / SignPath 给托盘 exe **与 `cad-rothelper.dll`** 签名
+> （dll 随 npm 包分发，同样需要 Authenticode；版本资源由 `scripts/build-rot.mjs` 的
+> `writeStamp()` 固定 1.0.0.0，与 `signpath/artifact-configuration.xml` 的元数据限制对应）。
+> **tag 发布或 `publish=true` 时缺凭据默认直接失败**
 > （未签名 PE = SmartScreen + Defender `!ml` 的唯一根因）；拿不到证书时把仓库变量
 > `ALLOW_UNSIGNED_RELEASE` 设为 `true` 显式放行，并按 `tray/false-positive-submission.md`
 > 冻结哈希 + 提交误报：未签名发布时 CI **不重建**托盘，而是下载线上那份并与
@@ -194,8 +197,9 @@ npm publish                           # 发布到 npm（prepublishOnly 会重新
 > publish job 用 `npm publish --ignore-scripts`，避免重编译覆盖已签名产物。手动签名见 `tray/README.md`。
 >
 > 本地签名（Certum SimplySign 云签名证书，不经过 CI）：`npm run build:tray:signed`
-> （编译 + 自动选证书签名 + 生成清单）或 `npm run sign:tray`（只重签已有
-> `dist/AtlispTray.exe`）；底层是 `tray/sign.ps1`（`/fd SHA256 /tr <时间戳> /td SHA256`
+> （编译 + 自动选证书签名 + 生成清单）、`npm run sign:tray`（只重签已有
+> `dist/AtlispTray.exe`）或 `npm run sign:rot`（签 `dist/cad-rothelper.dll`）；底层是
+> `tray/sign.ps1`（`/fd SHA256 /tr <时间戳> /td SHA256`
 > 后用 `signtool verify /pa` 校验）。激活/取指纹/排错/发布顺序见 `docs/local-signing.md`。
 ```
 

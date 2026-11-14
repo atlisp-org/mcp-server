@@ -1151,15 +1151,17 @@ atlisp-mcp --version
 
 ## Code signing policy
 
-Windows 二进制（`dist/AtlispTray.exe`）当前使用**自购代码签名证书本地签名**
-（Certum SimplySign 云签名）：`npm run build:tray:signed`（编译 + 签名 + 清单）或
-`npm run sign:tray`（只重签已有 exe），步骤与排错见 `docs/local-signing.md`。
+Windows 二进制（`dist/AtlispTray.exe` 与随 npm 包分发的 `dist/cad-rothelper.dll`）
+当前使用**自购代码签名证书本地签名**（Certum SimplySign 云签名）：
+`npm run build:tray:signed`（编译 + 签名 + 清单）、`npm run sign:tray`（只重签已有 exe）或
+`npm run sign:rot`（签 `cad-rothelper.dll`），步骤与排错见 `docs/local-signing.md`。
 签名后的产物即最终发布产物，不重新编译（`npm publish --ignore-scripts`）。
 
 CI 侧另保留两条云端签名渠道（凭据缺失时自动跳过），其中 SignPath Foundation
 渠道的归属声明如下：
 
-**Code signing policy** for the Windows binary (`dist/AtlispTray.exe`):
+**Code signing policy** for the Windows binaries (`dist/AtlispTray.exe`,
+`dist/cad-rothelper.dll`):
 
 > **Free code signing provided by [SignPath.io](https://signpath.io), certificate by
 > [SignPath Foundation](https://signpath.org).**

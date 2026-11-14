@@ -9,6 +9,7 @@
 //
 // 用法：
 //   npm run sign:tray                                   # 自动选证书（只有一张时）
+//   npm run sign:rot                                    # 签 dist/cad-rothelper.dll（随 npm 包分发）
 //   npm run sign:tray -- --thumbprint A1B2C3D4...       # 指定证书指纹
 //   npm run sign:tray -- --path dist/AtlispTray.exe
 //   npm run sign:tray -- --timestamp-url http://time.certum.pl
@@ -47,7 +48,7 @@ if (argv.includes('--help') || argv.includes('-h')) {
   console.log(`用法：npm run sign:tray -- [选项]
 
   --thumbprint <指纹>     指定证书指纹（默认自动选，多张证书时必须指定）
-  --path <文件>           待签名文件（默认 dist/AtlispTray.exe）
+  --path <文件>           待签名文件（默认 dist/AtlispTray.exe；npm run sign:rot 签 dll）
   --timestamp-url <url>   RFC3161 时间戳服务（默认 http://timestamp.digicert.com）
   --no-verify             只签名，不做 signtool verify
 
@@ -88,6 +89,10 @@ if (!isAuthenticodeSigned(buffer)) {
 }
 
 log('签名完成。下一步：');
-log('  npm run build:tray-manifest     # 清单里 signed 才会是 true');
-log('  node scripts/upload-tray.mjs    # 未签名的 exe 会被拒绝上传（这是好事）');
+if (path.basename(target).toLowerCase() === 'atlisptray.exe') {
+  log('  npm run build:tray-manifest     # 清单里 signed 才会是 true');
+  log('  node scripts/upload-tray.mjs    # 未签名的 exe 会被拒绝上传（这是好事）');
+} else {
+  log('  dll 不进 tray-manifest（随 npm 包分发），直接发布即可');
+}
 log('  npm publish --ignore-scripts    # 不要用 prepublishOnly，会重新编译并覆盖签名');

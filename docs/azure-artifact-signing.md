@@ -7,7 +7,7 @@
 > 中国大陆主体无法使用本服务 —— 请走
 > [SignPath Foundation](signpath-signing.md)（免费、无地区限制，本仓库已接入）。
 
-Windows 二进制（`dist/AtlispTray.exe`）的代码签名服务。
+Windows 二进制（`dist/AtlispTray.exe` 与随 npm 包分发的 `dist/cad-rothelper.dll`）的代码签名服务。
 原名 **Azure Trusted Signing**，2026-01 更名为 **Azure Artifact Signing**（功能不变；
 GitHub Action 为 `azure/artifact-signing-action@v2`）。
 
@@ -75,6 +75,7 @@ repo:atlisp-org@105924696/mcp-server@1433768727:ref:refs/tags/v*
 ```powershell
 # Windows
 signtool verify /pa /v dist\AtlispTray.exe
+signtool verify /pa /v dist\cad-rothelper.dll
 ```
 
 或重新下载 npm tarball 解析 PE 证书表（证书表非空 = 已签名）。
@@ -86,7 +87,7 @@ signtool verify /pa /v dist\AtlispTray.exe
 | `azure/login` 报 401/403 / 签名步骤鉴权失败 | 联合身份 subject 不匹配——确认用的是 immutable 格式（见上）；确认 Entra 应用存在且角色已分配 |
 | 签名 403 `SignerSign()` 失败 | `AZURE_TS_ENDPOINT` 与签名账户区域不匹配，以门户 Overview 页的 Endpoint 为准 |
 | 角色分配报找不到角色 | 角色名在门户可能是旧名 `Trusted Signing Certificate Profile Signer`，两个名字脚本都试了；仍失败就在门户手动分配 |
-| 发布后 exe 仍是未签名 | publish job 下载的是 `signed-binaries-v<版本>` artifact——确认 sign job 真的执行了签名（不是 `signer=none` 跳过）|
+| 发布后 exe/dll 仍是未签名 | publish job 下载的是 `tray-binaries-v<版本>` / `rot-helper-v<版本>` artifact——确认 sign job 真的执行了签名（不是 `signer=none` 跳过），且 `check-signed.mjs` 没报错 |
 | Defender 首次下载仍报毒 | 新 hash 无信誉属正常，到 microsoft.com/wdsi/filesubmission 提交误报（几天内生效）|
 
 ## 备选渠道：SignPath Foundation
