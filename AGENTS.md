@@ -297,8 +297,7 @@ npm publish                           # 发布到 npm（prepublishOnly 会重新
 | `docs/local-signing.md` | 本地签名指南：SimplySign 激活/TOTP、取指纹、签名与验证、只做本地签时的发布顺序、排错表 |
 | `scripts/release-signed.mjs` | 本地手签发版流水线：检查 → 测试 → 编译+签名 → 校验 → 更新基线 → release(tag，含基线) → 重建 dist → 清单 → 上传；**不自动 publish / 不自动推 tag** |
 | `scripts/update-tray-baseline.mjs` | 用签名后的 exe 重写 `tray/exe-baseline.json`（sha256/大小/`signed`），未签名默认拒绝 |
-| `tray/sign-proxy.mjs` | 内网签名代理（跑在已登录 SimplySign 的 Windows 上）：`GET /health` 列可用证书、`POST /sign` 用本机 signtool 签名 + `verify /pa` + 时间戳校验后返回签好的字节；token 鉴权、请求体上限、临时文件即删 |
-| `scripts/sign-via-proxy.mjs` | `npm run sign:proxy`：把 `dist/AtlispTray.exe` 发给签名代理，本地复核 PE 证书表后 `.part` + rename 原子写回；未签名响应直接丢弃 |
+| `scripts/sign-via-proxy.mjs` | `npm run sign:proxy`：把 `dist/AtlispTray.exe` 发给签名代理（**服务端已独立为 [sign-proxy](https://gitee.com/atlisp/sign-proxy) 仓库**，跑在已登录 SimplySign 的 Windows 上），本地复核 PE 证书表后 `.part` + rename 原子写回；未签名响应直接丢弃 |
 | `scripts/build-tray.mjs` | 跨平台托盘构建：Windows 调用 `tray/build.ps1`（支持 `--sign` / `--thumbprint`），Linux/macOS 用 dotnet + net48 参考程序集交叉编译 |
 | `scripts/build-tray-manifest.mjs` | 生成 `dist/tray-manifest.json`（版本 + 每个 exe 的 SHA256/大小/`signed` + 下载源列表）与 `dist/SHASUMS256.txt`；签名后必须重新生成（`signed` 由 `scripts/pe-signature.mjs` 判定，下载页据此显示真实签名状态） |
 | `scripts/upload-tray.mjs` | 把 exe/manifest 上传到 atlisp.cn `/upload`，对外地址 `https://atlisp.cn/download/<文件名>`（国内主源）。**上传前校验 Authenticode，未签名直接拒绝**（`--allow-unsigned` 才放行） |

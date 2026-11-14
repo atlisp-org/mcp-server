@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 通过内网签名代理（tray/sign-proxy.mjs）给托盘 exe 签名。
+// 通过内网签名代理（独立仓库 https://gitee.com/atlisp/sign-proxy）给托盘 exe 签名。
 //
 // 适用：发布机是 Linux / 或者不想在发布机上登录 SimplySign —— 只要内网里有一台
 // Windows 跑着签名代理（SimplySign Desktop 已登录），就能远程签发。
@@ -81,7 +81,7 @@ async function health() {
   } catch (error) {
     fail(
       `连不上签名代理 ${base}：${error.message}\n` +
-        '  1) 代理是否在运行（那台机器上 node sign-proxy.mjs）；\n' +
+        '  1) 代理是否在运行（gitee.com/atlisp/sign-proxy 仓库里 node server.mjs / npm start）；\n' +
         '  2) 是否绑在 0.0.0.0 而不是 127.0.0.1（SIGN_PROXY_BIND）；\n' +
         '  3) Windows 防火墙是否放通该端口（New-NetFirewallRule ... -LocalPort 9999）。'
     );

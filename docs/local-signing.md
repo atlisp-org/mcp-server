@@ -202,8 +202,12 @@ node scripts/update-tray-baseline.mjs --dry-run
 适用：发布机是 Linux，或者不想在发布机上登录 SimplySign；但内网有一台 Windows
 已经登录 SimplySign Desktop（例如 `192.168.1.50`）。
 
+服务端已独立为 **[gitee.com/atlisp/sign-proxy](https://gitee.com/atlisp/sign-proxy)**：
+签名机上只需要这一份仓库（Node 20+ / signtool / SimplySign），不用整份 mcp-server；
+本仓库只保留客户端 `scripts/sign-via-proxy.mjs`。
+
 ```
-Linux / CI ──POST /sign（exe 字节 + token）──▶ Windows 签名代理（tray/sign-proxy.mjs）
+Linux / CI ──POST /sign（exe 字节 + token）──▶ Windows 签名代理（sign-proxy/server.mjs）
                                               ├─ signtool sign /sha1 <证书> /tr ... /td SHA256
                                               ├─ signtool verify /pa
                                               └─ Get-AuthenticodeSignature 校验 + 时间戳
@@ -213,20 +217,26 @@ Linux / CI ──POST /sign（exe 字节 + token）──▶ Windows 签名代�
 ### 6.1 在签名机上部署（一次）
 
 ```powershell
-# 1) 把 tray\sign-proxy.mjs 放到那台机器（或直接在那台机器的仓库里运行）
+# 1) 拉独立仓库到签名机
+git clone https://gitee.com/atlisp/sign-proxy.git
+cd sign-proxy
+
 # 2) 设 token（务必设：拿到 token 就等于拿到签名权限）
-$env:SIGN_PROXY_TOKEN = "<32 位随机十六进制>"
+Copy-Item sign-proxy.env.example sign-proxy.env
+notepad sign-proxy.env            # 填 SIGN_PROXY_TOKEN=<32 位随机十六进制>
 
-# 3) 启动（默认绑 0.0.0.0:9999）
-node tray\sign-proxy.mjs
+# 3) 启动（默认绑 0.0.0.0:9999）；也可用 start.ps1 读取 sign-proxy.env
+node server.mjs
 # 没有系统 Node 时用托盘自带的 portable Node：
-& "$env:LOCALAPPDATA\atlisp-mcp\node\node.exe" tray\sign-proxy.mjs
+& "$env:LOCALAPPDATA\atlisp-mcp\node\node.exe" server.mjs
 
-# 可选：改端口/绑定地址/时间戳
-$env:SIGN_PROXY_PORT = "9999"
-$env:SIGN_PROXY_BIND = "0.0.0.0"
-$env:SIGN_PROXY_TIMESTAMP = "http://timestamp.digicert.com"
+# 4) 常驻：注册「登录时」计划任务（SimplySign 证书在 CurrentUser 存储，
+#    不能做成 SYSTEM 身份运行的 Windows 服务）
+powershell -ExecutionPolicy Bypass -File install-task.ps1
 ```
+
+端口、绑定地址、时间戳、请求上限都在 `sign-proxy.env` 里改（`SIGN_PROXY_PORT` /
+`SIGN_PROXY_BIND` / `SIGN_PROXY_TIMESTAMP` / `SIGN_PROXY_MAX_MB`）。
 
 防火墙（管理员 PowerShell，一次）：
 

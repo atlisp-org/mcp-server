@@ -632,7 +632,7 @@ portable Node.js：`%LOCALAPPDATA%\atlisp-mcp\node\`
    npm run build:tray:signed                       :: 编译 + 自动选证书签名 + 生成清单
    npm run build:tray:signed -- --thumbprint A1B2C3D4...   :: 多张证书时指定指纹
    npm run sign:tray                               :: 只重签已存在的 dist\AtlispTray.exe
-   npm run sign:proxy -- --proxy http://192.168.1.50:9999 --token <token>   :: 走内网签名代理（不必本机登录 SimplySign）
+   npm run sign:proxy -- --proxy http://192.168.1.50:9999 --token <token>   :: 走内网签名代理（服务端：gitee.com/atlisp/sign-proxy；不必本机登录 SimplySign）
    npm run release:signed                          :: 发版一条命令（签 + 基线 + 版本/tag + 清单 + 上传）
    ```
 
