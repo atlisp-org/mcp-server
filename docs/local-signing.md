@@ -197,7 +197,99 @@ node scripts/update-tray-baseline.mjs --dry-run
 
 不想动这套就只发 atlisp.cn + npm，客户端仍能从 atlisp.cn 下载。
 
-## 6. 排错
+## 6. 签名代理（可选：远程签名，免每次登录）
+
+适用：发布机是 Linux，或者不想在发布机上登录 SimplySign；但内网有一台 Windows
+已经登录 SimplySign Desktop（例如 `192.168.1.50`）。
+
+```
+Linux / CI ──POST /sign（exe 字节 + token）──▶ Windows 签名代理（tray/sign-proxy.mjs）
+                                              ├─ signtool sign /sha1 <证书> /tr ... /td SHA256
+                                              ├─ signtool verify /pa
+                                              └─ Get-AuthenticodeSignature 校验 + 时间戳
+            ◀── 签好的字节 + 签名者/时间戳 ─────┘
+```
+
+### 6.1 在签名机上部署（一次）
+
+```powershell
+# 1) 把 tray\sign-proxy.mjs 放到那台机器（或直接在那台机器的仓库里运行）
+# 2) 设 token（务必设：拿到 token 就等于拿到签名权限）
+$env:SIGN_PROXY_TOKEN = "<32 位随机十六进制>"
+
+# 3) 启动（默认绑 0.0.0.0:9999）
+node tray\sign-proxy.mjs
+# 没有系统 Node 时用托盘自带的 portable Node：
+& "$env:LOCALAPPDATA\atlisp-mcp\node\node.exe" tray\sign-proxy.mjs
+
+# 可选：改端口/绑定地址/时间戳
+$env:SIGN_PROXY_PORT = "9999"
+$env:SIGN_PROXY_BIND = "0.0.0.0"
+$env:SIGN_PROXY_TIMESTAMP = "http://timestamp.digicert.com"
+```
+
+防火墙（管理员 PowerShell，一次）：
+
+```powershell
+New-NetFirewallRule -DisplayName "atlisp-sign-proxy" -Direction Inbound `
+  -Protocol TCP -LocalPort 9999 -Action Allow -Profile Private
+```
+
+自检（任意机器）：
+
+```bash
+curl -H "x-auth-token: <token>" http://192.168.1.50:9999/health
+```
+
+返回里的 `certificates` 是可用证书（指纹/主体/到期），`signtool` 是实际使用的路径。
+**`certificates` 为空 = SimplySign Desktop 没登录 / 会话过期。** 服务启动时也会把
+证书清单打到控制台。
+
+### 6.2 发布机使用
+
+```bash
+# 只查代理状态与证书
+npm run sign:proxy -- --proxy http://192.168.1.50:9999 --token <token> --health
+
+# 远程签名（只签已有 dist/AtlispTray.exe，不重新编译）
+npm run sign:proxy -- --proxy http://192.168.1.50:9999 --token <token>
+
+# 多张证书时指定指纹
+npm run sign:proxy -- --proxy http://192.168.1.50:9999 --token <token> --thumbprint A1B2...
+
+# 之后照旧
+node scripts/update-tray-baseline.mjs --version <目标版本>
+npm run build:tray-manifest
+```
+
+客户端的安全语义（与本地 `npm run sign:tray` 一致）：
+
+- 写回走 `.part` + rename，中断不留半截 exe
+- 落盘前**本地再查一次 PE 证书表**，代理返回未签名文件直接丢弃、原文件不动
+- `--keep-unsigned` 会把原文件备份成 `<文件>.unsigned`
+
+### 6.3 连不上 / 失败时怎么查
+
+| 现象 | 原因 |
+|---|---|
+| TCP connect **超时**（不是 refused） | Windows 防火墙丢弃；或代理绑在 `127.0.0.1`；或服务没启动 |
+| **refused** | 端口没人监听：服务没起，或端口号不对 |
+| `401 unauthorized` | `x-auth-token` 不对（或没带） |
+| `500 ... 没有可用的代码签名证书` | SimplySign Desktop 未登录 / 会话过期（约 2 小时） |
+| `500 ... signtool sign 失败` | 没装 Windows SDK（找不到 signtool）；或时间戳服务不可达 |
+| `signtool verify 失败` | 缺 Certum 根证书，或网络不通（校验要拉时间戳证书） |
+| `node: command not found`（在那台机器上） | 用 portable Node 的完整路径：`%LOCALAPPDATA%\atlisp-mcp\node\node.exe` |
+
+> 你之前配的 9999 从别的机器是**超时**而不是 refused，按上表前两条查即可——最可能是
+> 绑了 `127.0.0.1` 或没放通防火墙。
+
+### 6.4 安全边界
+
+- token 走明文 HTTP：只在内网用，并且用防火墙限制来源网段；**不要映射到公网**
+- 代理只做「固定参数的 signtool 签名」，不提供任意命令执行
+- 请求体上限默认 64 MB（`SIGN_PROXY_MAX_MB`），临时文件签名后立即删除
+
+## 7. 排错
 
 | 现象 | 原因 / 处理 |
 |---|---|
@@ -210,7 +302,7 @@ node scripts/update-tray-baseline.mjs --dry-run
 | 签名成功但属性里没有时间戳 | 时间戳服务没生效，这份签名到期即失效，必须重签 |
 | 续期后 CI/脚本报指纹不存在 | 续期换了新证书 → 指纹变了，更新 `ATLISP_TRAY_SIGN_THUMBPRINT` |
 
-## 7. 预期效果
+## 8. 预期效果
 
 - 文件属性 → 数字签名里能看到你的主体与时间戳；下载时的 SmartScreen「未知发布者」消失
 - **OV 证书刚开始仍可能被 SmartScreen 拦几次**（要攒下载量信誉），EV 才有即时信誉

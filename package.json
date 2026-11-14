@@ -29,6 +29,7 @@
     "build:tray": "node scripts/build-tray.mjs && node scripts/build-tray-manifest.mjs",
     "build:tray:signed": "node scripts/build-tray.mjs --sign && node scripts/build-tray-manifest.mjs",
     "sign:tray": "node scripts/sign-tray.mjs",
+    "sign:proxy": "node scripts/sign-via-proxy.mjs",
     "build:tray-manifest": "node scripts/build-tray-manifest.mjs",
     "prepack": "npm run build && node scripts/ensure-tray-manifest.mjs",
     "prepublishOnly": "npm run build && node scripts/ensure-tray-manifest.mjs && node scripts/check-build.mjs",
