@@ -220,6 +220,7 @@ Linux / CI ──POST /sign（exe 字节 + token）──▶ Windows 签名代�
 # 1) 拉独立仓库到签名机
 git clone https://gitee.com/atlisp/sign-proxy.git
 cd sign-proxy
+#    仓库自带 tools/signtool.exe + 依赖 DLL，不必安装 Windows SDK
 
 # 2) 设 token（务必设：拿到 token 就等于拿到签名权限）
 Copy-Item sign-proxy.env.example sign-proxy.env
