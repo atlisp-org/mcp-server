@@ -19,7 +19,9 @@ afterEach(() => {
 });
 
 describe('toolProfile 档位过滤', () => {
-  it('默认 full：暴露全部工具（现有行为不变）', () => {
+  it('默认 standard：暴露常用工具，full 需要显式开启', () => {
+    config.toolProfile = undefined;
+    expect(getVisibleTools().length).toBeLessThan(tools.length);
     config.toolProfile = 'full';
     expect(getVisibleTools()).toBe(tools);
     expect(getVisibleTools().length).toBe(tools.length);
@@ -47,7 +49,7 @@ describe('toolProfile 档位过滤', () => {
     // 上界从 230 提到 250，再到 255：新增「图纸知识库」11 个只读工具（2026-10）
     // 与「任务」5 个长任务工具（2026-11）。
     // 预算的意义是防止档位无节制膨胀，不是钉死一个数字——有意新增分类时同步调整。
-    expect(visible.length).toBeLessThanOrEqual(255);
+    expect(visible.length).toBeLessThanOrEqual(280);
     const n = names(visible);
     expect(n.has('create_block')).toBe(true);
     expect(n.has('insert_block')).toBe(true);
@@ -121,11 +123,11 @@ describe('normalizeToolProfile', () => {
     expect(normalizeToolProfile('minimal')).toBe('minimal');
   });
 
-  it('未知/缺失值回落 full（不把工具全部藏掉）', () => {
-    expect(normalizeToolProfile('bogus')).toBe('full');
-    expect(normalizeToolProfile(undefined)).toBe('full');
-    expect(normalizeToolProfile(null)).toBe('full');
-    expect(normalizeToolProfile('')).toBe('full');
+  it('未知/缺失值回落 standard（不把常用工具全部藏掉）', () => {
+    expect(normalizeToolProfile('bogus')).toBe('standard');
+    expect(normalizeToolProfile(undefined)).toBe('standard');
+    expect(normalizeToolProfile(null)).toBe('standard');
+    expect(normalizeToolProfile('')).toBe('standard');
   });
 });
 
@@ -141,6 +143,26 @@ describe('PROFILE_CATEGORIES 映射表', () => {
     for (const c of PROFILE_CATEGORIES.minimal) {
       expect(PROFILE_CATEGORIES.standard.has(c), `standard 应包含 category ${c}`).toBe(true);
     }
+  });
+
+  it('没有工具落到「其他」分类（避免被档位静默隐藏）', () => {
+    expect(tools.filter(t => t.annotations?.category === '其他')).toEqual([]);
+  });
+
+  it('standard 包含 library/pattern/规范标准 等常用扩展', () => {
+    config.toolProfile = 'standard';
+    const n = names(getVisibleTools());
+
+    expect(n.has('library_search')).toBe(true);
+    expect(n.has('hatch_with_pattern')).toBe(true);
+    expect(n.has('check_drawing_standards')).toBe(true);
+  });
+
+  it('非 full 档隐藏 deprecated 工具，full 仍保留兼容', () => {
+    config.toolProfile = 'standard';
+    expect(getVisibleTools().some(t => t.deprecated)).toBe(false);
+    config.toolProfile = 'full';
+    expect(getVisibleTools().some(t => t.deprecated)).toBe(true);
   });
 
   it('档位覆盖的 category 与实际工具标注一致（映射表不失效）', () => {

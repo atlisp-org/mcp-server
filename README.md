@@ -405,9 +405,14 @@ atlisp-mcp --no-auto-install-atlisp
 
 ---
 
-## 工具列表 (340+)
+## 工具列表 (401)
 
 > 所有工具的 `description` 和参数说明已针对 AI Agent 优化——包含触发条件、参数示例、交叉引用和后果提示，帮助 Agent 更准确选择和使用工具。
+>
+> 工具按 `TOOL_PROFILE` 分档暴露：`standard`（默认，约 271 个常用工具）、
+> `minimal`（约 112 个核心工具）、`full`（401 个）。`full` 需要显式
+> `--tool-profile full` 或环境变量开启；被过滤的工具仍可通过 `search_tools`
+> / `list_tools_by_category` 检索后直接调用。
 
 ### 系统与 CAD 连接 (12)
 

@@ -37,6 +37,19 @@ jobs:
       - run: npm run test:coverage
         if: runner.os == 'Linux' && matrix.node-version == 22
 
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      # 阻断 high/critical 生产依赖漏洞；moderate 由依赖升级时处理。
+      - run: npm audit --omit=dev --audit-level=high
+
   lint:
     runs-on: ubuntu-latest
     steps:

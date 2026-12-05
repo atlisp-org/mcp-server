@@ -7,19 +7,75 @@ const ROLES = {
   viewer: { priority: 10, can: ['read', 'list'] },
 };
 
+/* 代码执行/进程控制/安装/远端转发：必须 admin。
+ * 这些名字不一定以 create_/set_/delete_ 开头，旧的「未知默认 read」会让
+ * viewer 直接执行 eval_lisp 或杀 CAD 进程。这里显式列出，不能省。 */
+const ADMIN_ONLY_TOOLS = new Set([
+  'eval_lisp', 'eval_lisp_with_result', 'at_command', 'load_lisp', 'run_script',
+  'cad_kill', 'install_package', 'install_atlisp', 'init_atlisp',
+  'task_submit', 'task_cancel',
+  'peer_list', 'peer_scan', 'peer_connect', 'peer_disconnect', 'peer_forward',
+  'peer_call_tool', 'peer_cad_info', 'peer_cad_pool', 'peer_stats', 'peer_summary', 'peer_broadcast',
+  'skill_install', 'skill_uninstall',
+  'webhook_register', 'webhook_remove', 'watch_remove',
+  'agent_set_context', 'agent_delete_context', 'agent_clear_context',
+  'sandbox_allowlist_add', 'sandbox_allowlist_clear', 'sandbox_validate',
+  'dwg_kb_render_drawing', 'dwg_kb_verify_drawing',
+]);
+
 // Tool permission mapping: tool name pattern -> required permission
 const TOOL_PERMISSIONS = {
   // Read-only tools
   'get_*': 'read',
   'list_*': 'read',
   'search_*': 'read',
+  'find_*': 'read',
   'measure_*': 'read',
   'stream_*': 'read',
+  'check_*': 'read',
+  'lint_*': 'read',
+  'analyze_*': 'read',
+  'format_lisp_code': 'read',
   'watch_list': 'read',
-
+  'webhook_list': 'read',
+  'webhook_log': 'read',
+  'plugin_list': 'read',
+  'library_search': 'read',
+  'library_categories': 'read',
+  'library_info': 'read',
+  'pattern_search': 'read',
+  'skill_search': 'read',
+  'skill_list_installed': 'read',
+  'skill_list_categories': 'read',
+  'agent_list_context': 'read',
+  'agent_get_context': 'read',
+  'load_standards': 'read',
+  'cad_pool_list': 'read',
+  'cad_pool_stats': 'read',
+  'cad_pool_health': 'read',
+  'task_status': 'read',
+  'task_result': 'read',
+  'task_list': 'read',
+  'dwg_kb_health': 'read',
+  'dwg_kb_stats': 'read',
+  'dwg_kb_search': 'read',
+  'dwg_kb_query': 'read',
+  'dwg_kb_list_drawings': 'read',
+  'dwg_kb_projects': 'read',
+  'dwg_kb_layers': 'read',
+  'dwg_kb_blocks': 'read',
+  'dwg_kb_review_queue': 'read',
+  'dwg_kb_drawing_history': 'read',
+  'dwg_kb_cross_ref': 'read',
+  'dwg_kb_layer_drawings': 'read',
+  'dwg_kb_job': 'read',
+  'dwg_kb_project_overview': 'read',
+  'dwg_kb_cross_ref_graph': 'read',
 
   // Write tools
   'create_*': 'write',
+  'draw_*': 'write',
+  'hatch_*': 'write',
   'set_*': 'write',
   'delete_*': 'write',
   'add_*': 'write',
@@ -31,13 +87,44 @@ const TOOL_PERMISSIONS = {
   'bind_*': 'write',
   'clip_*': 'write',
   'path_*': 'write',
+  'move_*': 'write',
+  'copy_*': 'write',
+  'rotate_*': 'write',
+  'scale_*': 'write',
+  'mirror_*': 'write',
+  'offset_*': 'write',
+  'array_*': 'write',
+  'trim_*': 'write',
+  'extend_*': 'write',
+  'fillet*': 'write',
+  'chamfer*': 'write',
+  'break_*': 'write',
+  'join_*': 'write',
+  'stretch*': 'write',
+  'purge_*': 'write',
+  'layer_*': 'write',
+  'rename_*': 'write',
+  'reorder_*': 'write',
+  'replace_*': 'write',
+  'justify_*': 'write',
+  'convert_*': 'write',
+  'apply_*': 'write',
+  'save_*': 'write',
+  'open_dwg': 'write',
+  'close_dwg': 'write',
+  'open_cad': 'write',
+  'connect_cad': 'write',
+  'bring_to_front': 'write',
+  'publish_*': 'write',
+  'plot_*': 'write',
+  'library_insert': 'write',
+  'load_linetype': 'write',
   'batch_*': 'batch',
   // Export/Import
   'export_*': 'export',
   'import_*': 'import',
   // Admin
   'config_*': 'admin',
-
   'webhook_*': 'admin',
   'watch_remove': 'admin',
 };
@@ -84,6 +171,7 @@ export function isAuthConfigured(cfg = {}) {
 }
 
 export function getToolPermission(toolName) {
+  if (ADMIN_ONLY_TOOLS.has(toolName)) return 'admin';
   // Exact match first
   for (const [pattern, perm] of Object.entries(TOOL_PERMISSIONS)) {
     if (pattern.endsWith('*')) {
@@ -93,7 +181,8 @@ export function getToolPermission(toolName) {
       return perm;
     }
   }
-  return 'read'; // Default: read-only
+  /* 未知工具 fail-closed 为 admin：新增写工具忘了登记也不能把执行能力当只读放出去。 */
+  return 'admin';
 }
 
 export function canAccess(role, toolName) {

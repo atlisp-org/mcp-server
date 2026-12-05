@@ -19,3 +19,19 @@ jobs:
       - run: npm ci
       - run: docker compose -f docker-compose.test.yml build
       - run: npx vitest run tests/e2e/
+
+  live-cad:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      # 未配置 LIVE_MCP_URL 时测试自动 skip；配置后跑真机资源/图框用例。
+      - run: npx vitest run tests/live/cad-live-verify.test.js
+        env:
+          LIVE_MCP_URL: ${{ secrets.LIVE_MCP_URL }}

@@ -789,6 +789,22 @@ export const TOOL_HANDLERS = {
     peer_summary,
     peer_broadcast,
 
+    // === Standards / Compliance ===
+    check_drawing_standards: lazy('check_drawing_standards'),
+    apply_standards_template: lazy('apply_standards_template'),
+    list_standards: lazy('list_standards'),
+    load_standards: lazy('load_standards'),
+    save_standards: lazy('save_standards'),
+    compare_standards: lazy('compare_standards'),
+    check_layer_naming: lazy('check_layer_naming'),
+    check_color_conformity: lazy('check_color_conformity'),
+    check_linetype_conformity: lazy('check_linetype_conformity'),
+    check_lineweight_conformity: lazy('check_lineweight_conformity'),
+    check_text_style_conformity: lazy('check_text_style_conformity'),
+    check_dim_style_conformity: lazy('check_dim_style_conformity'),
+    check_file_naming: lazy('check_file_naming'),
+    generate_compliance_report: lazy('generate_compliance_report'),
+
     // === Meta Tools ===
     search_tools,
     list_tools_by_category,

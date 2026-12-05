@@ -1,8 +1,34 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { analyzeLispCode } from '../lint-analyzer.js';
 import { formatCode } from '@atlisp/lint/dist/formatter.js';
 import { lintProject } from '@atlisp/lint/dist/project.js';
 import { RULES } from '@atlisp/lint/dist/rules.js';
 import { loadConfig } from '@atlisp/lint/dist/config.js';
+
+/* @atlisp/lint 的 lintProject(files[], config, rootDir) 要文件数组；
+   旧 handler 把目录字符串传进去，新版会直接抛异常并返回 isError。
+   这里递归收集 .lsp，跳过 node_modules/vendor/.git。 */
+async function collectLspFiles(dir) {
+  const out = [];
+  let entries;
+
+  try {
+    entries = await fs.readdir(dir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (['node_modules', 'vendor', '.git'].includes(entry.name)) continue;
+      out.push(...(await collectLspFiles(full)));
+    } else if (entry.isFile() && entry.name.endsWith('.lsp')) {
+      out.push(full);
+    }
+  }
+  return out;
+}
 
 function getConfig(input) {
   const base = loadConfig();
@@ -56,7 +82,8 @@ export async function lintProjectHandler(args) {
   }
   try {
     const lintConfig = getConfig(configInput);
-    const results = await lintProject(directory, lintConfig);
+    const files = await collectLspFiles(directory);
+    const results = await lintProject(files, lintConfig, directory);
     return { content: [{ type: 'text', text: JSON.stringify(results, null, 2) }] };
   } catch (e) {
     return { content: [{ type: 'text', text: `项目分析失败: ${e.message}` }], isError: true };

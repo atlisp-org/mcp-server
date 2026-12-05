@@ -74,6 +74,23 @@ describe('工具描述', () => {
       expect(ann.readOnlyHint && ann.destructiveHint, `${t.name} 同时标了只读与破坏性`).toBeFalsy();
     }
   });
+
+  it('代码执行/杀进程工具必须标破坏性', () => {
+    for (const name of ['eval_lisp', 'eval_lisp_with_result', 'at_command', 'cad_kill']) {
+      const t = tools.find(x => x.name === name);
+      expect(t, name).toBeDefined();
+      expect(t.annotations.destructiveHint, `${name} 应标 destructiveHint`).toBe(true);
+    }
+  });
+
+  it('只读命名家族的工具都应标 readOnlyHint', () => {
+    const missing = tools
+      .filter(t => /^(get_|list_|search_|find_|measure_|check_)/.test(t.name))
+      .filter(t => !t.annotations?.readOnlyHint)
+      .map(t => t.name);
+
+    expect(missing).toEqual([]);
+  });
 });
 
 describe('资源描述', () => {

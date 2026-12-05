@@ -58,7 +58,7 @@ const READ_ONLY_TOOLS = new Set([
   'get_cad_info', 'get_platform_info', 'get_system_status',
   'list_packages', 'search_packages', 'get_function_usage', 'list_symbols',
   'get_entity', 'select_entities', 'get_blocks', 'get_block_attributes',
-  'get_dimension', 'get_xdata', 'get_all_entity_xdata', 'list_xdata_apps',
+  'get_dimension', 'get_xdata', 'get_all_entity_xdata', 'list_xdata_apps', 'search_by_xdata',
   'list_prompts', 'get_prompt', 'import_funlib',
   'list_named_views', 'list_ucs', 'get_current_ucs', 'list_layouts', 'get_current_layout',
   'list_groups', 'get_group_entities', 'measure_distance', 'measure_area',
@@ -81,7 +81,7 @@ const READ_ONLY_TOOLS = new Set([
   'audit_log_query', 'audit_log_stats',
   'cad_pool_list', 'cad_pool_stats', 'cad_pool_health',
   'get_3d_solid_info',
-  'library_search', 'library_categories', 'library_info',
+  'library_search', 'library_categories', 'library_info', 'pattern_search',
   'watch_list', 'webhook_list', 'webhook_log',
   'lisp_repl_list', 'lisp_repl_history',
   'agent_list_context', 'agent_get_context',
@@ -135,6 +135,8 @@ const DESTRUCTIVE_TOOLS = new Set([
   'purge_all', 'purge_blocks', 'purge_layers', 'purge_styles', 'purge_registered_apps',
   'layer_merge', 'batch_delete', 'batch_rename', 'explode_block', 'explode_text',
   'apply_standards_template',
+  /* 代码执行/进程控制：对客户端确认来说是不可逆高风险操作。 */
+  'eval_lisp', 'eval_lisp_with_result', 'at_command', 'cad_kill',
 ]);
 
 const IDEMPOTENT_WRITE_TOOLS = new Set([
@@ -204,6 +206,10 @@ function getToolCategory(name) {
   if (n === 'list_frames') return '选择与属性';
   if (/^(list_prompts|get_prompt|search_tools|list_tools_by_category|list_tools_by_industry|list_tools_by_priority|get_tool_info)/.test(n)) return '元工具';
   if (/^(agent_)/.test(n)) return 'Agent上下文';
+  if (/^peer_/.test(n)) return '高级';
+  if (/^library_/.test(n)) return '块';
+  if (/^(pattern_|hatch_with_pattern)/.test(n)) return '标注与填充';
+  if (/^generate_compliance_report$/.test(n)) return '规范标准';
   return '其他';
 }
 
@@ -334,14 +340,15 @@ export const toolsByName = new Map(tools.map(t => [t.name, t]));
 import config from '../config.js';
 
 // ===================== Token 成本治理：工具暴露档位 =====================
-// 361 个工具 schema 全量下发约 178KB（≈84k tokens），对多数任务是纯 token 浪费。
+// 401 个工具 schema 全量下发约 419KB（≈100k tokens），对多数任务是纯 token 浪费。
+// 默认 standard：兼顾常用编辑能力与 token 成本；full 需要显式开启。
 // 档位按 addAnnotations() 写入的 annotations.category 划分（映射见 getToolCategory）：
 //
 // | 档位       | 工具数(约) | 包含 category                                                                  |
 // |------------|-----------|---------------------------------------------------------------------------------|
-// | minimal    | 105       | 系统、选择与属性、图层、绘图与3D、空间查询、包与函数、元工具                       |
-// | standard   | 246       | minimal + 修改、编辑、块、标注与填充、文字、打印、文件、视口、坐标系与布局、样式、扩展数据、图纸知识库 |
-// | full       | 379       | 全部（默认，行为与档位引入前完全一致）                                            |
+// | minimal    | 112       | 系统、选择与属性、图层、绘图与3D、空间查询、包与函数、元工具                       |
+// | standard   | 271       | minimal + 修改、编辑、块、标注与填充、文字、打印、文件、视口、坐标系与布局、样式、扩展数据、图纸知识库、规范标准 |
+// | full       | 401       | 全部（需要显式 --tool-profile full）                                            |
 //
 // 只影响 tools/list 等发现接口（getVisibleTools）；被过滤的工具仍可通过 search_tools /
 // list_tools_by_category 检索并直接调用（工具调用校验走完整 toolsByName）。
@@ -352,14 +359,14 @@ export const PROFILE_CATEGORIES = {
   standard: new Set([
     '系统', '选择与属性', '图层', '绘图与3D', '空间查询', '包与函数', '元工具', '任务',
     '修改', '编辑', '块', '标注与填充', '文字', '打印', '文件',
-    '视口', '坐标系与布局', '样式', '扩展数据', '图纸知识库',
+    '视口', '坐标系与布局', '样式', '扩展数据', '图纸知识库', '规范标准',
   ]),
   full: null, // null = 不按 category 过滤
 };
 
-/** 未知档位（如 CLI 传入拼写错误）回落到 full，保证不会把工具全部藏掉。 */
+/** 未知档位（如 CLI 传入拼写错误）回落到 standard，避免把常用工具全部藏掉。 */
 export function normalizeToolProfile(profile) {
-  return Object.prototype.hasOwnProperty.call(PROFILE_CATEGORIES, profile) ? profile : 'full';
+  return Object.prototype.hasOwnProperty.call(PROFILE_CATEGORIES, profile) ? profile : 'standard';
 }
 
 const _visibleCache = { key: null, result: null };
@@ -374,7 +381,7 @@ export function getVisibleTools() {
   const catsKey = Array.isArray(cats) && cats.length > 0 ? cats.join(',') : '';
   const key = `${profile}|${catsKey}`;
   if (_visibleCache.key === key) return _visibleCache.result;
-  let result = tools;
+  let result = profile === 'full' ? tools : tools.filter((t) => !t.deprecated);
   const allowedCats = PROFILE_CATEGORIES[profile];
   if (allowedCats) {
     result = result.filter(t => allowedCats.has(t.annotations?.category));

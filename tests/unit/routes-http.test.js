@@ -343,7 +343,22 @@ describe('健康与文档路由', () => {
     const r = await req('/health');
     expect(r.status).toBe(500);
     expect(r.json.error).toBe('Internal server error');
-    expect(r.json.message).toBe('platform boom');
+    expect(r.json.message).toBeUndefined();
+  });
+
+  it('debug 模式才回显内部错误 message', async () => {
+    const old = config.debug;
+    config.debug = true;
+    cadMock.connected = true;
+    cadMock.getPlatform.mockImplementationOnce(() => { throw new Error('debug boom'); });
+    try {
+      const r = await req('/health');
+      expect(r.status).toBe(500);
+      expect(r.json.message).toBe('debug boom');
+    } finally {
+      config.debug = old;
+      cadMock.connected = false;
+    }
   });
 });
 
@@ -600,7 +615,7 @@ describe('/mcp 路由', () => {
     }
   });
 
-  it('transport 抛错返回 500 并附错误信息', async () => {
+  it('transport 抛错返回 500，默认不回显内部错误', async () => {
     const orig = transportMock.handleRequest.bind(transportMock);
     transportMock.handleRequest = async () => { throw new Error('transport exploded'); };
     try {
@@ -609,7 +624,7 @@ describe('/mcp 路由', () => {
         body: { jsonrpc: '2.0', id: 1, method: 'tools/list' },
       });
       expect(r.status).toBe(500);
-      expect(r.json.message).toBe('transport exploded');
+      expect(r.json.message).toBeUndefined();
     } finally {
       transportMock.handleRequest = orig;
     }

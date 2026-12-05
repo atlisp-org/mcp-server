@@ -198,10 +198,17 @@ export function createCorsMiddleware() {
     };
 }
 
+/** 500 响应默认不回显内部错误（路径/堆栈可能泄露）；debug 模式才带 message。 */
+function sendInternalError(res, err) {
+    const body = { error: 'Internal server error' };
+    if (config.debug && err?.message) body.message = err.message;
+    res.status(500).json(body);
+}
+
 export function createErrorHandler() {
     return (err, req, res, _next) => {
         logError(`Unhandled error: ${err.message}`, { stack: err.stack, path: req.path });
-        res.status(500).json({ error: 'Internal server error', message: err.message });
+        sendInternalError(res, err);
     };
 }
 
@@ -630,7 +637,7 @@ async function handleMcpPost(req, res) {
             if (!res.headersSent) res.status(202).end();
         }
     } catch (err) {
-        res.status(500).json({ error: 'Internal server error', message: err.message });
+        sendInternalError(res, err);
     }
 }
 

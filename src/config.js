@@ -3,12 +3,22 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 
+/* 环境变量布尔值：z.coerce.boolean() 会把字符串 "false" 转成 true。
+   统一用显式集合解析，避免 ENABLE_CORS=false / AUTO_LAUNCH=false 反向生效。 */
+const boolSchema = z.preprocess((value) => {
+  if (typeof value !== 'string') return value;
+  const v = value.trim().toLowerCase();
+  if (['0', 'false', 'no', 'off', 'disabled'].includes(v)) return false;
+  if (['1', 'true', 'yes', 'on', 'enabled'].includes(v)) return true;
+  return value;
+}, z.boolean());
+
 const envSchema = z.object({
     PORT: z.coerce.number().optional().default(8110),
     HOST: z.string().optional().default('0.0.0.0'),
     TRANSPORT: z.enum(['http', 'stdio', 'ws']).optional().default('http'),
     MCP_API_KEY: z.string().optional().default(''),
-    ENABLE_SSE: z.coerce.boolean().optional().default(true),
+    ENABLE_SSE: boolSchema.optional().default(true),
     MESSAGE_TIMEOUT: z.coerce.number().optional().default(60000),      // 1分钟，减少超时时间
     CAD_COMMAND_TIMEOUT: z.coerce.number().optional().default(30000),  // 30秒，减少超时时间
     STALL_COOLDOWN: z.coerce.number().optional().default(15000),       // 15秒，减少冷却时间
@@ -24,7 +34,7 @@ const envSchema = z.object({
     WORKER_BOOT_GRACE_MS: z.coerce.number().optional().default(10000),
     BUSY_RETRIES: z.coerce.number().optional().default(10),
     BUSY_DELAY: z.coerce.number().optional().default(500),
-    ENABLE_CORS: z.coerce.boolean().optional().default(true),
+    ENABLE_CORS: boolSchema.optional().default(true),
     // 浏览器驱动的桥接（atlisp.org/agent/bridge）需要本机 MCP 接受来自
     // atlisp.cn 各子域与 localhost 的请求，否则预检直接 403，浏览器一步都走不出去。
     //
@@ -37,7 +47,7 @@ const envSchema = z.object({
     RATE_LIMIT_MAX: z.coerce.number().optional().default(100),
     RESOURCE_CACHE_TTL: z.coerce.number().optional().default(5000),
     FUNCTION_LIB_CACHE_TTL: z.coerce.number().optional().default(300000),
-    DEBUG: z.coerce.boolean().optional().default(false),
+    DEBUG: boolSchema.optional().default(false),
     DEBUG_FILE: z.string().optional().default(''),
     // 调试日志文件默认关闭：log/error/warn 每行都会落盘，长时间运行会把
     // 临时目录里的 mcp-server-debug.log 涨到几十 MB。需要排查时再显式开启
@@ -46,15 +56,15 @@ const envSchema = z.object({
     FUNCTION_LIB_URL: z.string().optional().default('http://s3.atlisp.cn/json/functions.json'),
     CONFIG_FILE: z.string().optional().default(''),
     API_KEY_RATE_LIMIT: z.coerce.number().optional().default(1000),
-    METRICS_ENABLED: z.coerce.boolean().optional().default(true),
-    TRACING_ENABLED: z.coerce.boolean().optional().default(false),
+    METRICS_ENABLED: boolSchema.optional().default(true),
+    TRACING_ENABLED: boolSchema.optional().default(false),
     TRACING_ENDPOINT: z.string().optional().default('http://127.0.0.1:4318/v1/traces'),
     TOOL_CATEGORIES: z.string().optional().default(''),
-    TOOL_PROFILE: z.enum(['full', 'standard', 'minimal']).optional().default('full'),
+    TOOL_PROFILE: z.enum(['full', 'standard', 'minimal']).optional().default('standard'),
     // 破坏性操作确认：off（默认，兼容旧行为）/ destructive（仅破坏性工具）/ all（所有非只读工具）
     ELICITATION_MODE: z.enum(['off', 'destructive', 'all']).optional().default('off'),
     LOCALE: z.enum(['zh-CN', 'en']).optional().default('zh-CN'),
-    REQUEST_LOG_ENABLED: z.coerce.boolean().optional().default(true),
+    REQUEST_LOG_ENABLED: boolSchema.optional().default(true),
     // 错误上报：字符串形式统一解析，支持 false/0/off/no 关闭（z.coerce.boolean 无法正确处理 "false"）
     ERROR_REPORT_ENABLED: z.string().optional(),
     ERROR_REPORT_URL: z.string().optional(),
@@ -71,7 +81,7 @@ const envSchema = z.object({
     LLM_MAX_TOKENS: z.coerce.number().optional().default(4096),
     LLM_TEMPERATURE: z.coerce.number().optional().default(0.7),
     // Sampling 流式输出（默认关闭，保持旧行为）与降级链（如 "vllm,deepseek,openai"）
-    LLM_STREAM: z.coerce.boolean().optional().default(false),
+    LLM_STREAM: boolSchema.optional().default(false),
     SAMPLING_PROVIDERS: z.string().optional().default(''),
     WORKER_POOL_SIZE: z.coerce.number().optional().default(2),
     // 每个 CAD worker 处理多少个请求后轮换（释放 edge-js/.NET 原生内存）。
@@ -80,27 +90,27 @@ const envSchema = z.object({
     LINT_PRESET: z.string().optional().default(''),
     LINT_CONFIG_PATH: z.string().optional().default(''),
     LINT_LEVEL: z.string().optional().default(''),
-    NO_LINT: z.coerce.boolean().optional().default(false),
+    NO_LINT: boolSchema.optional().default(false),
     SECURITY_LEVEL: z.string().optional().default('relaxed'),
     CLIENT_ID: z.string().optional().default(''),
     MAX_ENTITY_LIMIT: z.coerce.number().optional().default(20000),
     READ_BATCH_WINDOW: z.coerce.number().optional().default(50),
     READ_BATCH_SIZE: z.coerce.number().optional().default(10),
-    AUTO_CONNECT: z.coerce.boolean().optional().default(false),
-    AUTO_LAUNCH: z.coerce.boolean().optional().default(true),
+    AUTO_CONNECT: boolSchema.optional().default(false),
+    AUTO_LAUNCH: boolSchema.optional().default(true),
     LAUNCH_TIMEOUT: z.coerce.number().optional().default(30000),
     // 连接 CAD 后自动安装/加载 @lisp 核心与函数库（false/0/off/no 可关闭）
     AUTO_INSTALL_ATLISP: z.string().optional(),
     ATLISP_BOOTSTRAP_TIMEOUT: z.coerce.number().optional().default(120000),
     ATLISP_BOOTSTRAP_RETRY: z.coerce.number().optional().default(60000),
-    PEER_DISCOVERY_ENABLED: z.coerce.boolean().optional().default(true),
+    PEER_DISCOVERY_ENABLED: boolSchema.optional().default(true),
     PEER_DISCOVERY_PORT: z.coerce.number().optional().default(9811),
     PEER_DISCOVERY_INTERVAL: z.coerce.number().optional().default(5000),
-    PEER_DISCOVERY_SILENT: z.coerce.boolean().optional().default(false),
+    PEER_DISCOVERY_SILENT: boolSchema.optional().default(false),
     REMOTE_PEER_HOST: z.string().optional().default(''),
     REMOTE_PEER_PORT: z.coerce.number().optional().default(8110),
     REMOTE_PEER_API_KEY: z.string().optional().default(''),
-    REMOTE_PEER_AUTO_FORWARD: z.coerce.boolean().optional().default(false),
+    REMOTE_PEER_AUTO_FORWARD: boolSchema.optional().default(false),
     // 常驻进程的内存上限类参数：MCP Server 常年不重启，任何按「条数」而非「字节」
     // 淘汰的缓存都会在几小时内把 4GB 堆吃光（一次 get_entities 就能返回几十 MB）。
     SSE_REPLAY_MAX_BYTES: z.coerce.number().optional().default(8388608),   // SSE 重放缓冲 8MB
@@ -351,9 +361,9 @@ const config = {
       ?? (env.TOOL_CATEGORIES
         ? env.TOOL_CATEGORIES.split(',').map(s => s.trim()).filter(Boolean)
         : []),
-    // 工具暴露档位：full=全部工具（默认，行为不变）；standard/minimal 按 category
+    // 工具暴露档位：standard=默认（常用能力）；full=全部；minimal=极简。按 category
     // 过滤 tools/list 暴露面以降低 token 成本，被过滤的工具仍可经 search_tools 检索。
-    // 优先级同上：CLI > 配置文件 > 环境变量 > 默认 full。
+    // 优先级同上：CLI > 配置文件 > 环境变量 > 默认 standard。
     toolProfile: cliArgs.toolProfile ?? fileConfig?.toolProfile ?? env.TOOL_PROFILE,
     elicitationMode: fileConfig?.elicitationMode ?? env.ELICITATION_MODE,
     locale: fileConfig?.locale ?? env.LOCALE,

@@ -1,8 +1,7 @@
 // handlers/lint-handlers.js 单测：直接调用 4 个 handler，
 // 依赖真实 @atlisp/lint（analyzeLispCode / formatCode / RULES / lintProject）。
-// 注意：lintProject(dist) 的签名是 (files: string[], config, rootDir)，
-// 而 handler 传入的是目录字符串——因此 directory 参数路径实际返回空数组，
-// 这里按当前真实行为断言（若后续修复 src，需同步更新本测试）。
+// lintProject 的签名是 (files: string[], config, rootDir)；handler 负责递归
+// 收集目录下的 .lsp 后再传入。
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import fs from 'fs';
 import path from 'path';
@@ -121,13 +120,17 @@ describe('lintProjectHandler', () => {
     expect(r.content[0].text).toBe('需要 directory 参数');
   });
 
-  it('传入目录时返回分析结果 JSON（当前实现返回空数组）', async () => {
+  it('传入目录时递归收集 .lsp 并返回分析结果 JSON', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lint-proj-'));
     try {
       fs.writeFileSync(path.join(dir, 'bad.lsp'), '(defun bad:f (x\n', 'utf-8');
       const r = await lintProjectHandler({ directory: dir });
-      // handler 调 lintProject(directoryString, ...) 而 dist 需要文件数组 → 空结果
-      expect(parseContent(r)).toEqual([]);
+      const parsed = parseContent(r);
+
+      expect(Array.isArray(parsed)).toBe(true);
+      expect(parsed.length).toBeGreaterThan(0);
+      expect(parsed[0]).toHaveProperty('file');
+      expect(parsed[0]).toHaveProperty('rule');
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

@@ -1,4 +1,4 @@
-// toolProfile 三层配置优先级：CLI --tool-profile > 配置文件 toolProfile > 环境变量 TOOL_PROFILE > 默认 full
+// toolProfile 三层配置优先级：CLI --tool-profile > 配置文件 toolProfile > 环境变量 TOOL_PROFILE > 默认 standard
 // 复用 tests/config-precedence.test.js 的真实临时配置文件模式（不 mock readFileSync）。
 import { describe, it, expect, vi, afterAll } from 'vitest';
 import realFs from 'node:fs';
@@ -46,10 +46,10 @@ async function loadConfig({ argv = [], env = {}, configFile = emptyConfigPath } 
   }
 }
 
-describe('toolProfile 配置优先级：CLI > 配置文件 > 环境变量 > 默认 full', () => {
-  it('三层都没有时默认 full（现有行为不变）', async () => {
+describe('toolProfile 配置优先级：CLI > 配置文件 > 环境变量 > 默认 standard', () => {
+  it('三层都没有时默认 standard', async () => {
     const c = await loadConfig();
-    expect(c.toolProfile).toBe('full');
+    expect(c.toolProfile).toBe('standard');
   });
 
   it('环境变量 TOOL_PROFILE 单独生效', async () => {

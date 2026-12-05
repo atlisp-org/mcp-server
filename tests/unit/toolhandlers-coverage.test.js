@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { tools } from '../../src/tools/index.js';
 import { TOOL_HANDLERS } from '../../src/mcp-tools.js';
+import { getHandler } from '../../src/handler-loader.js';
 
 /* 工具目录（`tools/list`，决定模型能看到/能选什么）与分派表 `TOOL_HANDLERS`
    （决定**能不能执行**）是两份各自维护的清单：
@@ -15,25 +16,7 @@ import { TOOL_HANDLERS } from '../../src/mcp-tools.js';
    本测试是**棘轮**：既拦住新增工具漏登记，也强制「修好一个历史缺口就删一行」。
  */
 
-/** 已存在的历史缺口（**规范标准类** 14 个，先于本次工作存在）。
- *  它们有工具定义与 handlers/standards-handlers.js 实现，但没有在 TOOL_HANDLERS 登记，
- *  因此目前调用会报 HANDLER_NOT_FOUND。修掉任意一个都应同步从本清单删除。 */
-const KNOWN_GAPS = [
-  'apply_standards_template',
-  'check_color_conformity',
-  'check_dim_style_conformity',
-  'check_drawing_standards',
-  'check_file_naming',
-  'check_layer_naming',
-  'check_linetype_conformity',
-  'check_lineweight_conformity',
-  'check_text_style_conformity',
-  'compare_standards',
-  'generate_compliance_report',
-  'list_standards',
-  'load_standards',
-  'save_standards',
-];
+const KNOWN_GAPS = [];
 
 function missingHandlers() {
   return tools
@@ -43,7 +26,7 @@ function missingHandlers() {
 }
 
 describe('工具目录 ↔ 分派表一致性', () => {
-  it('缺口集合与已登记清单严格一致', () => {
+  it('工具目录与分派表严格一致（不允许历史缺口）', () => {
     const gaps = missingHandlers();
     const unexpected = gaps.filter((n) => !KNOWN_GAPS.includes(n));
     const fixed = KNOWN_GAPS.filter((n) => !gaps.includes(n));
@@ -57,5 +40,29 @@ describe('工具目录 ↔ 分派表一致性', () => {
 
   it('图框识别 list_frames 已可正常分派', () => {
     expect(typeof TOOL_HANDLERS.list_frames).toBe('function');
+  });
+
+  it('规范标准 14 个工具能解析到 handler（不是只在目录里）', async () => {
+    const names = [
+      'check_drawing_standards',
+      'apply_standards_template',
+      'list_standards',
+      'load_standards',
+      'save_standards',
+      'compare_standards',
+      'check_layer_naming',
+      'check_color_conformity',
+      'check_linetype_conformity',
+      'check_lineweight_conformity',
+      'check_text_style_conformity',
+      'check_dim_style_conformity',
+      'check_file_naming',
+      'generate_compliance_report',
+    ];
+
+    for (const name of names) {
+      expect(typeof TOOL_HANDLERS[name], `${name} 未登记`).toBe('function');
+      expect(await getHandler(name), `${name} 解析不到 handler`).toBeTypeOf('function');
+    }
   });
 });

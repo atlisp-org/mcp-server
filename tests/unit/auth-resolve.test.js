@@ -81,4 +81,34 @@ describe('RBAC permissions', () => {
   it('admin can access everything', () => {
     expect(canAccess('admin', 'delete_entity')).toBe(true);
   });
+
+  /* 2026-12-05 安全修复：代码执行/进程控制/安装不能因为名字没匹配上就默认只读。 */
+  it('viewer/operator 不能执行代码、杀进程、装包', () => {
+    for (const tool of ['eval_lisp', 'eval_lisp_with_result', 'at_command', 'cad_kill', 'install_package']) {
+      expect(getToolPermission(tool), tool).toBe('admin');
+      expect(canAccess('viewer', tool), `viewer ${tool}`).toBe(false);
+      expect(canAccess('operator', tool), `operator ${tool}`).toBe(false);
+    }
+    expect(canAccess('admin', 'eval_lisp')).toBe(true);
+  });
+
+  it('未知工具 fail-closed 为 admin', () => {
+    expect(getToolPermission('some_future_write_tool')).toBe('admin');
+    expect(canAccess('viewer', 'some_future_write_tool')).toBe(false);
+  });
+
+  it('operator 仍能做普通绘图/编辑', () => {
+    for (const tool of ['draw_circle', 'move_entity', 'save_dwg', 'library_insert']) {
+      expect(getToolPermission(tool), tool).toBe('write');
+      expect(canAccess('operator', tool), `operator ${tool}`).toBe(true);
+      expect(canAccess('viewer', tool), `viewer ${tool}`).toBe(false);
+    }
+  });
+
+  it('常用只读查询仍对 viewer 开放', () => {
+    for (const tool of ['find_text', 'check_drawing_standards', 'task_status', 'lint_project', 'dwg_kb_search']) {
+      expect(getToolPermission(tool), tool).toBe('read');
+      expect(canAccess('viewer', tool), `viewer ${tool}`).toBe(true);
+    }
+  });
 });

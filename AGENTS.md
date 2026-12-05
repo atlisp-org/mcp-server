@@ -2,7 +2,7 @@
 
 ## 项目概述
 
-@lisp MCP Server 是 AI Agent 与 CAD 之间的桥接层——通过 MCP 协议提供 390 个工具供 Agent 调用，底层通过 `edge-js` → .NET COM 互操作控制 AutoCAD/ZWCAD/GStarCAD/BricsCAD。
+@lisp MCP Server 是 AI Agent 与 CAD 之间的桥接层——通过 MCP 协议提供 401 个工具供 Agent 调用，底层通过 `edge-js` → .NET COM 互操作控制 AutoCAD/ZWCAD/GStarCAD/BricsCAD。
 
 ## 常用命令
 
@@ -32,7 +32,7 @@ AI Agent → (MCP协议) → mcp-server (Node.js) → edge-js → .NET COM → C
 - **上下文合并包**：`atlisp://dwg/context-bundle` 把 `cad/info`、`dwg/name`、`dwg/path`、`dwg/context`、`dwg/analysis?type=summary` 一次 RPC 读齐（`?text=1` 追加 `dwg/text-combined`），服务端并发固定 3（CAD COM 读不可重入）。Agent 的 `ContextGatherer` 优先读它，直连部署不再回退成 5 次 `resources/read`
 - **只读批处理并发**：`/mcp` 的 JSON-RPC 数组仅在**全部只读**时并发 3（`resources/read`，或 `tools/call` 且工具在 `READ_ONLY_TOOLS`）；保持顺序、单项失败隔离。含写操作的数组仍严格串行
 - **SendCommand 255 字符限制**：超过 255 字符的代码自动降级为临时文件方式（`cadSendWithResult`）；临时文件方式会先把 tmp 目录写进 `TRUSTEDPATHS` 免弹信任框，写不进去（中望/浩辰等）则改走内存分块注入，见下文「信任弹窗与 TRUSTEDPATHS」
-- **工具定义**：`src/tools/` 下 54 个文件定义工具 Schema（共 390 个工具，以 `npm run build` 后 tools 数组为准），`src/tools/index.js` 合并为 `tools` 数组并添加 `readOnlyHint`/`destructiveHint`/`category` 注解，并为每个工具生成人类可读的 `title`（取描述首段）
+- **工具定义**：`src/tools/` 下 55 个文件定义工具 Schema（共 401 个工具，以 `npm run build` 后 tools 数组为准），`src/tools/index.js` 合并为 `tools` 数组并添加 `readOnlyHint`/`destructiveHint`/`category` 注解，并为每个工具生成人类可读的 `title`（取描述首段）
 - **长任务**：`task_*`（submit/status/result/list/cancel）由 `src/task-engine.js` 承载，后台执行仍走 `handleToolCall`（校验/限速/Undo/审计/插件钩子），并发默认 2、状态落盘 `~/.atlisp/tasks.json`、完成保留 24h；取消只在步骤之间生效
 - **破坏性确认**：`src/elicitation.js` 按 `ELICITATION_MODE`（默认 `off`）对 `destructiveHint` 工具调用 MCP `elicitInput`；客户端不支持/请求失败一律降级放行，确认结果按会话缓存 5 分钟
 - **错误上下文**：`errors.js` 的 `withErrorContext()`/`summarizeArgs()` 给工具错误补 `tool/instance/phase/correlationId/args`，响应同时带 `structuredContent.error` 并写入审计日志
@@ -167,7 +167,7 @@ atlisp-mcp ──WSS + 用户 token──▶ atlisp.cn /agent/relay/ws
 ## 测试
 
 ```bash
-npm test              # 运行全部 vitest 测试 (63 个测试文件, 899 用例)
+npm test              # 运行全部 vitest 测试 (140 个测试文件, 1,883 用例)
 npm run test:watch    # 监视模式
 npm run test:coverage # 覆盖率报告 (coverage/)
 npm run lint          # eslint 检查（CI 强制，必须 0 问题）
