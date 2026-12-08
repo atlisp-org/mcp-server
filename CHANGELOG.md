@@ -2,6 +2,20 @@
 
 本文件由 `scripts/release.mjs` 自动维护（`npm run release <patch|minor|major>`）。
 
+## [1.13.7] - 2026-12-08
+
+### 更新内容
+
+- fix(mcp): 收紧 RBAC/默认档位，补齐规范工具与依赖安全 (358f5a3)
+  - 补齐 14 个规范标准 TOOL_HANDLERS，移除 KNOWN_GAPS
+  - RBAC：代码执行 / 杀进程 / 安装统一要求 admin，未知工具 fail-closed
+  - 修复 env 布尔解析（`false` / `0` / `off` / `no` 真正生效）
+  - 默认 `TOOL_PROFILE=standard`，隐藏 deprecated，补齐 peer/library/pattern/规范标准分类
+  - `eval_lisp` / `cad_kill` 标记 destructiveHint；search_by_xdata/library/pattern 标记只读
+  - 升级 SDK / express / ws / zod / @atlisp/lint / parser / OTel，生产与全量 audit 均为 0
+  - `lint_project` 递归收集 .lsp；500 响应默认不回显内部错误
+  - 新增 trigger/peer/relay/config/windows-service 测试与 live CAD nightly；覆盖阈值上调
+
 ## [1.13.6] - 2026-11-14
 
 ### 更新内容
