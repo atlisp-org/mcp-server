@@ -26,10 +26,36 @@ async function fetchPackages() {
     return cachedPackages || MOCK_PACKAGES;
 }
 
-function flattenPackages(data) {
+export function flattenPackages(data) {
     if (Array.isArray(data)) return data;
     if (data && Array.isArray(data.packages)) return data.packages;
     return [];
+}
+
+/** 包条目的可搜索文本：名称、显示名、描述、分类都要覆盖。
+ *  2026-12-09 packages 新增 at-evac/at-green/at-material/at-runtime，
+ *  只搜 name/description 会漏掉「绿色建筑」「材料设备」这类中文显示名。 */
+export function packageHaystack(pkg) {
+    return [pkg?.name, pkg?.full_name, pkg?.fullName, pkg?.description, pkg?.category]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+}
+
+export function matchPackageQuery(pkg, query) {
+    const q = String(query || '').trim().toLowerCase();
+    if (!q) return true;
+    const hay = packageHaystack(pkg);
+    if (hay.includes(q)) return true;
+    /* 常见缩写：绿建 → 绿色建筑；材料表 → 材料设备。 */
+    const aliases = { '绿建': '绿色建筑', '材料表': '材料设备', '疏散': '疏散仿真' };
+    return aliases[q] ? hay.includes(aliases[q]) : false;
+}
+
+function packageLine(p) {
+    const display = p.full_name || p.fullName || '';
+    const category = p.category ? ` [${p.category}]` : '';
+    return `${p.name}${display ? `（${display}）` : ''} v${p.version || ''}${category} - ${p.description || ''}`;
 }
 
 export async function listPackages() {
@@ -38,7 +64,7 @@ export async function listPackages() {
         const data = await fetchPackages();
         const items = flattenPackages(data);
         const text = items.length
-            ? items.map(p => `${p.name} v${p.version || ''} - ${p.description || ''}`).join('\n')
+            ? items.map(packageLine).join('\n')
             : '无可用包';
         return { content: [{ type: 'text', text }] };
     }
@@ -47,7 +73,7 @@ export async function listPackages() {
     const data = await fetchPackages();
     const items = flattenPackages(data);
     const text = items.length
-        ? `从注册表获取的 @lisp 包:\n${items.map(p => `${p.name} v${p.version || ''} - ${p.description || ''}`).join('\n')}`
+        ? `从注册表获取的 @lisp 包:\n${items.map(packageLine).join('\n')}`
         : MOCK_PACKAGES.map(p => `${p.name} v${p.version} - ${p.description}`).join('\n');
     return { content: [{ type: 'text', text: `已安装的 @lisp 包:\n${text}` }] };
 }
@@ -62,9 +88,7 @@ export async function searchPackages(query) {
     if (query) {
         const q = query.toLowerCase();
         for (const p of items) {
-            const name = (p.name || '').toLowerCase();
-            const desc = (p.description || '').toLowerCase();
-            if (name.includes(q) || desc.includes(q)) results.push(p);
+            if (matchPackageQuery(p, q)) results.push(p);
         }
     } else {
         for (const p of items) results.push(p);
@@ -72,7 +96,7 @@ export async function searchPackages(query) {
     if (results.length === 0) {
         return { content: [{ type: 'text', text: `未找到包含 "${query}" 的包` }] };
     }
-    return { content: [{ type: 'text', text: `搜索结果 (${results.length}):\n${results.map(p => `${p.name} v${p.version || ''} - ${p.description || ''}`).join('\n')}` }] };
+    return { content: [{ type: 'text', text: `搜索结果 (${results.length}):\n${results.map(packageLine).join('\n')}` }] };
 }
 
 /* 安装是**异步**的：`@::package-install` 只发起下载/解包，真正可用要等

@@ -450,7 +450,7 @@ atlisp-mcp --no-auto-install-atlisp
 | 工具 | 说明 | 参数 |
 |------|------|------|
 | `list_packages` | 列出已安装包 | — |
-| `search_packages` | 搜索包 | `query` (必填) |
+| `search_packages` | 搜索包（名称/中文显示名/描述/分类） | `query` (必填) |
 | `install_package` | 安装包到 CAD | `packageName` (必填) |
 
 ### 信息与函数 (5)

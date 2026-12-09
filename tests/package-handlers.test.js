@@ -8,7 +8,7 @@ const mockCad = { connected: false, connect: mockConnect, sendCommandWithResult:
 vi.mock('../src/cad.js', () => ({ cad: mockCad, resolveCadConnection: () => mockCad }));
 vi.mock('../src/logger.js', () => ({ log: vi.fn(), error: vi.fn(), warn: vi.fn(), debug: vi.fn(), closeLog: vi.fn() }));
 
-const { listPackages, searchPackages, installPackage } = await import('../src/handlers/package-handlers.js');
+const { listPackages, searchPackages, installPackage, packageHaystack, matchPackageQuery } = await import('../src/handlers/package-handlers.js');
 
 describe('package-handlers', () => {
   beforeEach(() => { vi.clearAllMocks(); mockCad.connected = false; });
@@ -25,6 +25,21 @@ describe('package-handlers', () => {
       mockSendCommandWithResult.mockResolvedValue('("pkg1" "pkg2")');
       const result = await listPackages();
       expect(result.content[0].text).toContain('pkg1');
+    });
+  });
+
+  describe('包搜索匹配', () => {
+    it('按中文显示名、分类和描述匹配新包', () => {
+      const green = { name: 'at-green', full_name: '@绿色建筑', description: '评分表与绿色建材申报表', category: '建筑工程' };
+      const material = { name: 'at-material', full_name: '@材料设备', description: '材料设备目录导入', category: '建筑工程' };
+
+      expect(matchPackageQuery(green, '绿色建筑')).toBe(true);
+      expect(matchPackageQuery(green, '建筑工程')).toBe(true);
+      expect(matchPackageQuery(green, '绿建')).toBe(true);
+      expect(matchPackageQuery(material, '材料设备')).toBe(true);
+      expect(matchPackageQuery(material, 'at-material')).toBe(true);
+      expect(matchPackageQuery(green, '不存在的关键词')).toBe(false);
+      expect(packageHaystack(green)).toContain('绿色建筑');
     });
   });
 

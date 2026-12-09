@@ -167,7 +167,7 @@ atlisp-mcp ──WSS + 用户 token──▶ atlisp.cn /agent/relay/ws
 ## 测试
 
 ```bash
-npm test              # 运行全部 vitest 测试 (140 个测试文件, 1,883 用例)
+npm test              # 运行全部 vitest 测试 (140 个测试文件, 1,884 用例)
 npm run test:watch    # 监视模式
 npm run test:coverage # 覆盖率报告 (coverage/)
 npm run lint          # eslint 检查（CI 强制，必须 0 问题）
