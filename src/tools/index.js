@@ -10,6 +10,7 @@ import { tools as ucs_layout_tools } from './ucs-layout-tools.js';
 import { tools as query_print_tools } from './query-print-tools.js';
 import { tools as batch_tools } from './batch-tools.js';
 import { tools as analysis_tools } from './analysis-tools.js';
+import { tools as review_tools } from './review-tools.js';
 
 import { tools as xdata_tools } from './xdata-tools.js';
 import { tools as sheetset_tools } from './sheetset-tools.js';
@@ -103,8 +104,8 @@ const READ_ONLY_TOOLS = new Set([
   'check_file_naming', 'generate_compliance_report',
   // 图框识别：只读查询（扫多段线 + 算尺寸，不改图）
   'list_frames',
-  // 重复实体查询：只读扫描，不改图
-  'cad_duplicates',
+  // 重复实体查询 / 施工图深度审查快照：只读扫描，不改图
+  'cad_duplicates', 'drawing_audit_snapshot',
   // 图纸知识库（atlisp-dwg-kb）：HTTP 只读查询，不碰 CAD
   'dwg_kb_health', 'dwg_kb_stats', 'dwg_kb_search', 'dwg_kb_query',
   'dwg_kb_list_drawings', 'dwg_kb_projects', 'dwg_kb_layers', 'dwg_kb_blocks',
@@ -181,6 +182,7 @@ function getToolCategory(name) {
   if (/^(create_viewport|set_viewport|lock_viewport|unlock_viewport|maximize_viewport|minimize_viewport|create_polygonal_viewport|zoom_|create_named_view|restore_named_view|list_named_views)/.test(n)) return '视口';
   if (/^find_text/.test(n)) return '文字';
   if (/^cad_duplicates/.test(n)) return '选择与属性';
+  if (/^drawing_audit_/.test(n)) return '规范标准';
   if (/^find_/.test(n)) return '空间查询';
   if (/^(select_|get_entity|set_entity|delete_entity|get_bounding_box|create_group|delete_group|list_groups|get_group_entities|measure_|send_to_back_entity|bring_above_entity|send_below_entity)/.test(n)) return '选择与属性';
   if (/^(get_dynamic_block_prop|set_dynamic_block_prop|list_visibility|set_visibility)/.test(n)) return '块';
@@ -301,6 +303,7 @@ export const tools = [
   ...query_print_tools,
   ...batch_tools,
   ...analysis_tools,
+  ...review_tools,
 
   ...xdata_tools,
   ...sheetset_tools,
@@ -344,15 +347,15 @@ export const toolsByName = new Map(tools.map(t => [t.name, t]));
 import config from '../config.js';
 
 // ===================== Token 成本治理：工具暴露档位 =====================
-// 401 个工具 schema 全量下发约 419KB（≈100k tokens），对多数任务是纯 token 浪费。
+// 402 个工具 schema 全量下发约 419KB（≈100k tokens），对多数任务是纯 token 浪费。
 // 默认 standard：兼顾常用编辑能力与 token 成本；full 需要显式开启。
 // 档位按 addAnnotations() 写入的 annotations.category 划分（映射见 getToolCategory）：
 //
 // | 档位       | 工具数(约) | 包含 category                                                                  |
 // |------------|-----------|---------------------------------------------------------------------------------|
 // | minimal    | 121       | 系统、选择与属性、图层、绘图与3D、空间查询、包与函数、元工具                       |
-// | standard   | 280       | minimal + 修改、编辑、块、标注与填充、文字、打印、文件、视口、坐标系与布局、样式、扩展数据、图纸知识库、规范标准 |
-// | full       | 401       | 全部（需要显式 --tool-profile full）                                            |
+// | standard   | 281       | minimal + 修改、编辑、块、标注与填充、文字、打印、文件、视口、坐标系与布局、样式、扩展数据、图纸知识库、规范标准 |
+// | full       | 402       | 全部（需要显式 --tool-profile full）                                            |
 //
 // 只影响 tools/list 等发现接口（getVisibleTools）；被过滤的工具仍可通过 search_tools /
 // list_tools_by_category 检索并直接调用（工具调用校验走完整 toolsByName）。

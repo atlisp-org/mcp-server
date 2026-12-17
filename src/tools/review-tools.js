@@ -1,0 +1,36 @@
+// =============================================================================
+// review-tools.js — 施工图深度审查快照（只读）
+//
+// 一次读取当前图纸的审图所需事实：图框/图签、图层、各类型实体计数、标注、
+// 文字、块参照和部分几何长度。它不判断规范、不修改图纸；规则在 agent 的
+// construction-depth 模块里执行。
+// =============================================================================
+
+export const tools = [
+  {
+    name: 'drawing_audit_snapshot',
+    description:
+      '只读采集当前图纸的施工图深度审查快照：图框/图签、图层、实体类型计数、尺寸标注、文字、块参照和 LINE/CIRCLE/ARC 几何值。用于「施工图深度检查/出图前检查/有没有漏标/图面完整性审查」等只读审查，不修改图纸。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        maxDimensions: {
+          type: 'number',
+          description: '最多返回多少条 DIMENSION 明细，默认 200，范围 1-2000',
+        },
+        maxTexts: {
+          type: 'number',
+          description: '最多返回多少条 TEXT/MTEXT/ATTRIB 明细，默认 300，范围 1-1000',
+        },
+        maxGeometry: {
+          type: 'number',
+          description: '最多返回多少条 LINE/CIRCLE/ARC 几何值（用于检查标注覆盖率），默认 300，范围 1-2000',
+        },
+        includeFrames: {
+          type: 'boolean',
+          description: '是否调用图框识别（list_frames 同源实现）附带图框/图签信息，默认 true',
+        },
+      },
+    },
+  },
+];

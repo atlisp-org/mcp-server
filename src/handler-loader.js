@@ -27,7 +27,7 @@ export const HANDLER_MODULE_NAMES = [
   'constraint', 'debug', 'dim-hatch', 'draw', 'dwg-kb', 'edit', 'entity',
   'external', 'file', 'frame', 'function', 'layer', 'library', 'lint', 'meta', 'pattern',
   'package', 'parametric', 'pdf-annotation', 'peer', 'plugin', 'prompt',
-  'purge', 'query-print', 'resource', 'sheetset', 'skill', 'spatial',
+  'purge', 'query-print', 'resource', 'review', 'sheetset', 'skill', 'spatial',
   'standards', 'style', 'task', 'text', 'ucs-layout', 'viewport', 'xdata', 'xref',
 ];
 

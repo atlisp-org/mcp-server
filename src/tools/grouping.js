@@ -191,6 +191,7 @@ export const CORE_TOOLS = new Set([
   // 选择与查询
   'select_entities', 'select_all', 'select_last', 'get_entity', 'get_entity_info',
   'get_bounding_box', 'measure_distance', 'measure_area', 'find_text', 'cad_duplicates',
+  'drawing_audit_snapshot',
   // 修改
   'delete_entity', 'batch_delete', 'batch_move', 'batch_copy', 'move_entity', 'copy_entity',
   'rotate_entity', 'scale_entity', 'mirror_entity', 'offset_entity',

@@ -1,0 +1,255 @@
+// =============================================================================
+// review-handlers.js — 施工图深度审查快照实现（只读）
+// =============================================================================
+import { cad } from '../cad.js';
+import { log } from '../logger.js';
+import { ensureCad } from './resource-utils.js';
+import { parseLispRecursive } from '../handler-utils.js';
+import { getFrames } from './resource-snapshot.js';
+
+function clampInt(value, fallback, min, max) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+/** 把 LISP alist（解析后的 [key, value] 数组）转成普通对象。 */
+export function alistToObject(value) {
+  if (!Array.isArray(value)) return {};
+  const out = {};
+  for (const pair of value) {
+    if (!Array.isArray(pair) || pair.length === 0) continue;
+    const key = String(pair[0]);
+    out[key] = pair.length === 2 ? pair[1] : pair.length > 2 ? pair.slice(1) : null;
+  }
+  return out;
+}
+
+function alistItems(value) {
+  if (!Array.isArray(value)) return [];
+  return value.map(alistToObject);
+}
+
+export function buildAuditSnapshotCode(options = {}) {
+  const maxDims = clampInt(options.maxDimensions, 200, 1, 2000);
+  const maxTexts = clampInt(options.maxTexts, 300, 1, 1000);
+  const maxGeometry = clampInt(options.maxGeometry, 300, 1, 2000);
+
+  return `(progn
+  (vl-load-com)
+  (setq _at:snap-ents nil _at:snap-dims nil _at:snap-texts nil _at:snap-geoms nil)
+  (setq _at:snap-blks nil _at:snap-dcount 0 _at:snap-tcount 0 _at:snap-gcount 0 _at:snap-icount 0)
+  (setq _at:snap-dcut 0 _at:snap-tcut 0 _at:snap-gcut 0)
+  (defun _at:snap-inc (key al / p)
+    (if (setq p (assoc key al))
+      (subst (cons key (1+ (cdr p))) p al)
+      (cons (cons key 1) al)))
+  (setq _at:snap-lcount 0 _at:snap-lnames nil)
+  (setq _at:snap-le (tblnext "layer" t))
+  (while _at:snap-le
+    (setq _at:snap-lcount (1+ _at:snap-lcount))
+    (if (< (length _at:snap-lnames) 200)
+      (setq _at:snap-lnames (cons (cdr (assoc 2 _at:snap-le)) _at:snap-lnames)))
+    (setq _at:snap-le (tblnext "layer" nil)))
+  (setq _at:snap-ss (ssget "_X") _at:snap-total 0)
+  (if _at:snap-ss
+    (progn
+      (setq _at:snap-total (sslength _at:snap-ss) _at:snap-i 0)
+      (while (< _at:snap-i _at:snap-total)
+        (setq _at:snap-e (ssname _at:snap-ss _at:snap-i)
+              _at:snap-ed (entget _at:snap-e)
+              _at:snap-typ (cdr (assoc 0 _at:snap-ed))
+              _at:snap-lay (cdr (assoc 8 _at:snap-ed))
+              _at:snap-h (cdr (assoc 5 _at:snap-ed)))
+        (setq _at:snap-ents (_at:snap-inc _at:snap-typ _at:snap-ents))
+        (cond
+          ((= _at:snap-typ "DIMENSION")
+            (setq _at:snap-dcount (1+ _at:snap-dcount))
+            (if (< (length _at:snap-dims) ${maxDims})
+              (progn
+                (setq _at:snap-m (cdr (assoc 42 _at:snap-ed))
+                      _at:snap-txt (cdr (assoc 1 _at:snap-ed))
+                      _at:snap-sty (cdr (assoc 3 _at:snap-ed))
+                      _at:snap-dt (cdr (assoc 70 _at:snap-ed)))
+                (setq _at:snap-dims
+                  (cons
+                    (list
+                      (cons 'handle (if _at:snap-h _at:snap-h ""))
+                      (cons 'layer (if _at:snap-lay _at:snap-lay "0"))
+                      (cons 'style (if _at:snap-sty _at:snap-sty ""))
+                      (cons 'measurement (if (numberp _at:snap-m) _at:snap-m 0.0))
+                      (cons 'text (if _at:snap-txt _at:snap-txt ""))
+                      (cons 'dimtype (if (numberp _at:snap-dt) _at:snap-dt 0)))
+                    _at:snap-dims)))
+              (setq _at:snap-dcut 1)))
+          ((member _at:snap-typ '("TEXT" "MTEXT" "ATTRIB"))
+            (setq _at:snap-tcount (1+ _at:snap-tcount))
+            (if (< (length _at:snap-texts) ${maxTexts})
+              (progn
+                (setq _at:snap-txt (cdr (assoc 1 _at:snap-ed))
+                      _at:snap-hgt (cdr (assoc 40 _at:snap-ed))
+                      _at:snap-sty (cdr (assoc 7 _at:snap-ed)))
+                (setq _at:snap-texts
+                  (cons
+                    (list
+                      (cons 'handle (if _at:snap-h _at:snap-h ""))
+                      (cons 'layer (if _at:snap-lay _at:snap-lay "0"))
+                      (cons 'type _at:snap-typ)
+                      (cons 'text (if _at:snap-txt _at:snap-txt ""))
+                      (cons 'height (if (numberp _at:snap-hgt) _at:snap-hgt 0.0))
+                      (cons 'style (if _at:snap-sty _at:snap-sty "")))
+                    _at:snap-texts)))
+              (setq _at:snap-tcut 1)))
+          ((= _at:snap-typ "INSERT")
+            (setq _at:snap-icount (1+ _at:snap-icount))
+            (setq _at:snap-bn (cdr (assoc 2 _at:snap-ed)))
+            (if (null _at:snap-bn) (setq _at:snap-bn "?"))
+            (setq _at:snap-blks (_at:snap-inc _at:snap-bn _at:snap-blks)))
+          ((member _at:snap-typ '("LINE" "CIRCLE" "ARC"))
+            (setq _at:snap-gval nil)
+            (cond
+              ((= _at:snap-typ "LINE")
+                (setq _at:snap-p1 (cdr (assoc 10 _at:snap-ed))
+                      _at:snap-p2 (cdr (assoc 11 _at:snap-ed)))
+                (if (and _at:snap-p1 _at:snap-p2)
+                  (setq _at:snap-gval (distance _at:snap-p1 _at:snap-p2))))
+              ((= _at:snap-typ "CIRCLE")
+                (setq _at:snap-r (cdr (assoc 40 _at:snap-ed)))
+                (if (numberp _at:snap-r) (setq _at:snap-gval (* 2.0 _at:snap-r))))
+              ((= _at:snap-typ "ARC")
+                (setq _at:snap-r (cdr (assoc 40 _at:snap-ed)))
+                (if (numberp _at:snap-r) (setq _at:snap-gval _at:snap-r))))
+            (if (numberp _at:snap-gval)
+              (progn
+                (setq _at:snap-gcount (1+ _at:snap-gcount))
+                (if (< (length _at:snap-geoms) ${maxGeometry})
+                  (setq _at:snap-geoms
+                    (cons
+                      (list
+                        (cons 'handle (if _at:snap-h _at:snap-h ""))
+                        (cons 'layer (if _at:snap-lay _at:snap-lay "0"))
+                        (cons 'type _at:snap-typ)
+                        (cons 'value _at:snap-gval))
+                      _at:snap-geoms))
+                  (setq _at:snap-gcut 1))))))
+        (setq _at:snap-i (1+ _at:snap-i)))))
+  (setq _at:snap-layouts (vl-catch-all-apply 'layoutlist nil))
+  (if (vl-catch-all-error-p _at:snap-layouts) (setq _at:snap-layouts nil))
+  (vl-prin1-to-string
+    (list
+      (cons 'dwgName (getvar "DWGNAME"))
+      (cons 'dwgPath (strcat (getvar "DWGPREFIX") (getvar "DWGNAME")))
+      (cons 'dwgTitle (getvar "DWGTITLED"))
+      (cons 'insunits (getvar "INSUNITS"))
+      (cons 'currentLayout (getvar "CTAB"))
+      (cons 'entityCount _at:snap-total)
+      (list 'entityCounts _at:snap-ents)
+      (cons 'layerCount _at:snap-lcount)
+      (list 'layerNames (reverse _at:snap-lnames))
+      (list 'layouts _at:snap-layouts)
+      (list 'blockCounts _at:snap-blks)
+      (cons 'insertTotal _at:snap-icount)
+      (cons 'textTotal _at:snap-tcount)
+      (list 'texts (reverse _at:snap-texts))
+      (cons 'textsTruncated _at:snap-tcut)
+      (cons 'dimensionTotal _at:snap-dcount)
+      (list 'dimensions (reverse _at:snap-dims))
+      (cons 'dimensionsTruncated _at:snap-dcut)
+      (cons 'geometryTotal _at:snap-gcount)
+      (list 'geometry (reverse _at:snap-geoms))
+      (cons 'geometryTruncated _at:snap-gcut)))
+)`;
+}
+
+function summarizeFrames(frameResult) {
+  if (!frameResult || frameResult.connected === false || frameResult.error) {
+    return { available: false, count: 0, unmatchedCount: 0, frames: [], error: frameResult?.error || '图框识别不可用' };
+  }
+  const all = Array.isArray(frameResult.frames) ? frameResult.frames : [];
+  return {
+    available: true,
+    count: Number.isFinite(Number(frameResult.frameCount)) ? Number(frameResult.frameCount) : all.length,
+    unmatchedCount: Number(frameResult.unmatchedCount) || 0,
+    sources: frameResult.sources || null,
+    frames: all.slice(0, 20).map((f) => ({
+      handle: f.handle || '',
+      layer: f.layer || '',
+      paperSize: f.paperSize ?? null,
+      elongation: f.elongation || '',
+      scale: f.scale ?? null,
+      source: f.source || '',
+      blockName: f.blockName ?? null,
+      fields: f.fields || null,
+    })),
+  };
+}
+
+export async function drawingAuditSnapshot(params = {}) {
+  await ensureCad();
+  const maxDims = clampInt(params.maxDimensions, 200, 1, 2000);
+  const maxTexts = clampInt(params.maxTexts, 300, 1, 1000);
+  const maxGeometry = clampInt(params.maxGeometry, 300, 1, 2000);
+  const includeFrames = params.includeFrames !== false;
+
+  try {
+    const resultStr = await cad.sendCommandWithResult(buildAuditSnapshotCode({ maxDimensions: maxDims, maxTexts, maxGeometry }));
+    const parsed = parseLispRecursive(resultStr);
+    if (!Array.isArray(parsed)) {
+      return { content: [{ type: 'text', text: '施工图审查快照解析失败' }], isError: true };
+    }
+    const raw = alistToObject(parsed);
+    let frames = { available: false, count: 0, unmatchedCount: 0, frames: [] };
+    if (includeFrames) {
+      try {
+        frames = summarizeFrames(await getFrames({ limit: 50, includeUnmatched: true }));
+      } catch (e) {
+        frames = { available: false, count: 0, unmatchedCount: 0, frames: [], error: e.message };
+      }
+    }
+    const payload = {
+      connected: true,
+      platform: cad.getPlatform ? cad.getPlatform() : null,
+      dwgName: raw.dwgName || '',
+      dwgPath: raw.dwgPath || '',
+      dwgTitle: Number(raw.dwgTitle) || 0,
+      insunits: Number(raw.insunits) || 0,
+      currentLayout: raw.currentLayout || '',
+      entityCount: Number(raw.entityCount) || 0,
+      entityCounts: raw.entityCounts ? alistToObject(raw.entityCounts) : {},
+      layers: {
+        count: Number(raw.layerCount) || 0,
+        names: Array.isArray(raw.layerNames) ? raw.layerNames.map(String) : [],
+      },
+      layouts: Array.isArray(raw.layouts) ? raw.layouts.map(String) : [],
+      inserts: {
+        total: Number(raw.insertTotal) || 0,
+        byBlock: raw.blockCounts ? alistToObject(raw.blockCounts) : {},
+      },
+      texts: {
+        total: Number(raw.textTotal) || 0,
+        truncated: Boolean(raw.textsTruncated),
+        items: alistItems(raw.texts).map((t) => ({ ...t, text: String(t.text || '').slice(0, 240) })),
+      },
+      dimensions: {
+        total: Number(raw.dimensionTotal) || 0,
+        truncated: Boolean(raw.dimensionsTruncated),
+        items: alistItems(raw.dimensions),
+      },
+      geometry: {
+        total: Number(raw.geometryTotal) || 0,
+        truncated: Boolean(raw.geometryTruncated),
+        items: alistItems(raw.geometry),
+      },
+      frames,
+      limits: { maxDimensions: maxDims, maxTexts, maxGeometry },
+      scannedAt: new Date().toISOString(),
+    };
+    return {
+      content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+      structuredContent: payload,
+    };
+  } catch (e) {
+    log(`drawingAuditSnapshot error: ${e.message}`);
+    return { content: [{ type: 'text', text: `施工图审查快照失败: ${e.message}` }], isError: true };
+  }
+}
