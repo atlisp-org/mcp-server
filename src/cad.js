@@ -333,9 +333,13 @@ class CadConnection {
     if (!this.connected) throw new Error(t('cad.notConnected'));
     try {
       const result = await this._sendMessage({ type: 'newdoc', platform: this._platform });
-      return result && result.success;
-    } catch {
-      return false;
+      if (result && typeof result === 'object') {
+        if (result.success) return true;
+        return { success: false, error: result.error || result.message || '未知错误' };
+      }
+      return Boolean(result);
+    } catch (e) {
+      return { success: false, error: e.message };
     }
   }
 

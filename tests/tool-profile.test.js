@@ -27,16 +27,17 @@ describe('toolProfile 档位过滤', () => {
     expect(getVisibleTools().length).toBe(tools.length);
   });
 
-  it('minimal 档：100~120 个核心工具，且核心工具在场', () => {
+  it('minimal 档：100~130 个核心工具，且核心工具在场', () => {
     config.toolProfile = 'minimal';
     const visible = getVisibleTools();
     expect(visible.length).toBeGreaterThanOrEqual(100);
-    expect(visible.length).toBeLessThanOrEqual(120);
+    expect(visible.length).toBeLessThanOrEqual(130);
     const n = names(visible);
     for (const core of [
       'get_cad_info', 'eval_lisp', 'get_entity', 'select_entities',
       'create_layer', 'set_current_layer', 'draw_line', 'draw_circle',
       'search_tools', 'get_tool_info', 'list_tools_by_category',
+      'cad_pool_discover', 'cad_pool_connect', 'cad_pool_switch',
     ]) {
       expect(n.has(core), `minimal 档应包含 ${core}`).toBe(true);
     }
@@ -47,7 +48,8 @@ describe('toolProfile 档位过滤', () => {
     const visible = getVisibleTools();
     expect(visible.length).toBeGreaterThanOrEqual(200);
     // 上界从 230 提到 250，再到 255：新增「图纸知识库」11 个只读工具（2026-10）
-    // 与「任务」5 个长任务工具（2026-11）。
+    // 与「任务」5 个长任务工具（2026-11）；2026-12 把 9 个 cad_pool_/session_
+    // 连接池工具归入「系统」类，standard=280（默认档必须能发现/切换 CAD）。
     // 预算的意义是防止档位无节制膨胀，不是钉死一个数字——有意新增分类时同步调整。
     expect(visible.length).toBeLessThanOrEqual(280);
     const n = names(visible);

@@ -158,6 +158,13 @@ describe('cad-handlers', () => {
       const result = await newDocument();
       expect(result.isError).toBe(true);
     });
+
+    it('surfaces the worker error instead of 未知错误', async () => {
+      mockNewDoc.mockResolvedValue({ success: false, error: 'AutoCAD 无可用文档' });
+      const result = await newDocument();
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('AutoCAD 无可用文档');
+    });
   });
 
   describe('bringToFront', () => {

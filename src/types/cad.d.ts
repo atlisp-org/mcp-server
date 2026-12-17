@@ -90,7 +90,7 @@ export declare class CadConnection {
   hasDoc(): Promise<{ hasDoc: boolean; docCount: number }>;
 
   /** Create a new blank document. */
-  newDoc(): Promise<boolean>;
+  newDoc(): Promise<boolean | { success: boolean; error?: string }>;
 
   /** Bring the CAD application window to the foreground. */
   bringToFront(): Promise<boolean>;

@@ -160,6 +160,10 @@ const OPEN_WORLD_TOOLS = new Set([
 
 function getToolCategory(name) {
   const n = name;
+  // 连接池/会话实例绑定属于核心连接能力：默认 standard 档必须可见，
+  // 否则「链接 ZWCAD2026 / 切换 CAD」在一般对话里会调不到 cad_pool_discover
+  // （memory c20c990c，2026-12-14 07:40）。
+  if (/^(cad_pool_|session_)/.test(n)) return '系统';
   // 图纸知识库单独成类：它是跨文件的历史库查询，与当前图纸的 CAD 操作不是一回事
   if (/^dwg_kb_/.test(n)) return '图纸知识库';
   if (/^bim_/.test(n)) return 'BIM';
@@ -196,7 +200,7 @@ function getToolCategory(name) {
   if (/^(replace_text|set_text_|justify_|convert_text|explode_text)/.test(n)) return '文字';
   if (/^(eval_lisp|open_cad|connect_cad|get_cad|get_platform|get_system|at_command|new_document|bring_to_front|send_esc|send_enter|cad_kill|install_atlisp|init_atlisp|get_system_status|get_system_variable|set_system_variable)/.test(n)) return '系统';
   if (/^(list_packages|search_packages|install_package|get_function_usage|list_symbols|import_funlib)/.test(n)) return '包与函数';
-  if (/^(watch_|lisp_repl|webhook_|sandbox_|audit_|cad_pool_|session_|external_db_query|list_data_sources|stream_|analyze_lisp_code|format_lisp_code|list_lint_rules|lint_project)/.test(n)) return '高级';
+  if (/^(watch_|lisp_repl|webhook_|sandbox_|audit_|external_db_query|list_data_sources|stream_|analyze_lisp_code|format_lisp_code|list_lint_rules|lint_project)/.test(n)) return '高级';
   if (/^debug_/.test(n)) return '高级';
   if (/^skill_/.test(n)) return '高级';
   if (/^plugin_/.test(n)) return '高级';
@@ -346,8 +350,8 @@ import config from '../config.js';
 //
 // | 档位       | 工具数(约) | 包含 category                                                                  |
 // |------------|-----------|---------------------------------------------------------------------------------|
-// | minimal    | 112       | 系统、选择与属性、图层、绘图与3D、空间查询、包与函数、元工具                       |
-// | standard   | 271       | minimal + 修改、编辑、块、标注与填充、文字、打印、文件、视口、坐标系与布局、样式、扩展数据、图纸知识库、规范标准 |
+// | minimal    | 121       | 系统、选择与属性、图层、绘图与3D、空间查询、包与函数、元工具                       |
+// | standard   | 280       | minimal + 修改、编辑、块、标注与填充、文字、打印、文件、视口、坐标系与布局、样式、扩展数据、图纸知识库、规范标准 |
 // | full       | 401       | 全部（需要显式 --tool-profile full）                                            |
 //
 // 只影响 tools/list 等发现接口（getVisibleTools）；被过滤的工具仍可通过 search_tools /
