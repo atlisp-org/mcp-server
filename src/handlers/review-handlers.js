@@ -37,13 +37,16 @@ export function buildAuditSnapshotCode(options = {}) {
   const maxTables = clampInt(options.maxTables, 10, 1, 50);
   const maxTableRows = clampInt(options.maxTableRows, 50, 1, 200);
   const maxTableCols = clampInt(options.maxTableCols, 20, 1, 100);
+  const maxInserts = clampInt(options.maxInserts, 200, 1, 1000);
 
   return `(progn
   (vl-load-com)
   (setq _at:snap-ents nil _at:snap-dims nil _at:snap-texts nil _at:snap-geoms nil)
   (setq _at:snap-tables nil)
+  (setq _at:snap-inserts nil)
   (setq _at:snap-blks nil _at:snap-dcount 0 _at:snap-tcount 0 _at:snap-gcount 0 _at:snap-icount 0)
   (setq _at:snap-dcut 0 _at:snap-tcut 0 _at:snap-gcut 0 _at:snap-tbcnt 0 _at:snap-tbcut 0)
+  (setq _at:snap-inscut 0)
   (defun _at:snap-inc (key al / p)
     (if (setq p (assoc key al))
       (subst (cons key (1+ (cdr p))) p al)
@@ -149,7 +152,28 @@ export function buildAuditSnapshotCode(options = {}) {
             (setq _at:snap-icount (1+ _at:snap-icount))
             (setq _at:snap-bn (cdr (assoc 2 _at:snap-ed)))
             (if (null _at:snap-bn) (setq _at:snap-bn "?"))
-            (setq _at:snap-blks (_at:snap-inc _at:snap-bn _at:snap-blks)))
+            (setq _at:snap-blks (_at:snap-inc _at:snap-bn _at:snap-blks))
+            (if (< (length _at:snap-inserts) ${maxInserts})
+              (progn
+                (setq _at:snap-att nil _at:snap-sub (entnext _at:snap-e))
+                (while (and _at:snap-sub
+                            (setq _at:snap-sed (entget _at:snap-sub))
+                            (= "ATTRIB" (cdr (assoc 0 _at:snap-sed))))
+                  (setq _at:snap-att
+                    (cons
+                      (cons (cdr (assoc 2 _at:snap-sed))
+                            (if (cdr (assoc 1 _at:snap-sed)) (cdr (assoc 1 _at:snap-sed)) ""))
+                      _at:snap-att))
+                  (setq _at:snap-sub (entnext _at:snap-sub)))
+                (setq _at:snap-inserts
+                  (cons
+                    (list
+                      (cons 'handle (if _at:snap-h _at:snap-h ""))
+                      (cons 'name _at:snap-bn)
+                      (cons 'layer (if _at:snap-lay _at:snap-lay "0"))
+                      (list 'attributes (reverse _at:snap-att)))
+                    _at:snap-inserts)))
+              (setq _at:snap-inscut 1)))
           ((member _at:snap-typ '("LINE" "CIRCLE" "ARC"))
             (setq _at:snap-gval nil)
             (cond
@@ -194,6 +218,8 @@ export function buildAuditSnapshotCode(options = {}) {
       (list 'layouts _at:snap-layouts)
       (list 'blockCounts _at:snap-blks)
       (cons 'insertTotal _at:snap-icount)
+      (list 'inserts (reverse _at:snap-inserts))
+      (cons 'insertsTruncated _at:snap-inscut)
       (cons 'textTotal _at:snap-tcount)
       (list 'texts (reverse _at:snap-texts))
       (cons 'textsTruncated _at:snap-tcut)
@@ -247,6 +273,7 @@ export async function drawingAuditSnapshot(params = {}) {
   const maxTables = clampInt(params.maxTables, 10, 1, 50);
   const maxTableRows = clampInt(params.maxTableRows, 50, 1, 200);
   const maxTableCols = clampInt(params.maxTableCols, 20, 1, 100);
+  const maxInserts = clampInt(params.maxInserts, 200, 1, 1000);
   const includeFrames = params.includeFrames !== false;
 
   try {
@@ -258,6 +285,7 @@ export async function drawingAuditSnapshot(params = {}) {
         maxTables,
         maxTableRows,
         maxTableCols,
+        maxInserts,
       }),
     );
     const parsed = parseLispRecursive(resultStr);
@@ -299,7 +327,14 @@ export async function drawingAuditSnapshot(params = {}) {
       layouts: Array.isArray(raw.layouts) ? raw.layouts.map(String) : [],
       inserts: {
         total: Number(raw.insertTotal) || 0,
+        truncated: Boolean(raw.insertsTruncated),
         byBlock: raw.blockCounts ? alistToObject(raw.blockCounts) : {},
+        items: alistItems(raw.inserts).map((i) => ({
+          handle: String(i.handle || ''),
+          name: String(i.name || ''),
+          layer: String(i.layer || ''),
+          attributes: i.attributes ? alistToObject(i.attributes) : {},
+        })),
       },
       texts: {
         total: Number(raw.textTotal) || 0,
@@ -340,6 +375,7 @@ export async function drawingAuditSnapshot(params = {}) {
         maxTables,
         maxTableRows,
         maxTableCols,
+        maxInserts,
       },
       scannedAt: new Date().toISOString(),
     };

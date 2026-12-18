@@ -38,6 +38,10 @@ export const tools = [
           type: 'number',
           description: '每个表格最多读取多少列，默认 20，范围 1-100',
         },
+        maxInserts: {
+          type: 'number',
+          description: '最多返回多少个块参照明细（名称/图层/属性），默认 200，范围 1-1000',
+        },
         includeFrames: {
           type: 'boolean',
           description: '是否调用图框识别（list_frames 同源实现）附带图框/图签信息，默认 true',
