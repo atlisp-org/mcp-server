@@ -38,15 +38,17 @@ export function buildAuditSnapshotCode(options = {}) {
   const maxTableRows = clampInt(options.maxTableRows, 50, 1, 200);
   const maxTableCols = clampInt(options.maxTableCols, 20, 1, 100);
   const maxInserts = clampInt(options.maxInserts, 200, 1, 1000);
+  const maxPolygons = clampInt(options.maxPolygons, 100, 1, 500);
 
   return `(progn
   (vl-load-com)
   (setq _at:snap-ents nil _at:snap-dims nil _at:snap-texts nil _at:snap-geoms nil)
   (setq _at:snap-tables nil)
+  (setq _at:snap-polys nil)
   (setq _at:snap-inserts nil)
   (setq _at:snap-blks nil _at:snap-dcount 0 _at:snap-tcount 0 _at:snap-gcount 0 _at:snap-icount 0)
   (setq _at:snap-dcut 0 _at:snap-tcut 0 _at:snap-gcut 0 _at:snap-tbcnt 0 _at:snap-tbcut 0)
-  (setq _at:snap-inscut 0)
+  (setq _at:snap-inscut 0 _at:snap-pcount 0 _at:snap-pcut 0)
   (defun _at:snap-inc (key al / p)
     (if (setq p (assoc key al))
       (subst (cons key (1+ (cdr p))) p al)
@@ -148,7 +150,46 @@ export function buildAuditSnapshotCode(options = {}) {
                       _at:snap-tables))
                   nil))
               (setq _at:snap-tbcut 1)))
-          ((= _at:snap-typ "INSERT")
+          ((= _at:snap-typ "LWPOLYLINE")
+            (if (and (assoc 70 _at:snap-ed) (= 1 (logand 1 (cdr (assoc 70 _at:snap-ed)))))
+              (progn
+                (setq _at:snap-pcount (1+ _at:snap-pcount))
+                (if (< (length _at:snap-polys) ${maxPolygons})
+                  (progn
+                    (setq _at:snap-pts nil)
+                    (foreach _at:snap-g _at:snap-ed
+                      (if (= 10 (car _at:snap-g))
+                        (setq _at:snap-pts (cons (cdr _at:snap-g) _at:snap-pts))))
+                    (setq _at:snap-pts (reverse _at:snap-pts))
+                    (if (>= (length _at:snap-pts) 3)
+                      (progn
+                        (setq _at:snap-area 0.0 _at:snap-i 0 _at:snap-n (length _at:snap-pts)
+                              _at:snap-x1 1e300 _at:snap-y1 1e300 _at:snap-x2 -1e300 _at:snap-y2 -1e300)
+                        (while (< _at:snap-i _at:snap-n)
+                          (setq _at:snap-p1 (nth _at:snap-i _at:snap-pts)
+                                _at:snap-p2 (nth (rem (1+ _at:snap-i) _at:snap-n) _at:snap-pts))
+                          (if (and _at:snap-p1 _at:snap-p2
+                                   (numberp (car _at:snap-p1)) (numberp (cadr _at:snap-p1))
+                                   (numberp (car _at:snap-p2)) (numberp (cadr _at:snap-p2)))
+                            (progn
+                              (setq _at:snap-area (+ _at:snap-area (- (* (car _at:snap-p1) (cadr _at:snap-p2)) (* (car _at:snap-p2) (cadr _at:snap-p1)))))
+                              (setq _at:snap-x1 (min _at:snap-x1 (car _at:snap-p1))
+                                    _at:snap-y1 (min _at:snap-y1 (cadr _at:snap-p1))
+                                    _at:snap-x2 (max _at:snap-x2 (car _at:snap-p1))
+                                    _at:snap-y2 (max _at:snap-y2 (cadr _at:snap-p1)))))
+                          (setq _at:snap-i (1+ _at:snap-i)))
+                        (setq _at:snap-area (/ (abs _at:snap-area) 2.0))
+                        (if (> _at:snap-area 0.0)
+                          (setq _at:snap-polys
+                            (cons
+                              (list
+                                (cons 'handle (if _at:snap-h _at:snap-h ""))
+                                (cons 'layer (if _at:snap-lay _at:snap-lay "0"))
+                                (cons 'area _at:snap-area)
+                                (list 'bbox (list _at:snap-x1 _at:snap-y1 _at:snap-x2 _at:snap-y2)))
+                              _at:snap-polys))))))
+                  (setq _at:snap-pcut 1)))))
+                    ((= _at:snap-typ "INSERT")
             (setq _at:snap-icount (1+ _at:snap-icount))
             (setq _at:snap-bn (cdr (assoc 2 _at:snap-ed)))
             (if (null _at:snap-bn) (setq _at:snap-bn "?"))
@@ -226,6 +267,9 @@ export function buildAuditSnapshotCode(options = {}) {
       (cons 'tableTotal _at:snap-tbcnt)
       (list 'tables (reverse _at:snap-tables))
       (cons 'tablesTruncated _at:snap-tbcut)
+      (cons 'polygonTotal _at:snap-pcount)
+      (list 'polygons (reverse _at:snap-polys))
+      (cons 'polygonsTruncated _at:snap-pcut)
       (cons 'dimensionTotal _at:snap-dcount)
       (list 'dimensions (reverse _at:snap-dims))
       (cons 'dimensionsTruncated _at:snap-dcut)
@@ -274,6 +318,7 @@ export async function drawingAuditSnapshot(params = {}) {
   const maxTableRows = clampInt(params.maxTableRows, 50, 1, 200);
   const maxTableCols = clampInt(params.maxTableCols, 20, 1, 100);
   const maxInserts = clampInt(params.maxInserts, 200, 1, 1000);
+  const maxPolygons = clampInt(params.maxPolygons, 100, 1, 500);
   const includeFrames = params.includeFrames !== false;
 
   try {
@@ -286,6 +331,7 @@ export async function drawingAuditSnapshot(params = {}) {
         maxTableRows,
         maxTableCols,
         maxInserts,
+        maxPolygons,
       }),
     );
     const parsed = parseLispRecursive(resultStr);
@@ -363,6 +409,16 @@ export async function drawingAuditSnapshot(params = {}) {
             : [],
         })),
       },
+      polygons: {
+        total: Number(raw.polygonTotal) || 0,
+        truncated: Boolean(raw.polygonsTruncated),
+        items: alistItems(raw.polygons).map((p) => ({
+          handle: String(p.handle || ''),
+          layer: String(p.layer || ''),
+          area: Number(p.area) || 0,
+          bbox: Array.isArray(p.bbox) && p.bbox.length >= 4 ? p.bbox.slice(0, 4).map((v) => Number(v) || 0) : null,
+        })),
+      },
       dimensions: {
         total: Number(raw.dimensionTotal) || 0,
         truncated: Boolean(raw.dimensionsTruncated),
@@ -382,6 +438,7 @@ export async function drawingAuditSnapshot(params = {}) {
         maxTableRows,
         maxTableCols,
         maxInserts,
+        maxPolygons,
       },
       scannedAt: new Date().toISOString(),
     };

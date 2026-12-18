@@ -23,7 +23,7 @@ vi.mock('../src/handlers/resource-snapshot.js', () => ({
 const { buildAuditSnapshotCode, drawingAuditSnapshot, alistToObject } =
   await import('../src/handlers/review-handlers.js');
 
-const SAMPLE = `((dwgName . "test.dwg") (dwgPath . "C:/test.dwg") (dwgTitle . 1) (insunits . 4) (currentLayout . "Model") (entityCount . 4) (entityCounts ((LINE . 2) (DIMENSION . 1) (ACAD_TABLE . 1))) (layerCount . 2) (layerNames ("0" "WALL")) (layouts "Model") (blockCounts ((DOOR . 1))) (insertTotal . 1) (inserts (((handle . "I1") (name . "DOOR") (layer . "DOOR") (attributes (("名称" . "防火门") ("型号" . "FM-1")))))) (insertsTruncated . nil) (textTotal . 1) (texts (((handle . "T1") (layer . "TEXT") (type . "TEXT") (text . "会议室 12㎡") (height . 3.5) (style . "STD") (x . 120.5) (y . 45.0)))) (textsTruncated . nil) (tableTotal . 1) (tables (((handle . "TB1") (layer . "TABLE") (rows . 3) (cols . 4) (cells (("门窗表" "" "" "") ("编号" "宽" "高" "数量") ("M0921" "900" "2100" "2")))))) (tablesTruncated . nil) (dimensionTotal . 1) (dimensions (((handle . "D1") (layer . "DIM") (style . "STD") (measurement . 2000.0) (text . "") (dimtype . 0)))) (dimensionsTruncated . nil) (geometryTotal . 1) (geometry (((handle . "G1") (layer . "WALL") (type . "LINE") (value . 2000.0)))) (geometryTruncated . nil))`;
+const SAMPLE = `((dwgName . "test.dwg") (dwgPath . "C:/test.dwg") (dwgTitle . 1) (insunits . 4) (currentLayout . "Model") (entityCount . 4) (entityCounts ((LINE . 2) (DIMENSION . 1) (ACAD_TABLE . 1))) (layerCount . 2) (layerNames ("0" "WALL")) (layouts "Model") (blockCounts ((DOOR . 1))) (insertTotal . 1) (inserts (((handle . "I1") (name . "DOOR") (layer . "DOOR") (attributes (("名称" . "防火门") ("型号" . "FM-1")))))) (insertsTruncated . nil) (textTotal . 1) (texts (((handle . "T1") (layer . "TEXT") (type . "TEXT") (text . "会议室 12㎡") (height . 3.5) (style . "STD") (x . 120.5) (y . 45.0)))) (textsTruncated . nil) (tableTotal . 1) (tables (((handle . "TB1") (layer . "TABLE") (rows . 3) (cols . 4) (cells (("门窗表" "" "" "") ("编号" "宽" "高" "数量") ("M0921" "900" "2100" "2")))))) (tablesTruncated . nil) (polygonTotal . 1) (polygons (((handle . "P1") (layer . "ROOM") (area . 25000000.0) (bbox (0.0 0.0 5000.0 5000.0))))) (polygonsTruncated . nil) (dimensionTotal . 1) (dimensions (((handle . "D1") (layer . "DIM") (style . "STD") (measurement . 2000.0) (text . "") (dimtype . 0)))) (dimensionsTruncated . nil) (geometryTotal . 1) (geometry (((handle . "G1") (layer . "WALL") (type . "LINE") (value . 2000.0)))) (geometryTruncated . nil))`;
 
 describe('review-handlers · drawing_audit_snapshot', () => {
   beforeEach(() => {
@@ -59,6 +59,8 @@ describe('review-handlers · drawing_audit_snapshot', () => {
     expect(code).toContain('(length _at:snap-geoms) 70');
     expect(code).toContain('ACAD_TABLE');
     expect(code).toContain('GetText');
+    expect(code).toContain('LWPOLYLINE');
+    expect(code).toContain('polygonsTruncated');
     expect(code).toContain('(length _at:snap-tables) 10');
     expect(code).not.toContain('entmod');
     expect(code).not.toContain('entdel');
@@ -103,6 +105,14 @@ describe('review-handlers · drawing_audit_snapshot', () => {
       cols: 4,
     });
     expect(p.tables.items[0].cells[1]).toEqual(['编号', '宽', '高', '数量']);
+    expect(p.polygons.total).toBe(1);
+    expect(p.polygons.truncated).toBe(false);
+    expect(p.polygons.items[0]).toMatchObject({
+      handle: 'P1',
+      layer: 'ROOM',
+      area: 25000000,
+      bbox: [0, 0, 5000, 5000],
+    });
     expect(p.geometry.items[0]).toMatchObject({
       handle: 'G1',
       type: 'LINE',
