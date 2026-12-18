@@ -37,6 +37,7 @@ describe('review-handlers · drawing_audit_snapshot', () => {
       frames: [
         {
           handle: 'F1',
+          bbox: [0, 0, 841000, 594000],
           paperSize: 'A1',
           scale: 100,
           source: 'attr-block',
@@ -91,6 +92,8 @@ describe('review-handlers · drawing_audit_snapshot', () => {
       handle: 'T1',
       text: '会议室 12㎡',
       height: 3.5,
+      x: 120.5,
+      y: 45,
     });
     expect(p.tables.total).toBe(1);
     expect(p.tables.items[0]).toMatchObject({
@@ -107,6 +110,7 @@ describe('review-handlers · drawing_audit_snapshot', () => {
     });
     expect(p.inserts).toMatchObject({ total: 1, byBlock: { DOOR: 1 } });
     expect(p.frames.count).toBe(1);
+    expect(p.frames.frames[0].bbox).toEqual([0, 0, 841000, 594000]);
     expect(p.frames.frames[0].fields.title).toBe('首层平面图');
     expect(JSON.parse(r.content[0].text)).toEqual(p);
   });

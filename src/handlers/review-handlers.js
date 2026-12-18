@@ -228,6 +228,7 @@ function summarizeFrames(frameResult) {
     frames: all.slice(0, 20).map((f) => ({
       handle: f.handle || '',
       layer: f.layer || '',
+      bbox: Array.isArray(f.bbox) && f.bbox.length >= 4 ? f.bbox.slice(0, 4).map((v) => Number(v) || 0) : null,
       paperSize: f.paperSize ?? null,
       elongation: f.elongation || '',
       scale: f.scale ?? null,
