@@ -10,7 +10,7 @@ export const tools = [
   {
     name: 'drawing_audit_snapshot',
     description:
-      '只读采集当前图纸的施工图深度审查快照：图框/图签、图层、实体类型计数、尺寸标注、文字、块参照和 LINE/CIRCLE/ARC 几何值。用于「施工图深度检查/出图前检查/有没有漏标/图面完整性审查」等只读审查，不修改图纸。',
+      '只读采集当前图纸的施工图深度审查快照：图框/图签、图层、实体类型计数、尺寸标注、文字、表格（ACAD_TABLE 单元格）、块参照和 LINE/CIRCLE/ARC 几何值。用于「施工图深度检查/出图前检查/有没有漏标/图面完整性审查/门窗表数量核对」等只读审查，不修改图纸。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -25,6 +25,18 @@ export const tools = [
         maxGeometry: {
           type: 'number',
           description: '最多返回多少条 LINE/CIRCLE/ARC 几何值（用于检查标注覆盖率），默认 300，范围 1-2000',
+        },
+        maxTables: {
+          type: 'number',
+          description: '最多返回多少个 ACAD_TABLE 明细（含单元格文字），默认 10，范围 1-50',
+        },
+        maxTableRows: {
+          type: 'number',
+          description: '每个表格最多读取多少行，默认 50，范围 1-200',
+        },
+        maxTableCols: {
+          type: 'number',
+          description: '每个表格最多读取多少列，默认 20，范围 1-100',
         },
         includeFrames: {
           type: 'boolean',

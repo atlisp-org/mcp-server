@@ -34,16 +34,42 @@ export function buildAuditSnapshotCode(options = {}) {
   const maxDims = clampInt(options.maxDimensions, 200, 1, 2000);
   const maxTexts = clampInt(options.maxTexts, 300, 1, 1000);
   const maxGeometry = clampInt(options.maxGeometry, 300, 1, 2000);
+  const maxTables = clampInt(options.maxTables, 10, 1, 50);
+  const maxTableRows = clampInt(options.maxTableRows, 50, 1, 200);
+  const maxTableCols = clampInt(options.maxTableCols, 20, 1, 100);
 
   return `(progn
   (vl-load-com)
   (setq _at:snap-ents nil _at:snap-dims nil _at:snap-texts nil _at:snap-geoms nil)
+  (setq _at:snap-tables nil)
   (setq _at:snap-blks nil _at:snap-dcount 0 _at:snap-tcount 0 _at:snap-gcount 0 _at:snap-icount 0)
-  (setq _at:snap-dcut 0 _at:snap-tcut 0 _at:snap-gcut 0)
+  (setq _at:snap-dcut 0 _at:snap-tcut 0 _at:snap-gcut 0 _at:snap-tbcnt 0 _at:snap-tbcut 0)
   (defun _at:snap-inc (key al / p)
     (if (setq p (assoc key al))
       (subst (cons key (1+ (cdr p))) p al)
       (cons (cons key 1) al)))
+  (defun _at:snap-table (e / obj rows cols cells r c row v)
+    (setq obj (vl-catch-all-apply 'vlax-ename->vla-object (list e)))
+    (if (vl-catch-all-error-p obj)
+      nil
+      (progn
+        (setq rows (vl-catch-all-apply 'vlax-get (list obj 'Rows)))
+        (setq cols (vl-catch-all-apply 'vlax-get (list obj 'Columns)))
+        (if (or (vl-catch-all-error-p rows) (vl-catch-all-error-p cols)
+                (not (numberp rows)) (not (numberp cols))
+                (<= rows 0) (<= cols 0))
+          nil
+          (progn
+            (setq r 0 cells nil)
+            (while (and (< r rows) (< r ${maxTableRows}))
+              (setq c 0 row nil)
+              (while (and (< c cols) (< c ${maxTableCols}))
+                (setq v (vl-catch-all-apply 'vlax-invoke (list obj 'GetText r c)))
+                (setq row (cons (if (vl-catch-all-error-p v) "" (if (stringp v) v (vl-princ-to-string v))) row))
+                (setq c (1+ c)))
+              (setq cells (cons (reverse row) cells))
+              (setq r (1+ r)))
+            (list (cons 'rows rows) (cons 'cols cols) (cons 'cells (reverse cells))))))))
   (setq _at:snap-lcount 0 _at:snap-lnames nil)
   (setq _at:snap-le (tblnext "layer" t))
   (while _at:snap-le
@@ -100,6 +126,22 @@ export function buildAuditSnapshotCode(options = {}) {
                       (cons 'style (if _at:snap-sty _at:snap-sty "")))
                     _at:snap-texts)))
               (setq _at:snap-tcut 1)))
+          ((= _at:snap-typ "ACAD_TABLE")
+            (setq _at:snap-tbcnt (1+ _at:snap-tbcnt))
+            (if (< (length _at:snap-tables) ${maxTables})
+              (progn
+                (setq _at:snap-tinfo (_at:snap-table _at:snap-e))
+                (if _at:snap-tinfo
+                  (setq _at:snap-tables
+                    (cons
+                      (append
+                        (list
+                          (cons 'handle (if _at:snap-h _at:snap-h ""))
+                          (cons 'layer (if _at:snap-lay _at:snap-lay "0")))
+                        _at:snap-tinfo)
+                      _at:snap-tables))
+                  nil))
+              (setq _at:snap-tbcut 1)))
           ((= _at:snap-typ "INSERT")
             (setq _at:snap-icount (1+ _at:snap-icount))
             (setq _at:snap-bn (cdr (assoc 2 _at:snap-ed)))
@@ -152,6 +194,9 @@ export function buildAuditSnapshotCode(options = {}) {
       (cons 'textTotal _at:snap-tcount)
       (list 'texts (reverse _at:snap-texts))
       (cons 'textsTruncated _at:snap-tcut)
+      (cons 'tableTotal _at:snap-tbcnt)
+      (list 'tables (reverse _at:snap-tables))
+      (cons 'tablesTruncated _at:snap-tbcut)
       (cons 'dimensionTotal _at:snap-dcount)
       (list 'dimensions (reverse _at:snap-dims))
       (cons 'dimensionsTruncated _at:snap-dcut)
@@ -163,7 +208,13 @@ export function buildAuditSnapshotCode(options = {}) {
 
 function summarizeFrames(frameResult) {
   if (!frameResult || frameResult.connected === false || frameResult.error) {
-    return { available: false, count: 0, unmatchedCount: 0, frames: [], error: frameResult?.error || '图框识别不可用' };
+    return {
+      available: false,
+      count: 0,
+      unmatchedCount: 0,
+      frames: [],
+      error: frameResult?.error || '图框识别不可用',
+    };
   }
   const all = Array.isArray(frameResult.frames) ? frameResult.frames : [];
   return {
@@ -189,13 +240,28 @@ export async function drawingAuditSnapshot(params = {}) {
   const maxDims = clampInt(params.maxDimensions, 200, 1, 2000);
   const maxTexts = clampInt(params.maxTexts, 300, 1, 1000);
   const maxGeometry = clampInt(params.maxGeometry, 300, 1, 2000);
+  const maxTables = clampInt(params.maxTables, 10, 1, 50);
+  const maxTableRows = clampInt(params.maxTableRows, 50, 1, 200);
+  const maxTableCols = clampInt(params.maxTableCols, 20, 1, 100);
   const includeFrames = params.includeFrames !== false;
 
   try {
-    const resultStr = await cad.sendCommandWithResult(buildAuditSnapshotCode({ maxDimensions: maxDims, maxTexts, maxGeometry }));
+    const resultStr = await cad.sendCommandWithResult(
+      buildAuditSnapshotCode({
+        maxDimensions: maxDims,
+        maxTexts,
+        maxGeometry,
+        maxTables,
+        maxTableRows,
+        maxTableCols,
+      }),
+    );
     const parsed = parseLispRecursive(resultStr);
     if (!Array.isArray(parsed)) {
-      return { content: [{ type: 'text', text: '施工图审查快照解析失败' }], isError: true };
+      return {
+        content: [{ type: 'text', text: '施工图审查快照解析失败' }],
+        isError: true,
+      };
     }
     const raw = alistToObject(parsed);
     let frames = { available: false, count: 0, unmatchedCount: 0, frames: [] };
@@ -203,7 +269,13 @@ export async function drawingAuditSnapshot(params = {}) {
       try {
         frames = summarizeFrames(await getFrames({ limit: 50, includeUnmatched: true }));
       } catch (e) {
-        frames = { available: false, count: 0, unmatchedCount: 0, frames: [], error: e.message };
+        frames = {
+          available: false,
+          count: 0,
+          unmatchedCount: 0,
+          frames: [],
+          error: e.message,
+        };
       }
     }
     const payload = {
@@ -228,7 +300,23 @@ export async function drawingAuditSnapshot(params = {}) {
       texts: {
         total: Number(raw.textTotal) || 0,
         truncated: Boolean(raw.textsTruncated),
-        items: alistItems(raw.texts).map((t) => ({ ...t, text: String(t.text || '').slice(0, 240) })),
+        items: alistItems(raw.texts).map((t) => ({
+          ...t,
+          text: String(t.text || '').slice(0, 240),
+        })),
+      },
+      tables: {
+        total: Number(raw.tableTotal) || 0,
+        truncated: Boolean(raw.tablesTruncated),
+        items: alistItems(raw.tables).map((t) => ({
+          handle: String(t.handle || ''),
+          layer: String(t.layer || ''),
+          rows: Number(t.rows) || 0,
+          cols: Number(t.cols) || 0,
+          cells: Array.isArray(t.cells)
+            ? t.cells.map((row) => (Array.isArray(row) ? row.map((v) => String(v ?? '').slice(0, 120)) : []))
+            : [],
+        })),
       },
       dimensions: {
         total: Number(raw.dimensionTotal) || 0,
@@ -241,7 +329,14 @@ export async function drawingAuditSnapshot(params = {}) {
         items: alistItems(raw.geometry),
       },
       frames,
-      limits: { maxDimensions: maxDims, maxTexts, maxGeometry },
+      limits: {
+        maxDimensions: maxDims,
+        maxTexts,
+        maxGeometry,
+        maxTables,
+        maxTableRows,
+        maxTableCols,
+      },
       scannedAt: new Date().toISOString(),
     };
     return {
@@ -250,6 +345,9 @@ export async function drawingAuditSnapshot(params = {}) {
     };
   } catch (e) {
     log(`drawingAuditSnapshot error: ${e.message}`);
-    return { content: [{ type: 'text', text: `施工图审查快照失败: ${e.message}` }], isError: true };
+    return {
+      content: [{ type: 'text', text: `施工图审查快照失败: ${e.message}` }],
+      isError: true,
+    };
   }
 }
