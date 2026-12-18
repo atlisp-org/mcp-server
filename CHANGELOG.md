@@ -2,6 +2,21 @@
 
 本文件由 `scripts/release.mjs` 自动维护（`npm run release <patch|minor|major>`）。
 
+## [1.13.8] - 2026-12-18
+
+### 更新内容
+
+- feat(review): 快照返回闭合多段线面积与 bbox (cb680be)
+- fix(review): 限制快照块属性数量与长度 (2c7eba6)
+- docs(review): 快照工具描述补充块参照属性 (fa54d0b)
+- feat(review): 快照返回块参照属性明细 (6baec20)
+- feat(review): 快照图框返回 bbox 供多视图核对 (5828701)
+- feat(review): 快照文字返回 x/y 坐标，支持文字表格还原 (0627fd5)
+- feat(review): 施工图审查快照读取 ACAD_TABLE 单元格 (ea85acb)
+- feat(review): 新增 drawing_audit_snapshot 只读施工图审查快照 (83d941c)
+- fix(profile): 连接池工具回到默认档；new_document 透传真实错误 (fe7d247)
+- feat(packages): 搜索覆盖中文显示名与分类，适配新包 (fe3c6e8)
+
 ## [1.13.7] - 2026-12-08
 
 ### 更新内容
