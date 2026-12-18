@@ -114,7 +114,8 @@ export function buildAuditSnapshotCode(options = {}) {
               (progn
                 (setq _at:snap-txt (cdr (assoc 1 _at:snap-ed))
                       _at:snap-hgt (cdr (assoc 40 _at:snap-ed))
-                      _at:snap-sty (cdr (assoc 7 _at:snap-ed)))
+                      _at:snap-sty (cdr (assoc 7 _at:snap-ed))
+                      _at:snap-p (cdr (assoc 10 _at:snap-ed)))
                 (setq _at:snap-texts
                   (cons
                     (list
@@ -123,7 +124,9 @@ export function buildAuditSnapshotCode(options = {}) {
                       (cons 'type _at:snap-typ)
                       (cons 'text (if _at:snap-txt _at:snap-txt ""))
                       (cons 'height (if (numberp _at:snap-hgt) _at:snap-hgt 0.0))
-                      (cons 'style (if _at:snap-sty _at:snap-sty "")))
+                      (cons 'style (if _at:snap-sty _at:snap-sty ""))
+                      (cons 'x (if (and _at:snap-p (numberp (car _at:snap-p))) (car _at:snap-p) 0.0))
+                      (cons 'y (if (and _at:snap-p (numberp (cadr _at:snap-p))) (cadr _at:snap-p) 0.0)))
                     _at:snap-texts)))
               (setq _at:snap-tcut 1)))
           ((= _at:snap-typ "ACAD_TABLE")

@@ -10,7 +10,7 @@ export const tools = [
   {
     name: 'drawing_audit_snapshot',
     description:
-      '只读采集当前图纸的施工图深度审查快照：图框/图签、图层、实体类型计数、尺寸标注、文字、表格（ACAD_TABLE 单元格）、块参照和 LINE/CIRCLE/ARC 几何值。用于「施工图深度检查/出图前检查/有没有漏标/图面完整性审查/门窗表数量核对」等只读审查，不修改图纸。',
+      '只读采集当前图纸的施工图深度审查快照：图框/图签、图层、实体类型计数、尺寸标注、文字（含 x/y 坐标）、表格（ACAD_TABLE 单元格）、块参照和 LINE/CIRCLE/ARC 几何值。用于「施工图深度检查/出图前检查/有没有漏标/图面完整性审查/门窗表数量核对/文字表格回退识别」等只读审查，不修改图纸。',
     inputSchema: {
       type: 'object',
       properties: {
