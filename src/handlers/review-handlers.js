@@ -333,7 +333,13 @@ export async function drawingAuditSnapshot(params = {}) {
           handle: String(i.handle || ''),
           name: String(i.name || ''),
           layer: String(i.layer || ''),
-          attributes: i.attributes ? alistToObject(i.attributes) : {},
+          attributes: i.attributes
+            ? Object.fromEntries(
+                Object.entries(alistToObject(i.attributes))
+                  .slice(0, 50)
+                  .map(([k, v]) => [String(k).slice(0, 64), String(v ?? '').slice(0, 200)]),
+              )
+            : {},
         })),
       },
       texts: {
