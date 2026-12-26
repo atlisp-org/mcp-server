@@ -746,6 +746,34 @@ const cadSendEsc = edge.func(function() {/*
           if (cad == null) return new { success = false, error = "CAD not found" };
           try { cad.Visible = true; } catch { }
           dynamic shell = System.Activator.CreateInstance(System.Type.GetTypeFromProgID("WScript.Shell"));
+          // 双 CAD 同机（如 T20 天正建筑 + AutoCAD）：SendKeys 打的是前台窗口，
+          // 必须先按 CAD 自己的 HWND 找到对应进程并激活；激活失败则拒绝发送，绝不误打其他窗口。
+          bool activated = false;
+          try {
+              IntPtr hwnd = (IntPtr)cad.HWND;
+              foreach (var proc in System.Diagnostics.Process.GetProcesses()) {
+                  try {
+                      if (proc.MainWindowHandle == hwnd) {
+                          activated = (bool)shell.AppActivate(proc.Id);
+                          break;
+                      }
+                  } catch { }
+              }
+          } catch { }
+          if (!activated) {
+              try {
+                  string exe = platform == "AutoCAD" ? "acad"
+                      : platform == "ZWCAD" ? "zwcad"
+                      : platform == "GStarCAD" ? "gcad" : "bricscad";
+                  var procs = System.Diagnostics.Process.GetProcessesByName(exe);
+                  if (procs != null && procs.Length == 1) {
+                      activated = (bool)shell.AppActivate(procs[0].Id);
+                  }
+              } catch { }
+          }
+          if (!activated) {
+              return new { success = false, error = "无法激活目标 CAD 前台窗口（可能存在同机双 CAD），已取消 SendKeys 防止串窗" };
+          }
           shell.SendKeys("{ESC}");
           return new { success = true };
       } catch (Exception ex) {

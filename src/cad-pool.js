@@ -70,7 +70,7 @@ class CadConnectionPool {
     }
 
     let entry = this._instances.get(key);
-    if (entry && entry.connected) {
+    if (entry && entry.connected && entry.connection) {
       return true;
     }
 
@@ -87,12 +87,15 @@ class CadConnectionPool {
         autoReconnect,
       };
       this._instances.set(key, entry);
+    } else if (!entry.connection) {
+      // discover() 发现的实例条目 connection 为 null（占位）；首次 connect 时补建连接。
+      entry.connection = createCadConnection();
     }
     // 已有条目（连接失败/已断开）时复用它自己的 connection，不要再造一个：
     // 新对象会 spawn 自己的 worker，而旧对象的心跳 setInterval 闭包仍引用着它，
     // 于是每次重试都泄漏一个 CadConnection + worker 进程。
 
-    const conn = entry.connection;
+    const conn = entry.connection || (entry.connection = createCadConnection());
     try {
       const moniker = options._moniker || entry.moniker;
       const connectOpts = moniker ? { moniker, key } : {};
@@ -132,7 +135,7 @@ class CadConnectionPool {
     this._clearReconnectTimer(key);
 
     try {
-      await entry.connection.disconnect();
+      await entry.connection?.disconnect?.();
     } catch (e) {
       logError(`连接池: 断开实例 "${key}" 出错: ${e.message}`);
     }
@@ -159,6 +162,10 @@ class CadConnectionPool {
     const entry = this._instances.get(key);
     if (!entry) {
       logError(`连接池: 实例 "${key}" 不存在`);
+      return false;
+    }
+    if (!entry.connection) {
+      logError(`连接池: 实例 "${key}" 只有发现占位、尚未连接，不能切换为活动实例`);
       return false;
     }
     this._activeKey = key;
@@ -207,30 +214,55 @@ class CadConnectionPool {
     const rotInstances = await discoverCadInstances();
     const rotHadResults = rotInstances.length > 0;
 
+    const liveKeys = new Set();
     for (const inst of rotInstances) {
       const key = inst.key;
+      liveKeys.add(key);
+      const existing = this._instances.get(key);
 
-      if (this._instances.has(key) && this._instances.get(key).connected) {
-        resultEntries.push(this._instances.get(key));
+      // 陈旧池 key 告警：池 key 可能仍指向已死进程（如 autocad-<旧pid>），
+      // discover 返回的真实 PID 与 key 后缀不一致时明确告警（恢复路径以真实 PID 为准）。
+      const m = /^autocad-(\d+)$/.exec(String(key));
+      if (m && inst.pid && m[1] !== String(inst.pid)) {
+        logError(`连接池: key=${key} 的 PID 后缀与真实 PID ${inst.pid} 不一致（陈旧 key）`);
+      }
+      if (existing && existing.pid && inst.pid && existing.pid !== inst.pid) {
+        logError(`连接池: 实例 ${key} PID 已变化 ${existing.pid} → ${inst.pid}（刷新池条目）`);
+      }
+
+      if (existing && existing.connected && existing.connection) {
+        existing.pid = inst.pid ?? existing.pid;
+        existing.moniker = inst.moniker ?? existing.moniker;
+        resultEntries.push(existing);
         continue;
       }
 
       this._instances.set(key, {
         key,
-        connection: null,
+        connection: existing?.connection ?? null,
         platform: inst.platform,
         pid: inst.pid,
         version: inst.version,
         moniker: inst.moniker,
-        connected: false,
+        connected: existing?.connected ?? false,
         lastPing: Date.now(),
-        createdAt: Date.now(),
+        createdAt: existing?.createdAt ?? Date.now(),
         label: `${inst.platform} #${inst.pid} ${inst.version || ''}`.trim(),
-        autoReconnect: false,
+        autoReconnect: existing?.autoReconnect ?? false,
       });
 
       log(`连接池: 发现 ${inst.platform} 实例 PID=${inst.pid}`);
       resultEntries.push(this._instances.get(key));
+    }
+    // 清理已消失的「仅发现占位」陈旧条目（避免死 PID key 长期留在池里）。
+    // 有真实 connection 的条目不动，交给健康检查/重连逻辑维护。
+    if (rotHadResults) {
+      for (const [k, e] of Array.from(this._instances.entries())) {
+        if (!liveKeys.has(k) && !e.connection && !e.connected) {
+          this._instances.delete(k);
+          log(`连接池: 清理陈旧发现占位 ${k}`);
+        }
+      }
     }
 
     if (!rotHadResults) {
@@ -291,6 +323,11 @@ class CadConnectionPool {
     let anyConnected = false;
     const PING_TIMEOUT = Symbol('pool-ping-timeout');
     for (const [key, entry] of this._instances) {
+      if (!entry.connection) {
+        entry.connected = false;
+        results.push({ key, connected: false, platform: entry.platform, label: entry.label, error: '尚未连接（发现占位）' });
+        continue;
+      }
       try {
         const r = await Promise.race([
           Promise.resolve(entry.connection.ping()).then(v => Boolean(v)).catch(() => false),
@@ -423,7 +460,7 @@ class CadConnectionPool {
 
     await Promise.allSettled(entries.map(async ([key, entry]) => {
       try {
-        await entry.connection.disconnect();
+        await entry.connection?.disconnect?.();
       } catch (e) {
         logError(`连接池: 断开 "${key}" 出错: ${e.message}`);
       }
@@ -448,7 +485,7 @@ class CadConnectionPool {
       log(`连接池: 正在重连 "${key}"...`);
       try {
         const entry = this._instances.get(key);
-        if (!entry) return;
+        if (!entry || !entry.connection) return;
         const ok = await entry.connection.connect(entry.platform);
         if (ok) {
           entry.connected = true;
