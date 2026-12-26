@@ -30,6 +30,25 @@ function alistItems(value) {
   return value.map(alistToObject);
 }
 
+/**
+ * 大小写不敏感地读取 LISP alist 转出的对象字段。
+ *
+ * CAD 的 `vl-prin1-to-string` 把符号按大写输出（`DWGNAME` / `ENTITYCOUNT` /
+ * `HANDLE`），而 JS 侧按 camelCase/lowercase 读取；早期实现直接 `raw.dwgName`
+ * 在真实 CAD 上永远是 undefined，快照因此返回空图。所有读取都要经过这里。
+ */
+export function ciGet(obj, ...names) {
+  if (!obj || typeof obj !== 'object') return undefined;
+  for (const name of names) {
+    if (name in obj) return obj[name];
+    const lower = String(name).toLowerCase();
+    for (const key of Object.keys(obj)) {
+      if (String(key).toLowerCase() === lower) return obj[key];
+    }
+  }
+  return undefined;
+}
+
 export function buildAuditSnapshotCode(options = {}) {
   const maxDims = clampInt(options.maxDimensions, 200, 1, 2000);
   const maxTexts = clampInt(options.maxTexts, 300, 1, 1000);
@@ -342,6 +361,24 @@ export async function drawingAuditSnapshot(params = {}) {
       };
     }
     const raw = alistToObject(parsed);
+    const rawInserts = ciGet(raw, 'inserts');
+    const rawTexts = ciGet(raw, 'texts');
+    const rawTables = ciGet(raw, 'tables');
+    const rawPolygons = ciGet(raw, 'polygons');
+    const rawDimensions = ciGet(raw, 'dimensions');
+    const rawGeometry = ciGet(raw, 'geometry');
+    const rawEntityCounts = ciGet(raw, 'entityCounts');
+    const rawBlockCounts = ciGet(raw, 'blockCounts');
+    const rawLayerNames = ciGet(raw, 'layerNames');
+    const rawLayouts = ciGet(raw, 'layouts');
+    const dimItems = alistItems(rawDimensions).map((d) => ({
+      handle: String(ciGet(d, 'handle') || ''),
+      layer: String(ciGet(d, 'layer') || ''),
+      style: String(ciGet(d, 'style') || ''),
+      measurement: Number(ciGet(d, 'measurement')) || 0,
+      text: String(ciGet(d, 'text') || ''),
+      dimtype: Number(ciGet(d, 'dimtype')) || 0,
+    }));
     let frames = { available: false, count: 0, unmatchedCount: 0, frames: [] };
     if (includeFrames) {
       try {
@@ -359,29 +396,29 @@ export async function drawingAuditSnapshot(params = {}) {
     const payload = {
       connected: true,
       platform: cad.getPlatform ? cad.getPlatform() : null,
-      dwgName: raw.dwgName || '',
-      dwgPath: raw.dwgPath || '',
-      dwgTitle: Number(raw.dwgTitle) || 0,
-      insunits: Number(raw.insunits) || 0,
-      currentLayout: raw.currentLayout || '',
-      entityCount: Number(raw.entityCount) || 0,
-      entityCounts: raw.entityCounts ? alistToObject(raw.entityCounts) : {},
+      dwgName: ciGet(raw, 'dwgName') || '',
+      dwgPath: ciGet(raw, 'dwgPath') || '',
+      dwgTitle: Number(ciGet(raw, 'dwgTitle')) || 0,
+      insunits: Number(ciGet(raw, 'insunits')) || 0,
+      currentLayout: ciGet(raw, 'currentLayout') || '',
+      entityCount: Number(ciGet(raw, 'entityCount')) || 0,
+      entityCounts: rawEntityCounts ? alistToObject(rawEntityCounts) : {},
       layers: {
-        count: Number(raw.layerCount) || 0,
-        names: Array.isArray(raw.layerNames) ? raw.layerNames.map(String) : [],
+        count: Number(ciGet(raw, 'layerCount')) || 0,
+        names: Array.isArray(rawLayerNames) ? rawLayerNames.map(String) : [],
       },
-      layouts: Array.isArray(raw.layouts) ? raw.layouts.map(String) : [],
+      layouts: Array.isArray(rawLayouts) ? rawLayouts.map(String) : [],
       inserts: {
-        total: Number(raw.insertTotal) || 0,
-        truncated: Boolean(raw.insertsTruncated),
-        byBlock: raw.blockCounts ? alistToObject(raw.blockCounts) : {},
-        items: alistItems(raw.inserts).map((i) => ({
-          handle: String(i.handle || ''),
-          name: String(i.name || ''),
-          layer: String(i.layer || ''),
-          attributes: i.attributes
+        total: Number(ciGet(raw, 'insertTotal')) || 0,
+        truncated: Boolean(ciGet(raw, 'insertsTruncated')),
+        byBlock: rawBlockCounts ? alistToObject(rawBlockCounts) : {},
+        items: alistItems(rawInserts).map((i) => ({
+          handle: String(ciGet(i, 'handle') || ''),
+          name: String(ciGet(i, 'name') || ''),
+          layer: String(ciGet(i, 'layer') || ''),
+          attributes: ciGet(i, 'attributes')
             ? Object.fromEntries(
-                Object.entries(alistToObject(i.attributes))
+                Object.entries(alistToObject(ciGet(i, 'attributes')))
                   .slice(0, 50)
                   .map(([k, v]) => [String(k).slice(0, 64), String(v ?? '').slice(0, 200)]),
               )
@@ -389,45 +426,62 @@ export async function drawingAuditSnapshot(params = {}) {
         })),
       },
       texts: {
-        total: Number(raw.textTotal) || 0,
-        truncated: Boolean(raw.textsTruncated),
-        items: alistItems(raw.texts).map((t) => ({
-          ...t,
-          text: String(t.text || '').slice(0, 240),
+        total: Number(ciGet(raw, 'textTotal')) || 0,
+        truncated: Boolean(ciGet(raw, 'textsTruncated')),
+        items: alistItems(rawTexts).map((t) => ({
+          handle: String(ciGet(t, 'handle') || ''),
+          layer: String(ciGet(t, 'layer') || ''),
+          type: String(ciGet(t, 'type') || 'TEXT'),
+          text: String(ciGet(t, 'text') || '').slice(0, 240),
+          height: Number(ciGet(t, 'height')) || 0,
+          style: String(ciGet(t, 'style') || ''),
+          x: Number(ciGet(t, 'x')) || 0,
+          y: Number(ciGet(t, 'y')) || 0,
         })),
       },
       tables: {
-        total: Number(raw.tableTotal) || 0,
-        truncated: Boolean(raw.tablesTruncated),
-        items: alistItems(raw.tables).map((t) => ({
-          handle: String(t.handle || ''),
-          layer: String(t.layer || ''),
-          rows: Number(t.rows) || 0,
-          cols: Number(t.cols) || 0,
-          cells: Array.isArray(t.cells)
-            ? t.cells.map((row) => (Array.isArray(row) ? row.map((v) => String(v ?? '').slice(0, 120)) : []))
-            : [],
-        })),
+        total: Number(ciGet(raw, 'tableTotal')) || 0,
+        truncated: Boolean(ciGet(raw, 'tablesTruncated')),
+        items: alistItems(rawTables).map((t) => {
+          const cells = ciGet(t, 'cells');
+          return {
+            handle: String(ciGet(t, 'handle') || ''),
+            layer: String(ciGet(t, 'layer') || ''),
+            rows: Number(ciGet(t, 'rows')) || 0,
+            cols: Number(ciGet(t, 'cols')) || 0,
+            cells: Array.isArray(cells)
+              ? cells.map((row) => (Array.isArray(row) ? row.map((v) => String(v ?? '').slice(0, 120)) : []))
+              : [],
+          };
+        }),
       },
       polygons: {
-        total: Number(raw.polygonTotal) || 0,
-        truncated: Boolean(raw.polygonsTruncated),
-        items: alistItems(raw.polygons).map((p) => ({
-          handle: String(p.handle || ''),
-          layer: String(p.layer || ''),
-          area: Number(p.area) || 0,
-          bbox: Array.isArray(p.bbox) && p.bbox.length >= 4 ? p.bbox.slice(0, 4).map((v) => Number(v) || 0) : null,
-        })),
+        total: Number(ciGet(raw, 'polygonTotal')) || 0,
+        truncated: Boolean(ciGet(raw, 'polygonsTruncated')),
+        items: alistItems(rawPolygons).map((p) => {
+          const bbox = ciGet(p, 'bbox');
+          return {
+            handle: String(ciGet(p, 'handle') || ''),
+            layer: String(ciGet(p, 'layer') || ''),
+            area: Number(ciGet(p, 'area')) || 0,
+            bbox: Array.isArray(bbox) && bbox.length >= 4 ? bbox.slice(0, 4).map((v) => Number(v) || 0) : null,
+          };
+        }),
       },
       dimensions: {
-        total: Number(raw.dimensionTotal) || 0,
-        truncated: Boolean(raw.dimensionsTruncated),
-        items: alistItems(raw.dimensions),
+        total: Number(ciGet(raw, 'dimensionTotal')) || 0,
+        truncated: Boolean(ciGet(raw, 'dimensionsTruncated')),
+        items: dimItems,
       },
       geometry: {
-        total: Number(raw.geometryTotal) || 0,
-        truncated: Boolean(raw.geometryTruncated),
-        items: alistItems(raw.geometry),
+        total: Number(ciGet(raw, 'geometryTotal')) || 0,
+        truncated: Boolean(ciGet(raw, 'geometryTruncated')),
+        items: alistItems(rawGeometry).map((g) => ({
+          handle: String(ciGet(g, 'handle') || ''),
+          layer: String(ciGet(g, 'layer') || ''),
+          type: String(ciGet(g, 'type') || ''),
+          value: Number(ciGet(g, 'value')) || 0,
+        })),
       },
       frames,
       limits: {

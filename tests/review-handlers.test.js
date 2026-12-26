@@ -145,6 +145,32 @@ describe('review-handlers · drawing_audit_snapshot', () => {
     expect(r.structuredContent.frames.error).toContain('lib missing');
   });
 
+  it('真实 CAD 大写 LISP 键（DWGNAME/ENTITYCOUNT/INSERTS...）也能正确映射', async () => {
+    // vl-prin1-to-string 把符号输出为大写；此前直接 raw.dwgName 读取会得到空快照。
+    mockSendCommandWithResult.mockResolvedValueOnce(
+      '((DWGNAME . "REAL.dwg") (DWGPATH . "C:/REAL.dwg") (DWGTITLE . 1) (INSUNITS . 4) ' +
+        '(CURRENTLAYOUT . "Model") (ENTITYCOUNT . 2) (ENTITYCOUNTS ((INSERT . 1) (LWPOLYLINE . 1))) ' +
+        '(LAYERCOUNT . 2) (LAYERNAMES ("0" "ROOM")) (LAYOUTS ("Model")) ' +
+        '(BLOCKCOUNTS ((DOOR . 1))) (INSERTTOTAL . 1) ' +
+        '(INSERTS (((HANDLE . "I1") (NAME . "DOOR") (LAYER . "DOOR") (ATTRIBUTES (("名称" . "M1")))))) ' +
+        '(INSERTSTRUNCATED . nil) (TEXTTOTAL . 0) (TEXTS nil) (TEXTSTRUNCATED . nil) ' +
+        '(TABLETOTAL . 0) (TABLES nil) (TABLESTRUNCATED . nil) ' +
+        '(POLYGONTOTAL . 1) (POLYGONS (((HANDLE . "P1") (LAYER . "ROOM") (AREA . 12.5) (BBOX (0.0 0.0 5.0 5.0))))) ' +
+        '(POLYGONSTRUNCATED . nil) (DIMENSIONTOTAL . 0) (DIMENSIONS nil) (DIMENSIONSTRUNCATED . nil) ' +
+        '(GEOMETRYTOTAL . 0) (GEOMETRY nil) (GEOMETRYTRUNCATED . nil))',
+    );
+    const r = await drawingAuditSnapshot({ includeFrames: false });
+    expect(r.isError).toBeFalsy();
+    const p = r.structuredContent;
+    expect(p.dwgName).toBe('REAL.dwg');
+    expect(p.entityCount).toBe(2);
+    expect(p.entityCounts).toMatchObject({ INSERT: 1, LWPOLYLINE: 1 });
+    expect(p.layers).toMatchObject({ count: 2, names: ['0', 'ROOM'] });
+    expect(p.inserts.byBlock).toMatchObject({ DOOR: 1 });
+    expect(p.inserts.items[0]).toMatchObject({ handle: 'I1', name: 'DOOR', layer: 'DOOR', attributes: { 名称: 'M1' } });
+    expect(p.polygons.items[0]).toMatchObject({ handle: 'P1', layer: 'ROOM', area: 12.5, bbox: [0, 0, 5, 5] });
+  });
+
   it('CAD 命令失败返回 isError', async () => {
     mockSendCommandWithResult.mockRejectedValue(new Error('No open document'));
     const r = await drawingAuditSnapshot({});
