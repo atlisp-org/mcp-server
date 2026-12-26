@@ -20,7 +20,7 @@ vi.mock('../src/handlers/resource-snapshot.js', () => ({
   getFrames: mockGetFrames,
 }));
 
-const { buildAuditSnapshotCode, drawingAuditSnapshot, alistToObject } =
+const { buildAuditSnapshotCode, drawingAuditSnapshot, drawingExtractFacts, factsFromSnapshot, alistToObject } =
   await import('../src/handlers/review-handlers.js');
 
 const SAMPLE = `((dwgName . "test.dwg") (dwgPath . "C:/test.dwg") (dwgTitle . 1) (insunits . 4) (currentLayout . "Model") (entityCount . 4) (entityCounts ((LINE . 2) (DIMENSION . 1) (ACAD_TABLE . 1))) (layerCount . 2) (layerNames ("0" "WALL")) (layouts "Model") (blockCounts ((DOOR . 1))) (insertTotal . 1) (inserts (((handle . "I1") (name . "DOOR") (layer . "DOOR") (attributes (("名称" . "防火门") ("型号" . "FM-1")))))) (insertsTruncated . nil) (textTotal . 1) (texts (((handle . "T1") (layer . "TEXT") (type . "TEXT") (text . "会议室 12㎡") (height . 3.5) (style . "STD") (x . 120.5) (y . 45.0)))) (textsTruncated . nil) (tableTotal . 1) (tables (((handle . "TB1") (layer . "TABLE") (rows . 3) (cols . 4) (cells (("门窗表" "" "" "") ("编号" "宽" "高" "数量") ("M0921" "900" "2100" "2")))))) (tablesTruncated . nil) (polygonTotal . 1) (polygons (((handle . "P1") (layer . "ROOM") (area . 25000000.0) (bbox (0.0 0.0 5000.0 5000.0))))) (polygonsTruncated . nil) (dimensionTotal . 1) (dimensions (((handle . "D1") (layer . "DIM") (style . "STD") (measurement . 2000.0) (text . "") (dimtype . 0)))) (dimensionsTruncated . nil) (geometryTotal . 1) (geometry (((handle . "G1") (layer . "WALL") (type . "LINE") (value . 2000.0)))) (geometryTruncated . nil))`;
@@ -158,5 +158,53 @@ describe('review-handlers · drawing_audit_snapshot', () => {
       b: null,
       c: null,
     });
+  });
+
+  it('drawing_extract_facts 输出 atlisp.drawing-facts.v1 统一契约', async () => {
+    const r = await drawingExtractFacts({ maxTexts: 10, maxTables: 5 });
+    expect(r.isError).toBeFalsy();
+    const f = r.structuredContent;
+    expect(f.schema).toBe('atlisp.drawing-facts.v1');
+    expect(f.source).toMatchObject({
+      drawing: 'test.dwg',
+      units: 'mm',
+      cad_platform: 'AutoCAD',
+      extractor: 'mcp-server:drawing_audit_snapshot',
+    });
+    expect(f.summary).toMatchObject({
+      entity_count: 4,
+      layer_count: 2,
+      block_count: 1,
+      frame_count: 1,
+      text_count: 1,
+      dimension_count: 1,
+      table_count: 1,
+    });
+    expect(f.frames[0]).toMatchObject({
+      handle: 'F1',
+      name: '首层平面图',
+      titleblock: { title: '首层平面图', number: 'A-01' },
+    });
+    expect(f.frames[0].bbox).toEqual([0, 0, 841000, 594000]);
+    expect(f.layers.map((l) => l.name)).toEqual(['0', 'WALL']);
+    expect(f.blocks).toEqual([
+      expect.objectContaining({ name: 'DOOR', count: 1, has_attributes: true }),
+    ]);
+    expect(f.texts[0]).toMatchObject({
+      handle: 'T1',
+      layer: 'TEXT',
+      content: '会议室 12㎡',
+      x: 120.5,
+      y: 45,
+      height: 3.5,
+    });
+    expect(f.tables[0]).toMatchObject({ handle: 'TB1', row_count: 3, col_count: 4, source: 'ACAD_TABLE' });
+    expect(f.tables[0].rows[1]).toEqual(['编号', '宽', '高', '数量']);
+    expect(f.dimensions[0]).toMatchObject({ handle: 'D1', layer: 'DIM', measured: 2000, text: null });
+    expect(f.entities.some((e) => e.type === 'INSERT' && e.handle === 'I1')).toBe(true);
+    expect(f.entities.some((e) => e.type === 'LWPOLYLINE' && e.handle === 'P1')).toBe(true);
+    expect(f.provenance).toMatchObject({ vision_used: false });
+    expect(f.rooms).toEqual([]);
+    expect(f.issues).toEqual([]);
   });
 });

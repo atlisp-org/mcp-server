@@ -105,7 +105,7 @@ const READ_ONLY_TOOLS = new Set([
   // 图框识别：只读查询（扫多段线 + 算尺寸，不改图）
   'list_frames',
   // 重复实体查询 / 施工图深度审查快照：只读扫描，不改图
-  'cad_duplicates', 'drawing_audit_snapshot',
+  'cad_duplicates', 'drawing_audit_snapshot', 'drawing_extract_facts',
   // IFC 文件质量审查 / BIM 碰撞粗检：只读
   'bim_ifc_audit', 'bim_clash',
   // 图纸知识库（atlisp-dwg-kb）：HTTP 只读查询，不碰 CAD
@@ -184,7 +184,7 @@ function getToolCategory(name) {
   if (/^(create_viewport|set_viewport|lock_viewport|unlock_viewport|maximize_viewport|minimize_viewport|create_polygonal_viewport|zoom_|create_named_view|restore_named_view|list_named_views)/.test(n)) return '视口';
   if (/^find_text/.test(n)) return '文字';
   if (/^cad_duplicates/.test(n)) return '选择与属性';
-  if (/^drawing_audit_/.test(n)) return '规范标准';
+  if (/^drawing_(audit_|extract_facts)/.test(n)) return '规范标准';
   if (/^find_/.test(n)) return '空间查询';
   if (/^(select_|get_entity|set_entity|delete_entity|get_bounding_box|create_group|delete_group|list_groups|get_group_entities|measure_|send_to_back_entity|bring_above_entity|send_below_entity)/.test(n)) return '选择与属性';
   if (/^(get_dynamic_block_prop|set_dynamic_block_prop|list_visibility|set_visibility)/.test(n)) return '块';
@@ -349,15 +349,15 @@ export const toolsByName = new Map(tools.map(t => [t.name, t]));
 import config from '../config.js';
 
 // ===================== Token 成本治理：工具暴露档位 =====================
-// 410 个工具 schema 全量下发约 425KB（≈102k tokens），对多数任务是纯 token 浪费。
+// 411 个工具 schema 全量下发约 425KB（≈102k tokens），对多数任务是纯 token 浪费。
 // 默认 standard：兼顾常用编辑能力与 token 成本；full 需要显式开启。
 // 档位按 addAnnotations() 写入的 annotations.category 划分（映射见 getToolCategory）：
 //
 // | 档位       | 工具数(约) | 包含 category                                                                  |
 // |------------|-----------|---------------------------------------------------------------------------------|
 // | minimal    | 121       | 系统、选择与属性、图层、绘图与3D、空间查询、包与函数、元工具                       |
-// | standard   | 298       | minimal + 修改、编辑、块、标注与填充、文字、打印、文件、视口、坐标系与布局、样式、扩展数据、图纸知识库、规范标准、BIM |
-// | full       | 410       | 全部（需要显式 --tool-profile full）                                            |
+// | standard   | 299       | minimal + 修改、编辑、块、标注与填充、文字、打印、文件、视口、坐标系与布局、样式、扩展数据、图纸知识库、规范标准、BIM |
+// | full       | 411       | 全部（需要显式 --tool-profile full）                                            |
 //
 // 只影响 tools/list 等发现接口（getVisibleTools）；被过滤的工具仍可通过 search_tools /
 // list_tools_by_category 检索并直接调用（工具调用校验走完整 toolsByName）。

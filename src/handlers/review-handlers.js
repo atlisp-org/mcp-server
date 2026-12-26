@@ -454,3 +454,222 @@ export async function drawingAuditSnapshot(params = {}) {
     };
   }
 }
+
+// =============================================================================
+// drawing_extract_facts — 统一识图事实契约（atlisp.drawing-facts.v1）
+// 复用 drawing_audit_snapshot 的确定性提取，不新增 CAD 端 LISP；把结果映射为
+// 稳定契约供 agent / server / KB / 基准评测消费（docs/schemas/atlisp.drawing-facts.v1）。
+// =============================================================================
+
+const INSUNITS_NAME = {
+  0: 'unitless', 1: 'inches', 2: 'feet', 3: 'miles', 4: 'mm', 5: 'cm', 6: 'm',
+  7: 'km', 8: 'microinches', 9: 'mils', 10: 'yards', 11: 'angstroms',
+  12: 'nanometers', 13: 'microns', 14: 'decimeters', 15: 'decameters',
+  16: 'hectometers', 17: 'gigameters', 18: 'astronomical units',
+  19: 'light years', 20: 'parsecs',
+};
+
+export function insunitsName(code) {
+  const n = Number(code);
+  return INSUNITS_NAME[n] || (Number.isFinite(n) ? String(n) : 'unitless');
+}
+
+function finiteNumber(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+export function factsFromSnapshot(snapshot = {}) {
+  const s = snapshot || {};
+  const frames = ((s.frames && s.frames.frames) || []).map((f, i) => {
+    const fields = f.fields && typeof f.fields === 'object' ? f.fields : null;
+    const name = (fields && (fields.title || fields.name || fields.number))
+      || f.handle || `frame-${i + 1}`;
+    return {
+      name: String(name),
+      handle: String(f.handle || ''),
+      layout: f.layout ?? s.currentLayout ?? null,
+      bbox: Array.isArray(f.bbox) ? f.bbox.map((v) => Number(v) || 0) : [],
+      scale: f.scale != null && f.scale !== '' ? String(f.scale) : null,
+      titleblock: fields,
+      confidence: 1.0,
+    };
+  });
+
+  const layers = ((s.layers && s.layers.names) || []).map((name) => ({ name: String(name) }));
+
+  const entities = [];
+  for (const i of (s.inserts && s.inserts.items) || []) {
+    entities.push({
+      type: 'INSERT',
+      handle: String(i.handle || ''),
+      layer: String(i.layer || ''),
+      block: String(i.name || ''),
+      attribs: i.attributes || {},
+    });
+  }
+  for (const t of (s.texts && s.texts.items) || []) {
+    entities.push({
+      type: String(t.type || 'TEXT'),
+      handle: String(t.handle || ''),
+      layer: String(t.layer || ''),
+      text: String(t.text || ''),
+    });
+  }
+  for (const t of (s.tables && s.tables.items) || []) {
+    entities.push({ type: 'ACAD_TABLE', handle: String(t.handle || ''), layer: String(t.layer || '') });
+  }
+  for (const d of (s.dimensions && s.dimensions.items) || []) {
+    entities.push({ type: 'DIMENSION', handle: String(d.handle || ''), layer: String(d.layer || '') });
+  }
+  for (const p of (s.polygons && s.polygons.items) || []) {
+    entities.push({
+      type: 'LWPOLYLINE',
+      handle: String(p.handle || ''),
+      layer: String(p.layer || ''),
+      bbox: Array.isArray(p.bbox) ? p.bbox.map((v) => Number(v) || 0) : [],
+    });
+  }
+  for (const g of (s.geometry && s.geometry.items) || []) {
+    entities.push({
+      type: String(g.type || 'GEOMETRY'),
+      handle: String(g.handle || ''),
+      layer: String(g.layer || ''),
+    });
+  }
+
+  const byBlock = (s.inserts && s.inserts.byBlock) || {};
+  const counts = {};
+  for (const [k, v] of Object.entries(byBlock)) counts[k] = Number(v) || 0;
+  if (Object.keys(counts).length === 0) {
+    for (const i of (s.inserts && s.inserts.items) || []) {
+      const k = i.name || '?';
+      counts[k] = (counts[k] || 0) + 1;
+    }
+  }
+  const attribTags = {};
+  for (const i of (s.inserts && s.inserts.items) || []) {
+    const k = i.name || '?';
+    attribTags[k] = attribTags[k] || new Set();
+    for (const tag of Object.keys(i.attributes || {})) attribTags[k].add(tag);
+  }
+  const blocks = Object.entries(counts).map(([name, count]) => {
+    const tags = Array.from(attribTags[name] || []);
+    return {
+      name,
+      count,
+      has_attributes: tags.length > 0,
+      attrib_tags: tags,
+    };
+  });
+
+  const texts = ((s.texts && s.texts.items) || []).map((t) => {
+    const row = {
+      handle: String(t.handle || ''),
+      layer: String(t.layer || ''),
+      type: String(t.type || 'TEXT'),
+      content: String(t.text || ''),
+    };
+    const x = finiteNumber(t.x);
+    const y = finiteNumber(t.y);
+    const h = finiteNumber(t.height);
+    if (x !== null) row.x = x;
+    if (y !== null) row.y = y;
+    if (h !== null) row.height = h;
+    return row;
+  });
+
+  const tables = ((s.tables && s.tables.items) || []).map((t) => ({
+    handle: String(t.handle || ''),
+    layer: String(t.layer || ''),
+    row_count: Number(t.rows) || 0,
+    col_count: Number(t.cols) || 0,
+    rows: Array.isArray(t.cells)
+      ? t.cells.map((row) => (Array.isArray(row) ? row.map((v) => String(v ?? '')) : []))
+      : [],
+    source: 'ACAD_TABLE',
+  }));
+
+  const dimensions = ((s.dimensions && s.dimensions.items) || []).map((d) => ({
+    handle: String(d.handle || ''),
+    layer: String(d.layer || ''),
+    type: 'DIMENSION',
+    text: d.text != null && d.text !== '' ? String(d.text) : null,
+    measured: finiteNumber(d.measurement),
+  }));
+
+  const summary = {
+    entity_count: Number(s.entityCount) || 0,
+    layer_count: Number(s.layers && s.layers.count) || layers.length,
+    block_count: blocks.length,
+    frame_count: Number(s.frames && s.frames.count) || frames.length,
+    text_count: Number(s.texts && s.texts.total) || texts.length,
+    dimension_count: Number(s.dimensions && s.dimensions.total) || dimensions.length,
+    table_count: Number(s.tables && s.tables.total) || tables.length,
+    room_count: 0,
+    door_count: 0,
+    window_count: 0,
+    issue_count: 0,
+  };
+
+  return {
+    schema: 'atlisp.drawing-facts.v1',
+    generated: new Date().toISOString(),
+    source: {
+      drawing: String(s.dwgName || ''),
+      path: s.dwgPath ? String(s.dwgPath) : null,
+      units: insunitsName(s.insunits),
+      scale: null,
+      cad_platform: s.platform ? String(s.platform) : null,
+      cad_version: null,
+      extractor: 'mcp-server:drawing_audit_snapshot',
+      extractor_version: 'mcp-server',
+      privacy: {},
+    },
+    summary,
+    frames,
+    layers,
+    entities,
+    blocks,
+    texts,
+    tables,
+    dimensions,
+    rooms: [],
+    doors: [],
+    windows: [],
+    grids: [],
+    issues: [],
+    provenance: {
+      pipeline: 'mcp:drawing_audit_snapshot->atlisp.drawing-facts.v1',
+      vision_used: false,
+      model: '',
+      extractor_version: 'mcp-server',
+      note: '确定性实体事实；语义对象/视觉线索/规则问题由下游分析补充；自检不替代专业审查',
+    },
+  };
+}
+
+export async function drawingExtractFacts(params = {}) {
+  const snap = await drawingAuditSnapshot(params);
+  if (snap && snap.isError) return snap;
+  const snapshot = snap && snap.structuredContent;
+  if (!snapshot || snapshot.connected === false) {
+    return {
+      content: [{ type: 'text', text: '提取图纸事实失败：CAD 未连接' }],
+      isError: true,
+    };
+  }
+  try {
+    const facts = factsFromSnapshot(snapshot);
+    return {
+      content: [{ type: 'text', text: JSON.stringify(facts, null, 2) }],
+      structuredContent: facts,
+    };
+  } catch (e) {
+    log(`drawingExtractFacts error: ${e.message}`);
+    return {
+      content: [{ type: 'text', text: `提取图纸事实失败: ${e.message}` }],
+      isError: true,
+    };
+  }
+}

@@ -53,4 +53,23 @@ export const tools = [
       },
     },
   },
+  {
+    name: 'drawing_extract_facts',
+    description:
+      '按 atlisp.drawing-facts.v1 契约提取当前图纸的确定性识图事实（图框/图签、图层、实体、块属性、文字、表格、尺寸标注、几何/闭合多段线），带 handle/layer/坐标证据，供专业识图/审查/绘图基准使用。只读，不修改图纸。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        maxDimensions: { type: 'number', description: '最多返回标注明细，默认 200，范围 1-2000' },
+        maxTexts: { type: 'number', description: '最多返回文字明细，默认 300，范围 1-1000' },
+        maxGeometry: { type: 'number', description: '最多返回几何明细，默认 300，范围 1-2000' },
+        maxTables: { type: 'number', description: '最多返回表格明细，默认 10，范围 1-50' },
+        maxTableRows: { type: 'number', description: '每个表格最多行数，默认 50，范围 1-200' },
+        maxTableCols: { type: 'number', description: '每个表格最多列数，默认 20，范围 1-100' },
+        maxInserts: { type: 'number', description: '最多返回块参照明细，默认 200，范围 1-1000' },
+        maxPolygons: { type: 'number', description: '最多返回闭合多段线，默认 100，范围 1-500' },
+        includeFrames: { type: 'boolean', description: '是否附带图框/图签识别，默认 true' },
+      },
+    },
+  },
 ];

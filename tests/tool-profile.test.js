@@ -50,9 +50,9 @@ describe('toolProfile 档位过滤', () => {
     // 上界从 230 提到 250，再到 255：新增「图纸知识库」11 个只读工具（2026-10）
     // 与「任务」5 个长任务工具（2026-11）；2026-12 把 9 个 cad_pool_/session_
     // 连接池工具归入「系统」类（standard=280）；新增 drawing_audit_snapshot 后 standard=281；
-    // AI 辅助设计接入 BIM 类 16 个工具（bim_floor / bim_level_copy / bim_clash / bim_schedule_csv 等）后 standard=298。
+    // AI 辅助设计接入 BIM 类 16 个工具（bim_floor / bim_level_copy / bim_clash / bim_schedule_csv 等）后 standard=299。
     // 预算的意义是防止档位无节制膨胀，不是钉死一个数字——有意新增分类时同步调整。
-    expect(visible.length).toBeLessThanOrEqual(298);
+    expect(visible.length).toBeLessThanOrEqual(299);
     const n = names(visible);
     expect(n.has('create_block')).toBe(true);
     expect(n.has('insert_block')).toBe(true);
@@ -62,6 +62,7 @@ describe('toolProfile 档位过滤', () => {
     expect(n.has('open_dwg')).toBe(true);
     expect(n.has('save_dwg')).toBe(true);
     expect(n.has('drawing_audit_snapshot')).toBe(true);
+    expect(n.has('drawing_extract_facts')).toBe(true);
     expect(n.has('bim_floor')).toBe(true);
     expect(n.has('bim_level_copy')).toBe(true);
     expect(n.has('bim_clash')).toBe(true);

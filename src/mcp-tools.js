@@ -97,6 +97,7 @@ export const TOOL_HANDLERS = {
     get_cad_info:          lazy('get_cad_info'),
     cad_duplicates:        lazy('cad_duplicates'),
     drawing_audit_snapshot: lazy('drawing_audit_snapshot'),
+    drawing_extract_facts: lazy('drawing_extract_facts'),
     new_document:          lazy('new_document'),
     install_atlisp:        lazy('install_atlisp'),
     init_atlisp:          lazy('init_atlisp'),

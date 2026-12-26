@@ -44,6 +44,8 @@ const TOOL_PERMISSIONS = {
   'library_categories': 'read',
   'library_info': 'read',
   'library_audit': 'read',
+  'drawing_audit_snapshot': 'read',
+  'drawing_extract_facts': 'read',
   'pattern_search': 'read',
   'skill_search': 'read',
   'skill_list_installed': 'read',
