@@ -2,6 +2,12 @@
 
 本文件由 `scripts/release.mjs` 自动维护（`npm run release <patch|minor|major>`）。
 
+## [1.13.12] - 2026-12-26
+
+### 更新内容
+
+- fix(review): 大小写不敏感读取 LISP 快照键（DWGNAME/ENTITYCOUNT/INSERTS 等），修复真实 CAD 上 `drawing_audit_snapshot` / `drawing_extract_facts` 返回空文档的问题，并补大写真机回包回归测试
+
 ## [1.13.11] - 2026-12-26
 
 ### 更新内容
