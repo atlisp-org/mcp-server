@@ -2,6 +2,27 @@
 
 本文件由 `scripts/release.mjs` 自动维护（`npm run release <patch|minor|major>`）。
 
+## [1.13.11] - 2026-12-26
+
+### 更新内容
+
+- feat(ai): 补齐 drawing facts 语义推导与 5 个识图/绘图 MCP 工具 (2ae9efd)
+  - `drawing_extract_facts` 补全 rooms/doors/windows/grids/issues 语义对象、证据字段与 schema 自检
+  - 新增 `design_spec_validate` / `drawing_verify` / `drawing_diff` / `drawing_check_rules` / `design_spec_apply`
+
+## [1.13.10] - 2026-12-26
+
+### 更新内容
+
+- feat(review): 新增 drawing_extract_facts 输出 atlisp.drawing-facts.v1 契约 (7a4d7d9)
+
+## [1.13.9] - 2026-12-26
+
+### 更新内容
+
+- feat(tools): BIM/IFC 与图库审计工具，工具数 410 (fa650ec)
+- fix(pool): null 连接占位安全处理、陈旧 PID/key 告警自愈、SendKeys 前台校验 (2e0adf8)
+
 ## [1.13.8] - 2026-12-18
 
 ### 更新内容
