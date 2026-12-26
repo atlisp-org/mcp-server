@@ -11,6 +11,7 @@ import { tools as query_print_tools } from './query-print-tools.js';
 import { tools as batch_tools } from './batch-tools.js';
 import { tools as analysis_tools } from './analysis-tools.js';
 import { tools as review_tools } from './review-tools.js';
+import { tools as drawing_ai_tools } from './drawing-ai-tools.js';
 
 import { tools as xdata_tools } from './xdata-tools.js';
 import { tools as sheetset_tools } from './sheetset-tools.js';
@@ -106,6 +107,8 @@ const READ_ONLY_TOOLS = new Set([
   'list_frames',
   // 重复实体查询 / 施工图深度审查快照：只读扫描，不改图
   'cad_duplicates', 'drawing_audit_snapshot', 'drawing_extract_facts',
+  // AI 识图/绘图闭环 + 证据驱动审查（P0-A / P0-C）：校验/验收/差异/规则审查均只读
+  'design_spec_validate', 'drawing_verify', 'drawing_diff', 'drawing_check_rules',
   // IFC 文件质量审查 / BIM 碰撞粗检：只读
   'bim_ifc_audit', 'bim_clash',
   // 图纸知识库（atlisp-dwg-kb）：HTTP 只读查询，不碰 CAD
@@ -184,7 +187,8 @@ function getToolCategory(name) {
   if (/^(create_viewport|set_viewport|lock_viewport|unlock_viewport|maximize_viewport|minimize_viewport|create_polygonal_viewport|zoom_|create_named_view|restore_named_view|list_named_views)/.test(n)) return '视口';
   if (/^find_text/.test(n)) return '文字';
   if (/^cad_duplicates/.test(n)) return '选择与属性';
-  if (/^drawing_(audit_|extract_facts)/.test(n)) return '规范标准';
+  if (/^drawing_(audit_|extract_facts|verify|diff|check_rules)/.test(n)) return '规范标准';
+  if (/^design_spec_/.test(n)) return '规范标准';
   if (/^find_/.test(n)) return '空间查询';
   if (/^(select_|get_entity|set_entity|delete_entity|get_bounding_box|create_group|delete_group|list_groups|get_group_entities|measure_|send_to_back_entity|bring_above_entity|send_below_entity)/.test(n)) return '选择与属性';
   if (/^(get_dynamic_block_prop|set_dynamic_block_prop|list_visibility|set_visibility)/.test(n)) return '块';
@@ -306,6 +310,7 @@ export const tools = [
   ...batch_tools,
   ...analysis_tools,
   ...review_tools,
+  ...drawing_ai_tools,
 
   ...xdata_tools,
   ...sheetset_tools,

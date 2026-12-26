@@ -20,7 +20,7 @@ vi.mock('../src/handlers/resource-snapshot.js', () => ({
   getFrames: mockGetFrames,
 }));
 
-const { buildAuditSnapshotCode, drawingAuditSnapshot, drawingExtractFacts, factsFromSnapshot, alistToObject } =
+const { buildAuditSnapshotCode, drawingAuditSnapshot, drawingExtractFacts, alistToObject } =
   await import('../src/handlers/review-handlers.js');
 
 const SAMPLE = `((dwgName . "test.dwg") (dwgPath . "C:/test.dwg") (dwgTitle . 1) (insunits . 4) (currentLayout . "Model") (entityCount . 4) (entityCounts ((LINE . 2) (DIMENSION . 1) (ACAD_TABLE . 1))) (layerCount . 2) (layerNames ("0" "WALL")) (layouts "Model") (blockCounts ((DOOR . 1))) (insertTotal . 1) (inserts (((handle . "I1") (name . "DOOR") (layer . "DOOR") (attributes (("名称" . "防火门") ("型号" . "FM-1")))))) (insertsTruncated . nil) (textTotal . 1) (texts (((handle . "T1") (layer . "TEXT") (type . "TEXT") (text . "会议室 12㎡") (height . 3.5) (style . "STD") (x . 120.5) (y . 45.0)))) (textsTruncated . nil) (tableTotal . 1) (tables (((handle . "TB1") (layer . "TABLE") (rows . 3) (cols . 4) (cells (("门窗表" "" "" "") ("编号" "宽" "高" "数量") ("M0921" "900" "2100" "2")))))) (tablesTruncated . nil) (polygonTotal . 1) (polygons (((handle . "P1") (layer . "ROOM") (area . 25000000.0) (bbox (0.0 0.0 5000.0 5000.0))))) (polygonsTruncated . nil) (dimensionTotal . 1) (dimensions (((handle . "D1") (layer . "DIM") (style . "STD") (measurement . 2000.0) (text . "") (dimtype . 0)))) (dimensionsTruncated . nil) (geometryTotal . 1) (geometry (((handle . "G1") (layer . "WALL") (type . "LINE") (value . 2000.0)))) (geometryTruncated . nil))`;
@@ -204,7 +204,27 @@ describe('review-handlers · drawing_audit_snapshot', () => {
     expect(f.entities.some((e) => e.type === 'INSERT' && e.handle === 'I1')).toBe(true);
     expect(f.entities.some((e) => e.type === 'LWPOLYLINE' && e.handle === 'P1')).toBe(true);
     expect(f.provenance).toMatchObject({ vision_used: false });
-    expect(f.rooms).toEqual([]);
-    expect(f.issues).toEqual([]);
+    // ROOM 图层上的闭合多段线 + bbox 内文字 → 保守推导出房间；图签缺比例/日期 → warning issue
+    expect(f.rooms).toEqual([
+      expect.objectContaining({
+        id: 'R1',
+        name: '会议室 12㎡',
+        handle: 'P1',
+        layer: 'ROOM',
+        area: 25000000,
+        bbox: [0, 0, 5000, 5000],
+        confidence: 0.7,
+      }),
+    ]);
+    expect(f.summary).toMatchObject({ room_count: 1, door_count: 1, window_count: 0, issue_count: 1 });
+    expect(f.doors).toEqual([expect.objectContaining({ handle: 'I1', type: 'DOOR', layer: 'DOOR', confidence: 0.8 })]);
+    expect(f.issues).toEqual([
+      expect.objectContaining({
+        rule_id: 'TITLEBLOCK-MISSING-FIELD',
+        severity: 'warning',
+        evidence: { frame_handle: 'F1', frame_name: '首层平面图', missing: ['scale', 'date'] },
+      }),
+    ]);
+    expect(f.provenance.schema_check).toMatchObject({ valid: true, error_count: 0 });
   });
 });

@@ -1,0 +1,1705 @@
+// =============================================================================
+// drawing-ai-handlers.js — @lisp AI 绘图/审查 MCP 侧 MVP（P0-A / P0-C）
+//
+// 契约：
+//   - atlisp.design-spec.v1（packages/docs/schemas/atlisp.design-spec.v1.schema.json）
+//   - atlisp.drawing-facts.v1（packages/docs/schemas/atlisp.drawing-facts.v1.schema.json）
+//
+// 工具（均不自由生成/执行 LLM 代码）：
+//   - design_spec_validate : 纯 JS 校验 Spec
+//   - drawing_verify       : 确定性验收 checks（只读）
+//   - drawing_diff         : 两个 facts 的差异（纯 JS）
+//   - drawing_check_rules  : 确定性基础规则 + 可选 CAD 内 at-validate（只读）
+//   - design_spec_apply    : 默认 dryRun 生成执行计划；仅基础图元可 entmake 执行
+// =============================================================================
+import { cad } from '../cad.js';
+import { log } from '../logger.js';
+import { parseLispRecursive, escapeLispString } from '../handler-utils.js';
+import { validateLispCode } from '../lisp-security.js';
+import { ensureCad } from './resource-utils.js';
+import { drawingExtractFacts } from './review-handlers.js';
+
+export const DESIGN_SPEC_SCHEMA = 'atlisp.design-spec.v1';
+export const DRAWING_FACTS_SCHEMA = 'atlisp.drawing-facts.v1';
+export const VERIFY_CHECK_KINDS = [
+  'entity_count', 'layer_present', 'text_present',
+  'element_exists', 'bbox_inside', 'rule_set', 'screenshot',
+];
+const SPEC_MODES = ['create', 'modify', 'annotate'];
+const SHEET_ORIENTATIONS = ['landscape', 'portrait'];
+const OPERATION_KINDS = ['create', 'update', 'delete'];
+const DISCLAIMER = '自检结果，不替代专业审查';
+
+function isPlainObject(v) {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function asArray(v) {
+  return Array.isArray(v) ? v : [];
+}
+
+function asObject(v) {
+  return isPlainObject(v) ? v : {};
+}
+
+function safeString(v, fallback = '') {
+  if (typeof v === 'string') return v;
+  if (typeof v === 'number' && Number.isFinite(v)) return String(v);
+  return fallback;
+}
+
+function finiteNumber(v) {
+  if (v === null || v === undefined || v === '' || typeof v === 'boolean') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function isBBox4(v) {
+  return Array.isArray(v) && v.length === 4
+    && v.every((x) => typeof x === 'number' && Number.isFinite(x));
+}
+
+function structuredResult(payload, { isError = false } = {}) {
+  const out = {
+    content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+    structuredContent: payload,
+  };
+  if (isError) out.isError = true;
+  return out;
+}
+
+function summarizeIssues(issues) {
+  const bySeverity = { critical: 0, error: 0, warning: 0, info: 0 };
+  for (const it of issues) {
+    const sev = bySeverity[it.severity] !== undefined ? it.severity : 'warning';
+    bySeverity[sev] += 1;
+  }
+  return {
+    total: issues.length,
+    critical_count: bySeverity.critical,
+    error_count: bySeverity.error,
+    warning_count: bySeverity.warning,
+    info_count: bySeverity.info,
+    by_severity: bySeverity,
+  };
+}
+
+async function loadFacts(params = {}) {
+  if (params.facts !== undefined && params.facts !== null) {
+    if (!isPlainObject(params.facts)) {
+      return { error: 'facts 必须是 atlisp.drawing-facts.v1 对象' };
+    }
+    const facts = params.facts;
+    if (facts.schema !== undefined && facts.schema !== DRAWING_FACTS_SCHEMA) {
+      return { error: `facts.schema 必须为 ${DRAWING_FACTS_SCHEMA}，实际为 ${String(facts.schema)}` };
+    }
+    return { facts, source: 'provided' };
+  }
+  try {
+    const res = await drawingExtractFacts({
+      maxDimensions: params.maxDimensions,
+      maxTexts: params.maxTexts,
+      maxGeometry: params.maxGeometry,
+      maxTables: params.maxTables,
+      maxTableRows: params.maxTableRows,
+      maxTableCols: params.maxTableCols,
+      maxInserts: params.maxInserts,
+      maxPolygons: params.maxPolygons,
+      includeFrames: params.includeFrames,
+    });
+    if (res && res.isError) {
+      return { error: safeString(res.content?.[0]?.text, '提取图纸事实失败') };
+    }
+    if (!isPlainObject(res?.structuredContent)) {
+      return { error: '提取图纸事实失败：没有结构化结果' };
+    }
+    return { facts: res.structuredContent, source: 'cad' };
+  } catch (e) {
+    log(`loadFacts error: ${e.message}`);
+    return { error: `提取图纸事实失败: ${e.message}` };
+  }
+}
+
+// =============================================================================
+// 1) design_spec_validate — 纯 JS 校验 atlisp.design-spec.v1
+// =============================================================================
+
+/**
+ * 校验 atlisp.design-spec.v1。
+ * @returns {{valid: boolean, errors: Array<{path: string, code: string, message: string}>, warnings: Array<{path: string, code: string, message: string}>}}
+ */
+export function validateDesignSpec(spec) {
+  const errors = [];
+  const warnings = [];
+  const err = (path, code, message) => errors.push({ path, code, message });
+  const warn = (path, code, message) => warnings.push({ path, code, message });
+
+  if (!isPlainObject(spec)) {
+    err('$', 'E_TYPE', 'spec 必须是 JSON 对象');
+    return { valid: false, errors, warnings };
+  }
+  if (spec.schema !== DESIGN_SPEC_SCHEMA) {
+    err('schema', 'E_SCHEMA', `schema 必须为 ${DESIGN_SPEC_SCHEMA}`);
+  }
+  for (const key of ['generated', 'intent', 'discipline', 'units']) {
+    if (typeof spec[key] !== 'string' || spec[key].trim() === '') {
+      err(key, 'E_REQUIRED', `缺少必填字符串字段 ${key}`);
+    }
+  }
+  if (!SPEC_MODES.includes(spec.mode)) {
+    err('mode', 'E_ENUM', `mode 必须是 ${SPEC_MODES.join('|')} 之一`);
+  }
+  if (spec.scale !== undefined && typeof spec.scale !== 'string') {
+    err('scale', 'E_TYPE', 'scale 必须是字符串');
+  }
+  if (spec.provenance !== undefined && !isPlainObject(spec.provenance)) {
+    err('provenance', 'E_TYPE', 'provenance 必须是对象');
+  }
+
+  if (!isPlainObject(spec.sheet)) {
+    err('sheet', 'E_REQUIRED', '缺少 sheet 对象（需含 size/orientation）');
+  } else {
+    if (typeof spec.sheet.size !== 'string' || spec.sheet.size.trim() === '') {
+      err('sheet.size', 'E_REQUIRED', 'sheet.size 必须是非空字符串');
+    }
+    if (!SHEET_ORIENTATIONS.includes(spec.sheet.orientation)) {
+      err('sheet.orientation', 'E_ENUM', `sheet.orientation 必须是 ${SHEET_ORIENTATIONS.join('|')} 之一`);
+    }
+    if (spec.sheet.titleblock !== undefined && spec.sheet.titleblock !== null
+      && !isPlainObject(spec.sheet.titleblock)) {
+      err('sheet.titleblock', 'E_TYPE', 'sheet.titleblock 必须是对象或 null');
+    }
+    if (spec.sheet.layer_map !== undefined && !isPlainObject(spec.sheet.layer_map)) {
+      err('sheet.layer_map', 'E_TYPE', 'sheet.layer_map 必须是对象');
+    }
+  }
+
+  if (spec.coordinate_system !== undefined) {
+    if (!isPlainObject(spec.coordinate_system)) {
+      err('coordinate_system', 'E_TYPE', 'coordinate_system 必须是对象');
+    } else {
+      const cs = spec.coordinate_system;
+      if (cs.origin !== undefined
+        && (!Array.isArray(cs.origin) || cs.origin.some((v) => typeof v !== 'number' || !Number.isFinite(v)))) {
+        err('coordinate_system.origin', 'E_TYPE', 'origin 必须是数字数组');
+      }
+      for (const k of ['rotation', 'grid_x_spacing', 'grid_y_spacing']) {
+        if (cs[k] !== undefined && (typeof cs[k] !== 'number' || !Number.isFinite(cs[k]))) {
+          err(`coordinate_system.${k}`, 'E_TYPE', `${k} 必须是数字`);
+        }
+      }
+    }
+  }
+
+  // layers（图层引用基准）
+  const layerNames = new Set();
+  if (!Array.isArray(spec.layers)) {
+    err('layers', 'E_REQUIRED', 'layers 必须是数组');
+  } else {
+    spec.layers.forEach((layer, i) => {
+      const p = `layers[${i}]`;
+      if (!isPlainObject(layer)) {
+        err(p, 'E_TYPE', '图层必须是对象');
+        return;
+      }
+      if (typeof layer.name !== 'string' || layer.name.trim() === '') {
+        err(`${p}.name`, 'E_REQUIRED', '图层缺少必填字段 name');
+        return;
+      }
+      if (layerNames.has(layer.name)) {
+        err(`${p}.name`, 'E_DUPLICATE_LAYER', `图层名重复: ${layer.name}`);
+      }
+      layerNames.add(layer.name);
+      if (layer.color !== undefined && typeof layer.color !== 'string' && !Number.isInteger(layer.color)) {
+        err(`${p}.color`, 'E_TYPE', 'color 必须是字符串或整数');
+      }
+      if (layer.linetype !== undefined && typeof layer.linetype !== 'string') {
+        err(`${p}.linetype`, 'E_TYPE', 'linetype 必须是字符串');
+      }
+      if (layer.lineweight !== undefined
+        && (typeof layer.lineweight !== 'number' || !Number.isFinite(layer.lineweight) || layer.lineweight < 0)) {
+        err(`${p}.lineweight`, 'E_TYPE', 'lineweight 必须是非负数字');
+      }
+      if (layer.category !== undefined && typeof layer.category !== 'string') {
+        err(`${p}.category`, 'E_TYPE', 'category 必须是字符串');
+      }
+    });
+  }
+  if (isPlainObject(spec.sheet) && isPlainObject(spec.sheet.layer_map)) {
+    for (const [k, v] of Object.entries(spec.sheet.layer_map)) {
+      if (typeof v !== 'string') {
+        err(`sheet.layer_map.${k}`, 'E_TYPE', 'layer_map 的值必须是字符串');
+      } else if (layerNames.size > 0 && !layerNames.has(v)) {
+        warn(`sheet.layer_map.${k}`, 'W_LAYER_MAP_UNDECLARED', `layer_map 引用了未在 layers 声明的图层: ${v}`);
+      }
+    }
+  }
+
+  // elements（id 唯一 + 图层引用）
+  const elementIds = new Set();
+  if (!Array.isArray(spec.elements)) {
+    err('elements', 'E_REQUIRED', 'elements 必须是数组');
+  } else {
+    spec.elements.forEach((el, i) => {
+      const p = `elements[${i}]`;
+      if (!isPlainObject(el)) {
+        err(p, 'E_TYPE', '元素必须是对象');
+        return;
+      }
+      if (typeof el.type !== 'string' || el.type.trim() === '') {
+        err(`${p}.type`, 'E_REQUIRED', '元素缺少必填字段 type');
+      }
+      if (el.id !== undefined) {
+        if (typeof el.id !== 'string' || el.id.trim() === '') {
+          err(`${p}.id`, 'E_TYPE', '元素 id 必须是非空字符串');
+        } else if (elementIds.has(el.id)) {
+          err(`${p}.id`, 'E_DUPLICATE_ID', `元素 id 重复: ${el.id}`);
+        } else {
+          elementIds.add(el.id);
+        }
+      }
+      if (el.layer !== undefined) {
+        if (typeof el.layer !== 'string') {
+          err(`${p}.layer`, 'E_TYPE', 'layer 必须是字符串');
+        } else if (el.layer !== '0' && layerNames.size > 0 && !layerNames.has(el.layer)) {
+          warn(`${p}.layer`, 'W_LAYER_UNDECLARED', `元素 ${el.id || i} 引用未在 layers 声明的图层: ${el.layer}`);
+        }
+      }
+      if (el.params !== undefined && !isPlainObject(el.params)) {
+        err(`${p}.params`, 'E_TYPE', 'params 必须是对象');
+      }
+      if (el.geometry !== undefined && !isPlainObject(el.geometry)) {
+        err(`${p}.geometry`, 'E_TYPE', 'geometry 必须是对象');
+      }
+      if (el.text !== undefined && typeof el.text !== 'string') {
+        err(`${p}.text`, 'E_TYPE', 'text 必须是字符串');
+      }
+      if (el.confidence !== undefined
+        && (typeof el.confidence !== 'number' || !Number.isFinite(el.confidence)
+          || el.confidence < 0 || el.confidence > 1)) {
+        err(`${p}.confidence`, 'E_RANGE', 'confidence 必须在 0~1 之间');
+      }
+    });
+  }
+
+  // constraints（target 必须引用已声明 element id 或 layer）
+  const constraintIds = new Set();
+  if (spec.constraints !== undefined) {
+    if (!Array.isArray(spec.constraints)) {
+      err('constraints', 'E_TYPE', 'constraints 必须是数组');
+    } else {
+      spec.constraints.forEach((c, i) => {
+        const p = `constraints[${i}]`;
+        if (!isPlainObject(c)) {
+          err(p, 'E_TYPE', '约束必须是对象');
+          return;
+        }
+        if (typeof c.type !== 'string' || c.type.trim() === '') {
+          err(`${p}.type`, 'E_REQUIRED', '约束缺少必填字段 type');
+        }
+        if (c.id !== undefined) {
+          if (typeof c.id !== 'string' || c.id.trim() === '') {
+            err(`${p}.id`, 'E_TYPE', '约束 id 必须是非空字符串');
+          } else if (constraintIds.has(c.id)) {
+            err(`${p}.id`, 'E_DUPLICATE_ID', `约束 id 重复: ${c.id}`);
+          } else {
+            constraintIds.add(c.id);
+          }
+        }
+        if (c.target !== undefined && c.target !== null) {
+          const isArr = Array.isArray(c.target);
+          const targets = isArr ? c.target : [c.target];
+          targets.forEach((t, ti) => {
+            const tp = isArr ? `${p}.target[${ti}]` : `${p}.target`;
+            if (typeof t !== 'string' || t.trim() === '') {
+              err(tp, 'E_TYPE', 'constraint target 必须是非空字符串');
+              return;
+            }
+            if (!elementIds.has(t) && !layerNames.has(t)) {
+              err(tp, 'E_CONSTRAINT_TARGET', `约束目标不存在（既不是 element id 也不是图层名）: ${t}`);
+            }
+          });
+        }
+        if (c.value !== undefined && c.value !== null) {
+          const vt = typeof c.value;
+          if (!['number', 'string', 'object'].includes(vt)) {
+            err(`${p}.value`, 'E_TYPE', 'value 必须是数字/字符串/数组/null');
+          } else if (vt === 'object' && !Array.isArray(c.value)) {
+            err(`${p}.value`, 'E_TYPE', 'value 必须是数字/字符串/数组/null');
+          }
+        }
+      });
+    }
+  }
+
+  // operations（可选）
+  if (spec.operations !== undefined) {
+    if (!Array.isArray(spec.operations)) {
+      err('operations', 'E_TYPE', 'operations 必须是数组');
+    } else {
+      spec.operations.forEach((op, i) => {
+        const p = `operations[${i}]`;
+        if (!isPlainObject(op)) {
+          err(p, 'E_TYPE', 'operation 必须是对象');
+          return;
+        }
+        if (!OPERATION_KINDS.includes(op.op)) {
+          err(`${p}.op`, 'E_ENUM', `op 必须是 ${OPERATION_KINDS.join('|')} 之一`);
+        }
+        if (op.target !== undefined && op.target !== null && typeof op.target !== 'string') {
+          err(`${p}.target`, 'E_TYPE', 'target 必须是字符串或 null');
+        }
+        if (op.element !== undefined && op.element !== null && !isPlainObject(op.element)) {
+          err(`${p}.element`, 'E_TYPE', 'element 必须是对象或 null');
+        }
+        if (op.params !== undefined && !isPlainObject(op.params)) {
+          err(`${p}.params`, 'E_TYPE', 'params 必须是对象');
+        }
+      });
+    }
+  }
+
+  // checks（kind 已知性 + 参数类型）
+  if (!Array.isArray(spec.checks)) {
+    err('checks', 'E_REQUIRED', 'checks 必须是数组');
+  } else {
+    spec.checks.forEach((ck, i) => {
+      const p = `checks[${i}]`;
+      if (!isPlainObject(ck)) {
+        err(p, 'E_TYPE', '检查项必须是对象');
+        return;
+      }
+      if (typeof ck.kind !== 'string' || ck.kind.trim() === '') {
+        err(`${p}.kind`, 'E_REQUIRED', '检查项缺少必填字段 kind');
+        return;
+      }
+      if (!VERIFY_CHECK_KINDS.includes(ck.kind)) {
+        warn(`${p}.kind`, 'W_CHECK_UNKNOWN_KIND', `未知检查类型 ${ck.kind}，drawing_verify 将返回 unsupported`);
+      }
+      if (ck.params !== undefined && !isPlainObject(ck.params)) {
+        err(`${p}.params`, 'E_TYPE', 'params 必须是对象');
+      }
+      if (ck.required !== undefined && typeof ck.required !== 'boolean') {
+        err(`${p}.required`, 'E_TYPE', 'required 必须是布尔值');
+      }
+      if (!isPlainObject(ck.params)) return;
+      if (ck.kind === 'bbox_inside') {
+        for (const k of ['bbox', 'container']) {
+          if (ck.params[k] !== undefined && ck.params[k] !== null && !isBBox4(ck.params[k])) {
+            err(`${p}.params.${k}`, 'E_TYPE', `${k} 必须是 4 个数字 [x1,y1,x2,y2]`);
+          }
+        }
+      }
+      if (ck.kind === 'entity_count') {
+        for (const k of ['min', 'max', 'count']) {
+          if (ck.params[k] !== undefined && ck.params[k] !== null
+            && (typeof ck.params[k] !== 'number' || !Number.isFinite(ck.params[k]))) {
+            err(`${p}.params.${k}`, 'E_TYPE', `${k} 必须是数字`);
+          }
+        }
+      }
+    });
+  }
+
+  return { valid: errors.length === 0, errors, warnings };
+}
+
+export async function designSpecValidate(params = {}) {
+  const result = validateDesignSpec(params?.spec);
+  return structuredResult({
+    valid: result.valid,
+    schema: DESIGN_SPEC_SCHEMA,
+    errors: result.errors,
+    warnings: result.warnings,
+    summary: {
+      error_count: result.errors.length,
+      warning_count: result.warnings.length,
+    },
+  });
+}
+
+// =============================================================================
+// 2) 确定性基础规则（drawing_check_rules / drawing_verify:rule_set 共用）
+// =============================================================================
+
+const RULE_IDS = [
+  'text-height-min', 'text-height-max', 'allowed-layers',
+  'lineweight', 'closed-polygon',
+];
+
+/**
+ * 在 JS 内对 atlisp.drawing-facts.v1 执行确定性基础规则。
+ * @returns {{issues: Array, summary: Object}}
+ */
+export function runBasicRules(facts, options = {}) {
+  const f = asObject(facts);
+  const texts = asArray(f.texts).filter(isPlainObject);
+  const entities = asArray(f.entities).filter(isPlainObject);
+  const units = safeString(asObject(f.source).units, 'unitless');
+  const source = 'mcp-server:drawing_check_rules';
+
+  const selected = Array.isArray(options.rules) && options.rules.length > 0
+    ? new Set(options.rules.map((r) => String(r)))
+    : null;
+  const wants = (id) => !selected || selected.has(id);
+
+  const issues = [];
+  const skipped = [];
+  const executed = [];
+  const pushIssue = (issue) => issues.push({ source, confidence: 0.9, ...issue });
+
+  if (selected) {
+    for (const id of selected) {
+      if (!RULE_IDS.includes(id)) skipped.push({ rule_id: id, reason: '未知基础规则（可选: text-height-min/text-height-max/allowed-layers/lineweight/closed-polygon）' });
+    }
+  }
+
+  if (wants('text-height-min')) {
+    let min = finiteNumber(options.minTextHeight);
+    if (min === null) {
+      if (units === 'mm') min = 2.5;
+    }
+    if (min === null) {
+      skipped.push({ rule_id: 'text-height-min', reason: `units=${units} 且未指定 minTextHeight，跳过以避免单位误判` });
+    } else {
+      executed.push('text-height-min');
+      texts.forEach((t) => {
+        const h = finiteNumber(t.height);
+        if (h === null || h <= 0 || h >= min) return;
+        pushIssue({
+          rule_id: 'text-height-min',
+          severity: 'warning',
+          message: `文字高度 ${h} 小于下限 ${min}（单位 ${units}）`,
+          evidence: {
+            handle: safeString(t.handle),
+            layer: safeString(t.layer),
+            value: h,
+            min,
+            x: finiteNumber(t.x),
+            y: finiteNumber(t.y),
+            text: safeString(t.content).slice(0, 60),
+          },
+          suggestion: '按出图比例调整文字高度',
+          category: 'text',
+        });
+      });
+    }
+  }
+
+  if (wants('text-height-max')) {
+    const max = finiteNumber(options.maxTextHeight);
+    if (max === null) {
+      skipped.push({ rule_id: 'text-height-max', reason: '未指定 maxTextHeight，跳过' });
+    } else {
+      executed.push('text-height-max');
+      texts.forEach((t) => {
+        const h = finiteNumber(t.height);
+        if (h === null || h <= 0 || h <= max) return;
+        pushIssue({
+          rule_id: 'text-height-max',
+          severity: 'warning',
+          message: `文字高度 ${h} 大于上限 ${max}（单位 ${units}）`,
+          evidence: {
+            handle: safeString(t.handle),
+            layer: safeString(t.layer),
+            value: h,
+            max,
+            x: finiteNumber(t.x),
+            y: finiteNumber(t.y),
+            text: safeString(t.content).slice(0, 60),
+          },
+          suggestion: '核对是否误用大字号标题字',
+          category: 'text',
+        });
+      });
+    }
+  }
+
+  if (wants('allowed-layers')) {
+    const allowedList = Array.isArray(options.allowedLayers)
+      ? options.allowedLayers.map((s) => String(s)).filter(Boolean)
+      : [];
+    if (allowedList.length === 0) {
+      skipped.push({ rule_id: 'allowed-layers', reason: '未指定 allowedLayers，跳过' });
+    } else {
+      executed.push('allowed-layers');
+      const allowedSet = new Set(allowedList.map((s) => s.toLowerCase()));
+      const bad = entities.filter((e) => {
+        const layer = safeString(e.layer);
+        return layer !== '' && !allowedSet.has(layer.toLowerCase());
+      });
+      if (bad.length > 0) {
+        const byLayer = {};
+        for (const e of bad) {
+          const l = safeString(e.layer);
+          byLayer[l] = (byLayer[l] || 0) + 1;
+        }
+        pushIssue({
+          rule_id: 'allowed-layers',
+          severity: 'warning',
+          message: `${bad.length} 个图元位于不在允许清单的图层: ${Object.keys(byLayer).slice(0, 10).join(', ')}`,
+          evidence: {
+            count: bad.length,
+            by_layer: byLayer,
+            handles: bad.map((e) => safeString(e.handle)).filter(Boolean).slice(0, 20),
+            allowed_layers: allowedList,
+          },
+          suggestion: '将图元归入允许的专业图层或更新 allowedLayers',
+          category: 'layer',
+        });
+      }
+    }
+  }
+
+  if (wants('lineweight')) {
+    const withLw = entities.filter((e) => finiteNumber(e.lineweight) !== null);
+    const min = finiteNumber(options.minLineweight);
+    const max = finiteNumber(options.maxLineweight);
+    if (withLw.length === 0) {
+      skipped.push({ rule_id: 'lineweight', reason: 'facts 不含 lineweight 数据（drawing_audit_snapshot 未采集），跳过' });
+    } else if (min === null && max === null) {
+      skipped.push({ rule_id: 'lineweight', reason: '未指定 minLineweight/maxLineweight，跳过' });
+    } else {
+      executed.push('lineweight');
+      const bad = withLw.filter((e) => {
+        const lw = finiteNumber(e.lineweight);
+        if (min !== null && lw < min) return true;
+        if (max !== null && lw > max) return true;
+        return false;
+      });
+      if (bad.length > 0) {
+        pushIssue({
+          rule_id: 'lineweight',
+          severity: 'warning',
+          message: `${bad.length} 个图元线宽超出范围（min=${min ?? '-'} max=${max ?? '-'}）`,
+          evidence: {
+            count: bad.length,
+            handles: bad.map((e) => safeString(e.handle)).filter(Boolean).slice(0, 20),
+            values: bad.map((e) => finiteNumber(e.lineweight)).slice(0, 20),
+            min,
+            max,
+          },
+          suggestion: '统一线宽标准',
+          category: 'style',
+        });
+      }
+    }
+  }
+
+  if (wants('closed-polygon')) {
+    const polys = entities.filter((e) => /^(LWPOLYLINE|POLYLINE)$/i.test(safeString(e.type)));
+    const withFlag = polys.filter((e) => isPlainObject(e.geometry) && e.geometry.closed !== undefined);
+    if (withFlag.length === 0) {
+      skipped.push({ rule_id: 'closed-polygon', reason: 'facts 未提供多段线闭合标记（geometry.closed），跳过' });
+    } else {
+      executed.push('closed-polygon');
+      const open = withFlag.filter((e) => e.geometry.closed === false);
+      if (open.length > 0) {
+        pushIssue({
+          rule_id: 'closed-polygon',
+          severity: 'warning',
+          message: `${open.length} 个多段线未闭合`,
+          evidence: {
+            count: open.length,
+            handles: open.map((e) => safeString(e.handle)).filter(Boolean).slice(0, 20),
+            layers: Array.from(new Set(open.map((e) => safeString(e.layer)))).slice(0, 10),
+          },
+          suggestion: '闭合边界或确认是否为需要闭合的房间/构件轮廓',
+          category: 'geometry',
+        });
+      }
+    }
+  }
+
+  return {
+    issues,
+    summary: { ...summarizeIssues(issues), rules_executed: executed, skipped },
+  };
+}
+
+// =============================================================================
+// 3) drawing_check_rules — 基础规则 + 可选 CAD 内 at-validate
+// =============================================================================
+
+function mapAtValidateIssues(report) {
+  const issues = [];
+  for (const row of asArray(report?.violations)) {
+    if (!isPlainObject(row)) continue;
+    const code = safeString(row.code) || safeString(row.rule) || 'AT-VALIDATE';
+    const expected = safeString(row.expected);
+    const value = safeString(row.value);
+    const note = safeString(row.note);
+    const parts = [];
+    if (note) parts.push(note);
+    if (expected || value) parts.push(`期望 ${expected || '-'} / 实测 ${value || '-'}`);
+    issues.push({
+      rule_id: code,
+      severity: 'warning',
+      message: parts.join('；') || `违反治理规则 ${code}`,
+      evidence: {
+        handle: safeString(row.handle),
+        layer: safeString(row.layer),
+        entity: safeString(row.entity),
+        expected,
+        value,
+        rule: safeString(row.rule),
+        index: finiteNumber(row.index),
+      },
+      source: 'at-validate:ai-governance-json',
+      confidence: 0.8,
+      category: safeString(row.rule) || 'governance',
+    });
+  }
+  return issues;
+}
+
+const AT_VALIDATE_PROBE = `(vl-prin1-to-string (if (member "AT-VALIDATE:AI-GOVERNANCE-JSON" (atoms-family 1)) (vl-catch-all-apply 'at-validate:ai-governance-json (list nil)) "AT-VALIDATE-NOT-LOADED"))`;
+
+async function callAtValidate(params = {}) {
+  try {
+    await ensureCad();
+  } catch (e) {
+    return { available: false, reason: `CAD 未连接: ${e.message}`, issues: [] };
+  }
+  try {
+    const raw = await cad.sendCommandWithResult(AT_VALIDATE_PROBE);
+    const parsed = parseLispRecursive(raw);
+    if (typeof parsed !== 'string') {
+      return { available: false, reason: 'at-validate 返回值无法解析', issues: [] };
+    }
+    if (parsed === 'AT-VALIDATE-NOT-LOADED') {
+      return {
+        available: false,
+        reason: 'at-validate 函数未加载（请在 CAD 中加载 at-validate 包后再试）',
+        issues: [],
+      };
+    }
+    if (!parsed.trim().startsWith('{')) {
+      return { available: false, reason: `at-validate 执行失败: ${parsed.slice(0, 200)}`, issues: [] };
+    }
+    let report;
+    try {
+      report = JSON.parse(parsed);
+    } catch (e) {
+      return { available: false, reason: `at-validate JSON 解析失败: ${e.message}`, issues: [] };
+    }
+    const issues = mapAtValidateIssues(report);
+    return {
+      available: true,
+      profile: report?.profile ?? params.profile ?? null,
+      report_schema: report?.schema ?? null,
+      report_summary: isPlainObject(report?.summary) ? report.summary : null,
+      skipped: asArray(report?.skipped),
+      issue_count: issues.length,
+      issues,
+    };
+  } catch (e) {
+    log(`drawingCheckRules at-validate failed: ${e.message}`);
+    return { available: false, reason: `at-validate 调用异常: ${e.message}`, issues: [] };
+  }
+}
+
+export async function drawingCheckRules(params = {}) {
+  const loaded = await loadFacts(params);
+  if (loaded.error) {
+    return structuredResult({
+      ok: false,
+      error: { code: 'FACTS_UNAVAILABLE', message: loaded.error },
+      issues: [],
+      summary: summarizeIssues([]),
+      disclaimer: DISCLAIMER,
+    }, { isError: true });
+  }
+  const facts = loaded.facts;
+  const basic = runBasicRules(facts, {
+    rules: params.rules,
+    minTextHeight: params.minTextHeight,
+    maxTextHeight: params.maxTextHeight,
+    allowedLayers: params.allowedLayers,
+    minLineweight: params.minLineweight,
+    maxLineweight: params.maxLineweight,
+  });
+  const issues = [...basic.issues];
+  let atValidate = { available: false, reason: '未请求（includeAtValidate=false）' };
+  if (params.includeAtValidate === true) {
+    atValidate = await callAtValidate(params);
+    if (atValidate.available) issues.push(...atValidate.issues);
+  }
+  const summary = {
+    ...summarizeIssues(issues),
+    basic: {
+      rules_executed: basic.summary.rules_executed,
+      skipped: basic.summary.skipped,
+    },
+    at_validate: {
+      requested: params.includeAtValidate === true,
+      available: atValidate.available,
+      reason: atValidate.reason || null,
+      issue_count: asArray(atValidate.issues).length,
+    },
+  };
+  const errorCount = summary.error_count + summary.critical_count;
+  const payload = {
+    ok: errorCount === 0,
+    facts_source: loaded.source,
+    drawing: safeString(asObject(facts.source).drawing),
+    profile: params.profile ?? null,
+    issues,
+    summary,
+    at_validate: atValidate,
+    generated: new Date().toISOString(),
+    disclaimer: DISCLAIMER,
+    note: '内置基础规则为确定性 JS 实现；专业规则包（at-validate profile）需 includeAtValidate=true 或外部规则引擎',
+  };
+  return structuredResult(payload);
+}
+
+// =============================================================================
+// 4) drawing_verify — 确定性验收 checks
+// =============================================================================
+
+function verifyEntityCount(f, params) {
+  const entities = asArray(f.entities).filter(isPlainObject);
+  const type = params.type != null ? safeString(params.type).toUpperCase() : null;
+  const layer = params.layer != null ? safeString(params.layer).toLowerCase() : null;
+  const filtered = !type && !layer;
+  let actual;
+  let matched = [];
+  if (filtered) {
+    const summaryCount = finiteNumber(asObject(f.summary).entity_count);
+    actual = summaryCount !== null ? summaryCount : entities.length;
+  } else {
+    matched = entities.filter((e) => {
+      if (type && safeString(e.type).toUpperCase() !== type) return false;
+      if (layer && safeString(e.layer).toLowerCase() !== layer) return false;
+      return true;
+    });
+    actual = matched.length;
+  }
+  const min = finiteNumber(params.min);
+  const max = finiteNumber(params.max);
+  const expectedCount = finiteNumber(params.count);
+  const reasons = [];
+  if (expectedCount === null && min === null && max === null) {
+    reasons.push('缺少期望值（min/max/count）');
+  }
+  if (expectedCount !== null && actual !== expectedCount) reasons.push(`期望 count=${expectedCount}`);
+  if (min !== null && actual < min) reasons.push(`< min ${min}`);
+  if (max !== null && actual > max) reasons.push(`> max ${max}`);
+  const pass = reasons.length === 0;
+  const evidence = {
+    type,
+    layer,
+    actual,
+    min,
+    max,
+    expected_count: expectedCount,
+    from_summary: filtered,
+    handles: matched.map((e) => safeString(e.handle)).filter(Boolean).slice(0, 10),
+  };
+  return {
+    pass,
+    status: pass ? 'pass' : 'fail',
+    evidence,
+    message: pass
+      ? `实体数 ${actual} 符合期望`
+      : `实体数 ${actual} 不符合期望（${reasons.join('; ')}）`,
+  };
+}
+
+function verifyLayerPresent(f, params) {
+  const layers = asArray(f.layers).filter(isPlainObject).map((l) => safeString(l.name).toLowerCase());
+  const wanted = Array.isArray(params.names)
+    ? params.names.map((n) => safeString(n)).filter(Boolean)
+    : (params.name != null && safeString(params.name) ? [safeString(params.name)] : []);
+  if (wanted.length === 0) {
+    return {
+      pass: false,
+      status: 'fail',
+      evidence: { params },
+      message: '缺少 params.name 或 params.names',
+    };
+  }
+  const present = wanted.filter((n) => layers.includes(n.toLowerCase()));
+  const missing = wanted.filter((n) => !layers.includes(n.toLowerCase()));
+  const pass = missing.length === 0;
+  return {
+    pass,
+    status: pass ? 'pass' : 'fail',
+    evidence: { wanted, present, missing, layer_count: layers.length },
+    message: pass ? `图层存在: ${wanted.join(', ')}` : `缺少图层: ${missing.join(', ')}`,
+  };
+}
+
+function verifyTextPresent(f, params) {
+  const texts = asArray(f.texts).filter(isPlainObject);
+  const caseSensitive = params.caseSensitive === true;
+  const norm = (s) => (caseSensitive ? s : s.toLowerCase());
+  const text = params.text != null ? safeString(params.text) : null;
+  const contains = params.contains != null ? safeString(params.contains) : null;
+  const regex = params.regex != null ? safeString(params.regex) : null;
+  if (text === null && contains === null && regex === null) {
+    return {
+      pass: false,
+      status: 'fail',
+      evidence: { params },
+      message: '缺少 params.text / params.contains / params.regex',
+    };
+  }
+  let re = null;
+  if (regex !== null) {
+    try {
+      re = new RegExp(regex, caseSensitive ? '' : 'i');
+    } catch (e) {
+      return {
+        pass: false,
+        status: 'fail',
+        evidence: { regex },
+        message: `无效正则: ${e.message}`,
+      };
+    }
+  }
+  const layer = params.layer != null ? safeString(params.layer).toLowerCase() : null;
+  const matched = texts.filter((t) => {
+    if (layer && safeString(t.layer).toLowerCase() !== layer) return false;
+    const content = safeString(t.content);
+    if (text !== null && norm(content.trim()) !== norm(text.trim())) return false;
+    if (contains !== null && !norm(content).includes(norm(contains))) return false;
+    if (re && !re.test(content)) return false;
+    return true;
+  });
+  const pass = matched.length > 0;
+  return {
+    pass,
+    status: pass ? 'pass' : 'fail',
+    evidence: {
+      text,
+      contains,
+      regex,
+      layer,
+      case_sensitive: caseSensitive,
+      matched_count: matched.length,
+      handles: matched.map((t) => safeString(t.handle)).filter(Boolean).slice(0, 10),
+      sample: matched[0] ? safeString(matched[0].content).slice(0, 120) : null,
+    },
+    message: pass ? `命中 ${matched.length} 条文字` : '未找到匹配文字',
+  };
+}
+
+function verifyElementExists(f, params) {
+  const criteriaKeys = ['type', 'layer', 'block', 'text', 'handle']
+    .filter((k) => params[k] !== undefined && params[k] !== null && params[k] !== '');
+  if (criteriaKeys.length === 0) {
+    return {
+      pass: false,
+      status: 'fail',
+      evidence: { params },
+      message: '缺少匹配条件（type/layer/block/text/handle 至少一个）',
+    };
+  }
+  const has = (k) => criteriaKeys.includes(k);
+  const matched = asArray(f.entities).filter(isPlainObject).filter((e) => {
+    if (has('type') && safeString(e.type).toUpperCase() !== safeString(params.type).toUpperCase()) return false;
+    if (has('layer') && safeString(e.layer).toLowerCase() !== safeString(params.layer).toLowerCase()) return false;
+    if (has('block') && safeString(e.block).toLowerCase() !== safeString(params.block).toLowerCase()) return false;
+    if (has('text') && !safeString(e.text).includes(safeString(params.text))) return false;
+    if (has('handle') && safeString(e.handle).toLowerCase() !== safeString(params.handle).toLowerCase()) return false;
+    return true;
+  });
+  if (matched.length === 0 && has('block') && !has('handle')) {
+    const blk = asArray(f.blocks).filter(isPlainObject).find(
+      (b) => safeString(b.name).toLowerCase() === safeString(params.block).toLowerCase()
+        && Number(b.count) > 0,
+    );
+    if (blk) matched.push({ type: 'INSERT', block: safeString(blk.name), handle: '', layer: '' });
+  }
+  const pass = matched.length > 0;
+  return {
+    pass,
+    status: pass ? 'pass' : 'fail',
+    evidence: {
+      criteria: Object.fromEntries(criteriaKeys.map((k) => [k, params[k]])),
+      matched_count: matched.length,
+      handles: matched.map((e) => safeString(e.handle)).filter(Boolean).slice(0, 10),
+      matched_sample: matched.slice(0, 3).map((e) => ({
+        type: safeString(e.type),
+        layer: safeString(e.layer),
+        block: safeString(e.block),
+        handle: safeString(e.handle),
+      })),
+    },
+    message: pass ? `找到 ${matched.length} 个匹配图元` : '未找到匹配图元',
+  };
+}
+
+function verifyBBoxInside(f, params) {
+  const bbox = isBBox4(params.bbox) ? params.bbox : null;
+  if (!bbox) {
+    return {
+      pass: false,
+      status: 'fail',
+      evidence: { params },
+      message: '缺少合法 params.bbox（[x1,y1,x2,y2] 数字数组）',
+    };
+  }
+  let container = isBBox4(params.container) ? params.container : null;
+  let frameHandle = null;
+  let frameIndex = null;
+  if (!container) {
+    const frames = asArray(f.frames).filter(isPlainObject);
+    const idxRaw = finiteNumber(params.frame);
+    const idx = idxRaw === null ? 0 : Math.max(0, Math.round(idxRaw));
+    const frame = frames[idx];
+    if (frame && isBBox4(frame.bbox)) {
+      container = frame.bbox;
+      frameHandle = safeString(frame.handle) || null;
+      frameIndex = idx;
+    }
+  }
+  if (!container) {
+    return {
+      pass: false,
+      status: 'fail',
+      evidence: { bbox, params },
+      message: '缺少 container 或可用图框 bbox',
+    };
+  }
+  const tol = finiteNumber(params.tolerance) ?? 0;
+  const pass = bbox[0] >= container[0] - tol
+    && bbox[1] >= container[1] - tol
+    && bbox[2] <= container[2] + tol
+    && bbox[3] <= container[3] + tol;
+  return {
+    pass,
+    status: pass ? 'pass' : 'fail',
+    evidence: { bbox, container, frame_index: frameIndex, frame_handle: frameHandle, tolerance: tol },
+    message: pass ? 'bbox 位于容器内' : 'bbox 超出容器范围',
+  };
+}
+
+function verifyRuleSet(f, params) {
+  const result = runBasicRules(f, {
+    rules: params.rules,
+    minTextHeight: params.minTextHeight ?? params.textHeightMin,
+    maxTextHeight: params.maxTextHeight ?? params.textHeightMax,
+    allowedLayers: params.allowedLayers,
+    minLineweight: params.minLineweight,
+    maxLineweight: params.maxLineweight,
+  });
+  const errors = result.issues.filter((i) => i.severity === 'error' || i.severity === 'critical');
+  const pass = errors.length === 0;
+  return {
+    pass,
+    status: pass ? 'pass' : 'fail',
+    evidence: {
+      profile: params.profile ?? null,
+      rule_set_placeholder: true,
+      rules_executed: result.summary.rules_executed,
+      skipped: result.summary.skipped,
+      issue_count: result.issues.length,
+      error_count: errors.length,
+      issues: result.issues.slice(0, 10),
+    },
+    message: pass
+      ? `基础规则通过（${result.issues.length} 条 warning/info）`
+      : `基础规则未通过（${errors.length} 条 error/critical）`,
+  };
+}
+
+function verifyOne(f, kind, params) {
+  switch (kind) {
+    case 'entity_count':
+      return verifyEntityCount(f, params);
+    case 'layer_present':
+      return verifyLayerPresent(f, params);
+    case 'text_present':
+      return verifyTextPresent(f, params);
+    case 'element_exists':
+      return verifyElementExists(f, params);
+    case 'bbox_inside':
+      return verifyBBoxInside(f, params);
+    case 'rule_set':
+      return verifyRuleSet(f, params);
+    case 'screenshot':
+      return {
+        pass: false,
+        status: 'unsupported',
+        evidence: { kind: 'screenshot' },
+        message: '截图视觉检查需要 export_bmp + VLM，本工具不执行（确定性检查优先）',
+      };
+    default:
+      return {
+        pass: false,
+        status: 'unsupported',
+        evidence: { kind },
+        message: `不支持的检查类型: ${kind || '(空)'}`,
+      };
+  }
+}
+
+export function runVerifyChecks(facts, checks) {
+  const f = asObject(facts);
+  const list = asArray(checks);
+  const results = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const ck = isPlainObject(list[i]) ? list[i] : {};
+    const {
+      id: rawId,
+      kind: rawKind,
+      required: rawRequired,
+      description: rawDescription,
+      params: rawParams,
+      ...restParams
+    } = ck;
+    const kind = safeString(rawKind);
+    const params = { ...restParams, ...(isPlainObject(rawParams) ? rawParams : {}) };
+    const result = verifyOne(f, kind, params);
+    results.push({
+      id: safeString(rawId) || `check-${i + 1}`,
+      kind: kind || '(missing)',
+      required: rawRequired !== false,
+      ...(rawDescription ? { description: safeString(rawDescription) } : {}),
+      ...result,
+    });
+  }
+  const total = results.length;
+  const passed = results.filter((r) => r.pass).length;
+  return {
+    ok: total > 0 && passed === total,
+    total,
+    passed,
+    failed: total - passed,
+    checks: results,
+  };
+}
+
+export async function drawingVerify(params = {}) {
+  const checks = asArray(params?.checks);
+  if (checks.length === 0) {
+    return structuredResult({
+      ok: false,
+      error: { code: 'INVALID_ARGS', message: 'checks 不能为空，至少提供一个检查项' },
+      total: 0,
+      passed: 0,
+      failed: 0,
+      checks: [],
+    }, { isError: true });
+  }
+  const loaded = await loadFacts(params);
+  if (loaded.error) {
+    return structuredResult({
+      ok: false,
+      error: { code: 'FACTS_UNAVAILABLE', message: loaded.error },
+      total: 0,
+      passed: 0,
+      failed: 0,
+      checks: [],
+    }, { isError: true });
+  }
+  const facts = loaded.facts;
+  const result = runVerifyChecks(facts, checks);
+  return structuredResult({
+    ok: result.ok,
+    facts_source: loaded.source,
+    drawing: safeString(asObject(facts.source).drawing),
+    facts_generated: safeString(facts.generated),
+    total: result.total,
+    passed: result.passed,
+    failed: result.failed,
+    checks: result.checks,
+    generated: new Date().toISOString(),
+    disclaimer: DISCLAIMER,
+  });
+}
+
+// =============================================================================
+// 5) drawing_diff — 两个 atlisp.drawing-facts.v1 的确定性差异（纯 JS）
+// =============================================================================
+
+function stableValue(value) {
+  if (Array.isArray(value)) return value.map(stableValue);
+  if (isPlainObject(value)) {
+    const out = {};
+    for (const key of Object.keys(value).sort()) out[key] = stableValue(value[key]);
+    return out;
+  }
+  return value;
+}
+
+function stableString(value) {
+  return JSON.stringify(stableValue(value ?? null));
+}
+
+function diffKeyedList(fromItems, toItems, keyFn, changedFields, { maxSamples = 20 } = {}) {
+  const mapOf = (items) => {
+    const m = new Map();
+    asArray(items).filter(isPlainObject).forEach((item, i) => {
+      const k = keyFn(item, i);
+      if (!m.has(k)) m.set(k, item);
+    });
+    return m;
+  };
+  const a = mapOf(fromItems);
+  const b = mapOf(toItems);
+  const added = [];
+  const removed = [];
+  const changed = [];
+  for (const [k, v] of b) {
+    if (!a.has(k)) {
+      added.push({ key: k, item: v });
+      continue;
+    }
+    const x = a.get(k);
+    const changes = {};
+    for (const field of changedFields) {
+      if (stableString(x[field]) !== stableString(v[field])) {
+        changes[field] = { from: x[field] ?? null, to: v[field] ?? null };
+      }
+    }
+    if (Object.keys(changes).length > 0) changed.push({ key: k, changes });
+  }
+  for (const [k, v] of a) {
+    if (!b.has(k)) removed.push({ key: k, item: v });
+  }
+  return {
+    added: added.slice(0, maxSamples),
+    removed: removed.slice(0, maxSamples),
+    changed: changed.slice(0, maxSamples),
+    counts: { added: added.length, removed: removed.length, changed: changed.length },
+  };
+}
+
+export function diffFacts(fromFacts, toFacts, options = {}) {
+  const a = asObject(fromFacts);
+  const b = asObject(toFacts);
+  const maxSamples = Math.max(1, Math.min(100, Math.round(finiteNumber(options.maxSamples) ?? 20)));
+
+  // summary
+  const sumA = asObject(a.summary);
+  const sumB = asObject(b.summary);
+  const summaryKeys = Array.from(new Set([...Object.keys(sumA), ...Object.keys(sumB)]));
+  const summaryChanges = [];
+  for (const key of summaryKeys) {
+    const av = finiteNumber(sumA[key]);
+    const bv = finiteNumber(sumB[key]);
+    if (av === bv) continue;
+    summaryChanges.push({ key, from: av, to: bv, delta: (bv ?? 0) - (av ?? 0) });
+  }
+
+  // layers（按 name 对齐，比较 color/linetype/frozen/off/count/category）
+  const layers = diffKeyedList(
+    a.layers,
+    b.layers,
+    (l) => safeString(l.name),
+    ['color', 'linetype', 'frozen', 'off', 'count', 'category'],
+    { maxSamples },
+  );
+
+  // entities（按 handle；无 handle 用 type+layer+block/text 签名）
+  const entities = diffKeyedList(
+    a.entities,
+    b.entities,
+    (e) => {
+      const handle = safeString(e.handle);
+      if (handle) return `handle:${handle}`;
+      return `sig:${safeString(e.type)}|${safeString(e.layer)}|${safeString(e.block) || safeString(e.text)}`;
+    },
+    ['type', 'layer', 'block', 'text', 'bbox', 'attribs', 'geometry'],
+    { maxSamples },
+  );
+
+  // texts（按 handle；无 handle 用 content 签名）
+  const texts = diffKeyedList(
+    a.texts,
+    b.texts,
+    (t) => {
+      const handle = safeString(t.handle);
+      if (handle) return `handle:${handle}`;
+      return `content:${safeString(t.content)}`;
+    },
+    ['content', 'layer', 'type', 'x', 'y', 'height'],
+    { maxSamples },
+  );
+
+  // blocks（按 name）
+  const blocks = diffKeyedList(
+    a.blocks,
+    b.blocks,
+    (blk) => safeString(blk.name),
+    ['count', 'has_attributes', 'attrib_tags'],
+    { maxSamples },
+  );
+
+  // issues（按 rule_id + evidence handle/handles 对齐；无 handle 用 message）
+  const issues = diffKeyedList(
+    a.issues,
+    b.issues,
+    (it) => {
+      const ev = asObject(it.evidence);
+      const handle = safeString(ev.handle)
+        || (Array.isArray(ev.handles) ? ev.handles.map(safeString).join(',') : '')
+        || safeString(ev.frame_handle);
+      const key = handle || safeString(it.message);
+      return `${safeString(it.rule_id)}|${key}`;
+    },
+    ['severity', 'message', 'confidence', 'suggestion', 'category'],
+    { maxSamples },
+  );
+
+  const totalChanges = summaryChanges.length
+    + layers.counts.added + layers.counts.removed + layers.counts.changed
+    + entities.counts.added + entities.counts.removed + entities.counts.changed
+    + texts.counts.added + texts.counts.removed + texts.counts.changed
+    + blocks.counts.added + blocks.counts.removed + blocks.counts.changed
+    + issues.counts.added + issues.counts.removed + issues.counts.changed;
+
+  return {
+    from: {
+      drawing: safeString(asObject(a.source).drawing),
+      generated: safeString(a.generated),
+    },
+    to: {
+      drawing: safeString(asObject(b.source).drawing),
+      generated: safeString(b.generated),
+    },
+    identical: totalChanges === 0,
+    total_changes: totalChanges,
+    summary: { changed: summaryChanges.length > 0, changes: summaryChanges },
+    layers,
+    entities,
+    texts,
+    blocks,
+    issues,
+    max_samples: maxSamples,
+    generated: new Date().toISOString(),
+    disclaimer: '确定性差异（基于 atlisp.drawing-facts.v1）；快照抽样/截断字段可能造成差异噪声',
+  };
+}
+
+export async function drawingDiff(params = {}) {
+  const from = params?.from;
+  const to = params?.to;
+  if (!isPlainObject(from) || !isPlainObject(to)) {
+    return structuredResult({
+      ok: false,
+      error: { code: 'INVALID_ARGS', message: 'from 与 to 必须都是 atlisp.drawing-facts.v1 对象' },
+    }, { isError: true });
+  }
+  for (const [label, f] of [['from', from], ['to', to]]) {
+    if (f.schema !== undefined && f.schema !== DRAWING_FACTS_SCHEMA) {
+      return structuredResult({
+        ok: false,
+        error: { code: 'INVALID_ARGS', message: `${label}.schema 必须为 ${DRAWING_FACTS_SCHEMA}` },
+      }, { isError: true });
+    }
+  }
+  const payload = diffFacts(from, to, { maxSamples: params.maxSamples });
+  return structuredResult({ ok: true, ...payload });
+}
+
+// =============================================================================
+// 6) design_spec_apply — 确定性执行计划（默认 dryRun=true）
+// =============================================================================
+
+function fmtNum(n) {
+  const x = Number(n);
+  if (!Number.isFinite(x)) return null;
+  return String(Math.round(x * 1e6) / 1e6);
+}
+
+function pt2(v) {
+  if (!Array.isArray(v) || v.length < 2) return null;
+  const x = finiteNumber(v[0]);
+  const y = finiteNumber(v[1]);
+  if (x === null || y === null) return null;
+  return [x, y];
+}
+
+function lispPoint(p) {
+  return `'(${fmtNum(p[0])} ${fmtNum(p[1])} 0.0)`;
+}
+
+function lispStr(s) {
+  // 换行等控制字符会破坏 LISP 字符串字面量：统一折叠为空格（确定性、不改变语义）
+  const flat = String(s).replace(/\r?\n/g, ' ');
+  return `"${escapeLispString(flat)}"`;
+}
+
+function layerSnippet(layer) {
+  const name = safeString(layer?.name).slice(0, 200);
+  if (!name) return null;
+  const rawColor = Number(layer.color);
+  const color = Number.isFinite(rawColor) ? Math.round(rawColor) : 7;
+  const lt = safeString(layer.linetype, 'Continuous').slice(0, 100) || 'Continuous';
+  return `(if (not (tblsearch "LAYER" ${lispStr(name)})) (entmake (list '(0 . "LAYER") '(100 . "AcDbSymbolTableRecord") '(100 . "AcDbLayerTableRecord") (cons 2 ${lispStr(name)}) '(70 . 0) (cons 62 ${color}) (cons 6 ${lispStr(lt)}))))`;
+}
+
+function suggestPackage(type, el) {
+  const map = {
+    wall: 'at-bim/at-arch 墙体模板（或 create_line/偏移）',
+    column: 'at-bim 柱模板（或 insert_block）',
+    door: 'at-bim 门窗模板或 insert_block',
+    window: 'at-bim 门窗模板或 insert_block',
+    grid: 'at-bim 轴网模板',
+    room: 'at-bim 房间/边界模板',
+    insert: 'insert_block',
+    block: 'insert_block',
+    dimension: 'create_dimension',
+    dim: 'create_dimension',
+    hatch: 'create_hatch',
+  };
+  if (map[type]) return map[type];
+  if (el && safeString(el.ref)) return `library_insert(ref=${safeString(el.ref)})`;
+  return null;
+}
+
+function buildElementSnippet(el, type, layer) {
+  const geometry = asObject(el.geometry);
+  const params = asObject(el.params);
+  const lyr = lispStr(layer);
+  switch (type) {
+    case 'line': {
+      const p1 = pt2(geometry.start) || pt2(geometry.p1) || pt2(asArray(geometry.points)[0]);
+      const p2 = pt2(geometry.end) || pt2(geometry.p2) || pt2(asArray(geometry.points)[1]);
+      if (!p1 || !p2) {
+        return {
+          ok: false,
+          reason: 'line 需要 geometry.start/end 或 geometry.points 两个点 [x,y]',
+          suggested: 'draw_line',
+        };
+      }
+      return {
+        ok: true,
+        dxfType: 'LINE',
+        lisp: `(entmake (list '(0 . "LINE") (cons 8 ${lyr}) (cons 10 ${lispPoint(p1)}) (cons 11 ${lispPoint(p2)})))`,
+        notes: [],
+      };
+    }
+    case 'circle': {
+      const center = pt2(geometry.center) || pt2(geometry.position);
+      const radius = finiteNumber(geometry.radius) ?? finiteNumber(params.radius);
+      if (!center) return { ok: false, reason: 'circle 需要 geometry.center [x,y]', suggested: 'draw_circle' };
+      if (radius === null || radius <= 0) {
+        return { ok: false, reason: 'circle 需要正的 geometry.radius/params.radius', suggested: 'draw_circle' };
+      }
+      return {
+        ok: true,
+        dxfType: 'CIRCLE',
+        lisp: `(entmake (list '(0 . "CIRCLE") (cons 8 ${lyr}) (cons 10 ${lispPoint(center)}) (cons 40 ${fmtNum(radius)})))`,
+        notes: [],
+      };
+    }
+    case 'point': {
+      const pos = pt2(geometry.position) || pt2(geometry.point);
+      if (!pos) return { ok: false, reason: 'point 需要 geometry.position [x,y]', suggested: 'draw_point' };
+      return {
+        ok: true,
+        dxfType: 'POINT',
+        lisp: `(entmake (list '(0 . "POINT") (cons 8 ${lyr}) (cons 10 ${lispPoint(pos)})))`,
+        notes: [],
+      };
+    }
+    case 'lwpolyline':
+    case 'polyline': {
+      const rawPts = asArray(geometry.points);
+      const pts = rawPts.map(pt2);
+      if (pts.length < 2 || pts.some((p) => !p)) {
+        return {
+          ok: false,
+          reason: 'lwpolyline 需要 geometry.points（至少 2 个 [x,y] 点）',
+          suggested: 'draw_lwpolyline',
+        };
+      }
+      const closed = geometry.closed === true || params.closed === true;
+      if (closed && pts.length < 3) {
+        return { ok: false, reason: '闭合多段线至少需要 3 个点', suggested: 'draw_lwpolyline' };
+      }
+      const pairs = pts.map((p) => `(cons 10 '(${fmtNum(p[0])} ${fmtNum(p[1])}))`).join(' ');
+      return {
+        ok: true,
+        dxfType: 'LWPOLYLINE',
+        lisp: `(entmake (list '(0 . "LWPOLYLINE") '(100 . "AcDbEntity") (cons 8 ${lyr}) '(100 . "AcDbPolyline") (cons 90 ${pts.length}) (cons 70 ${closed ? 1 : 0}) ${pairs}))`,
+        notes: [],
+      };
+    }
+    case 'text': {
+      const content = safeString(el.text) || safeString(params.text);
+      const pos = pt2(geometry.position) || pt2(geometry.insert) || pt2(params.position);
+      const height = finiteNumber(params.height) ?? finiteNumber(geometry.height);
+      if (!content) return { ok: false, reason: 'text 需要 el.text 或 params.text', suggested: 'draw_text' };
+      if (!pos) return { ok: false, reason: 'text 需要 geometry.position [x,y]', suggested: 'draw_text' };
+      if (height === null || height <= 0) {
+        return {
+          ok: false,
+          reason: 'text 需要正的 params.height/geometry.height（不依赖当前文字样式默认高度）',
+          suggested: 'draw_text',
+        };
+      }
+      const notes = [];
+      if (geometry.rotation !== undefined || params.rotation !== undefined) {
+        notes.push('rotation 暂不执行（角度单位歧义）');
+      }
+      return {
+        ok: true,
+        dxfType: 'TEXT',
+        lisp: `(entmake (list '(0 . "TEXT") (cons 8 ${lyr}) (cons 10 ${lispPoint(pos)}) (cons 40 ${fmtNum(height)}) (cons 1 ${lispStr(content)})))`,
+        notes,
+      };
+    }
+    default:
+      return {
+        ok: false,
+        reason: `类型 ${type || '(空)'} 不在基础图元执行范围（line/circle/lwpolyline/text/point）`,
+        suggested: suggestPackage(type, el),
+      };
+  }
+}
+
+export function buildApplyPlan(spec) {
+  const validation = validateDesignSpec(spec);
+  const s = isPlainObject(spec) ? spec : {};
+  const layers = [];
+  const elements = [];
+  const unsupported = [];
+
+  for (const layer of asArray(s.layers).filter(isPlainObject)) {
+    const lisp = layerSnippet(layer);
+    if (!lisp) continue;
+    layers.push({ name: safeString(layer.name), action: 'create_if_missing', lisp });
+  }
+
+  asArray(s.elements).filter(isPlainObject).forEach((el, i) => {
+    const id = safeString(el.id) || `${safeString(el.type) || 'element'}-${i + 1}`;
+    const type = safeString(el.type).toLowerCase();
+    const layer = safeString(el.layer) || '0';
+    const built = buildElementSnippet(el, type, layer);
+    if (built.ok) {
+      elements.push({
+        id,
+        type,
+        layer,
+        action: 'create',
+        executor: `entmake:${built.dxfType}`,
+        lisp: built.lisp,
+        notes: built.notes || [],
+      });
+    } else {
+      const item = {
+        id,
+        type,
+        layer,
+        action: 'unsupported',
+        lisp: null,
+        reason: built.reason,
+        suggested: built.suggested || null,
+      };
+      elements.push(item);
+      unsupported.push({
+        id,
+        type,
+        layer,
+        reason: built.reason,
+        suggested: built.suggested || null,
+      });
+    }
+  });
+
+  const checks = asArray(s.checks).filter(isPlainObject).map((ck, i) => ({
+    id: safeString(ck.id) || `check-${i + 1}`,
+    kind: safeString(ck.kind),
+    required: ck.required !== false,
+    params: asObject(ck.params),
+  }));
+
+  const steps = [];
+  let order = 0;
+  for (const layer of layers) {
+    order += 1;
+    steps.push({ order, kind: 'layer', id: `layer:${layer.name}`, action: layer.action, lisp: layer.lisp });
+  }
+  for (const el of elements.filter((e) => e.action === 'create')) {
+    order += 1;
+    steps.push({
+      order,
+      kind: 'element',
+      id: el.id,
+      action: 'create',
+      executor: el.executor,
+      lisp: el.lisp,
+    });
+  }
+  for (const ck of checks) {
+    order += 1;
+    steps.push({
+      order,
+      kind: 'check',
+      id: ck.id,
+      action: `verify:${ck.kind}`,
+      params: ck.params,
+    });
+  }
+
+  const plan = {
+    schema: DESIGN_SPEC_SCHEMA,
+    mode: safeString(s.mode, 'create'),
+    units: safeString(s.units),
+    valid: validation.valid,
+    layers,
+    elements,
+    unsupported,
+    checks,
+    steps,
+  };
+  return { validation, plan };
+}
+
+const APPLY_RESULT_VAR = '@ds:res';
+const APPLY_ERR_VAR = '@ds:e';
+
+function buildApplyProgram(plan) {
+  const lines = ['(progn', '  (vl-load-com)', `  (setq ${APPLY_RESULT_VAR} nil)`];
+  const wrap = (id, body) => {
+    lines.push(
+      `  (setq ${APPLY_RESULT_VAR} (cons `
+      + `(list ${lispStr(id)} `
+      + `(if (vl-catch-all-error-p (setq ${APPLY_ERR_VAR} (vl-catch-all-apply '(lambda () ${body})))) `
+      + `(list "error" (vl-catch-all-error-message ${APPLY_ERR_VAR})) `
+      + `${APPLY_ERR_VAR})) ${APPLY_RESULT_VAR}))`,
+    );
+  };
+  for (const layer of plan.layers) {
+    wrap(`layer:${layer.name}`, `(if (tblsearch "LAYER" ${lispStr(layer.name)}) 1 (if ${layer.lisp} 1 0))`);
+  }
+  for (const el of plan.elements) {
+    if (el.action !== 'create') continue;
+    wrap(`element:${el.id}`, `(if ${el.lisp} 1 0)`);
+  }
+  lines.push(`  (vl-prin1-to-string (reverse ${APPLY_RESULT_VAR})))`);
+  return lines.join('\n');
+}
+
+async function executeApplyPlan(plan) {
+  const code = buildApplyProgram(plan);
+  const security = validateLispCode(code);
+  if (!security.valid) {
+    return {
+      ok: false,
+      stage: 'security',
+      error: { code: 'LISP_BLOCKED', message: security.summary || '生成的 LISP 被安全规则拦截' },
+      results: [],
+    };
+  }
+  try {
+    await ensureCad();
+  } catch (e) {
+    return {
+      ok: false,
+      stage: 'connect',
+      error: { code: e.code || 'CAD_NOT_CONNECTED', message: e.message },
+      results: [],
+    };
+  }
+  try {
+    const raw = await cad.sendCommandWithResult(code);
+    const parsed = parseLispRecursive(raw);
+    if (!Array.isArray(parsed)) {
+      return {
+        ok: false,
+        stage: 'execute',
+        error: {
+          code: 'PARSE_FAILED',
+          message: `CAD 执行结果无法解析: ${safeString(raw).slice(0, 200)}`,
+        },
+        results: [],
+      };
+    }
+    const results = parsed.map((row) => {
+      if (!Array.isArray(row) || row.length < 2) {
+        return { id: '', ok: false, detail: row };
+      }
+      const id = safeString(row[0]);
+      const value = row[1];
+      if (Array.isArray(value) && safeString(value[0]) === 'error') {
+        return { id, ok: false, detail: safeString(value[1]) };
+      }
+      return { id, ok: Number(value) === 1, detail: value };
+    });
+    const failed = results.filter((r) => !r.ok);
+    return { ok: failed.length === 0, stage: 'execute', results, failed_count: failed.length };
+  } catch (e) {
+    log(`designSpecApply execute error: ${e.message}`);
+    return {
+      ok: false,
+      stage: 'execute',
+      error: { code: e.code || 'CAD_EXEC_FAILED', message: e.message },
+      results: [],
+    };
+  }
+}
+
+export async function designSpecApply(params = {}) {
+  const spec = params?.spec;
+  const dryRun = params?.dryRun !== false;
+  const { validation, plan } = buildApplyPlan(spec);
+
+  if (!validation.valid) {
+    return structuredResult({
+      ok: false,
+      dryRun,
+      schema: DESIGN_SPEC_SCHEMA,
+      error: { code: 'INVALID_SPEC', message: 'design spec 校验未通过，未生成执行计划' },
+      errors: validation.errors,
+      warnings: validation.warnings,
+      plan: null,
+      generated: new Date().toISOString(),
+    });
+  }
+
+  const summary = {
+    layer_steps: plan.layers.length,
+    element_steps: plan.elements.filter((e) => e.action === 'create').length,
+    unsupported_elements: plan.unsupported.length,
+    check_steps: plan.checks.length,
+  };
+  const base = {
+    ok: true,
+    dryRun,
+    schema: DESIGN_SPEC_SCHEMA,
+    warnings: validation.warnings,
+    plan,
+    summary,
+    generated: new Date().toISOString(),
+  };
+
+  if (dryRun) {
+    return structuredResult({
+      ...base,
+      note: 'dryRun=true（默认）：仅生成确定性执行计划，不修改图纸；显式传 dryRun=false 才会通过 entmake 执行 line/circle/lwpolyline/text/point',
+    });
+  }
+
+  const executable = plan.elements.filter((e) => e.action === 'create');
+  if (plan.layers.length === 0 && executable.length === 0) {
+    return structuredResult({
+      ...base,
+      ok: false,
+      error: {
+        code: 'NOTHING_TO_APPLY',
+        message: '没有可安全执行的基础图元（全部 unsupported 或元素为空）',
+      },
+      note: '仅 line/circle/lwpolyline/text/point 会通过 entmake 执行；墙/门窗/轴网/房间等专业对象需 at-bim/at-arch/at-library 模板',
+    });
+  }
+
+  const execution = await executeApplyPlan(plan);
+  const complete = execution.ok && plan.unsupported.length === 0;
+  return structuredResult({
+    ...base,
+    ok: complete,
+    partial: execution.ok && plan.unsupported.length > 0,
+    execution,
+    note: complete
+      ? '已按计划执行基础图元；建议再调用 drawing_extract_facts + drawing_verify 验证'
+      : '执行未完全成功或存在 unsupported 元素，请检查 execution.results / plan.unsupported',
+  });
+}

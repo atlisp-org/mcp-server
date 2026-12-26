@@ -24,7 +24,7 @@ const resolvedCache = new Map();
  * 会做一致性检查，新增 handler 时忘了改这里会直接测试失败。 */
 export const HANDLER_MODULE_NAMES = [
   '3d', 'analysis', 'batch', 'batch-transaction', 'bim', 'block', 'cad',
-  'constraint', 'debug', 'dim-hatch', 'draw', 'dwg-kb', 'edit', 'entity',
+  'constraint', 'debug', 'dim-hatch', 'draw', 'drawing-ai', 'dwg-kb', 'edit', 'entity',
   'external', 'file', 'frame', 'function', 'layer', 'library', 'lint', 'meta', 'pattern',
   'package', 'parametric', 'pdf-annotation', 'peer', 'plugin', 'prompt',
   'purge', 'query-print', 'resource', 'review', 'sheetset', 'skill', 'spatial',

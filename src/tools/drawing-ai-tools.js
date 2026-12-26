@@ -1,0 +1,107 @@
+// =============================================================================
+// drawing-ai-tools.js — AI 专业识图/绘图闭环 + 证据驱动审查（P0-A / P0-C）
+//
+// 契约：atlisp.design-spec.v1 / atlisp.drawing-facts.v1（packages/docs/schemas）。
+// 工具分工：
+//   design_spec_validate  纯 JS 校验 Spec（不连 CAD）
+//   design_spec_apply     Spec → 确定性执行计划（默认 dryRun，仅基础图元可 entmake 执行）
+//   drawing_verify        对 facts 做确定性验收 checks（只读）
+//   drawing_diff          两个 facts 的差异对比（纯 JS）
+//   drawing_check_rules   确定性基础规则 + 可选 CAD 内 at-validate（只读）
+// =============================================================================
+
+const SNAPSHOT_OPTION_PROPS = {
+  maxTexts: { type: 'number', description: '最多返回文字明细，默认 300，范围 1-1000（自动提取 facts 时生效）' },
+  maxInserts: { type: 'number', description: '最多返回块参照明细，默认 200，范围 1-1000（自动提取 facts 时生效）' },
+  maxPolygons: { type: 'number', description: '最多返回闭合多段线，默认 100，范围 1-500（自动提取 facts 时生效）' },
+  maxGeometry: { type: 'number', description: '最多返回几何明细，默认 300，范围 1-2000（自动提取 facts 时生效）' },
+  includeFrames: { type: 'boolean', description: '是否附带图框/图签识别，默认 true（自动提取 facts 时生效）' },
+};
+
+export const tools = [
+  {
+    name: 'design_spec_validate',
+    description:
+      '纯 JS 校验 atlisp.design-spec.v1 专业绘图中间规格：必填字段、枚举（mode/sheet.orientation/operations.op）、类型、图层引用、element id 唯一、constraints target 是否存在、checks kind 是否受支持；返回 {valid, errors, warnings}（errors 为阻断项，warnings 为图层引用/未知检查类型提示）。用于调用 design_spec_apply 前检查 cad-designer 产出的 Spec；不连接 CAD、不修改图纸。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        spec: { type: 'object', description: '待校验的 atlisp.design-spec.v1 对象（JSON 对象，不是字符串）' },
+      },
+      required: ['spec'],
+    },
+  },
+  {
+    name: 'design_spec_apply',
+    description:
+      '按 atlisp.design-spec.v1 生成确定性执行计划并可选执行：默认 dryRun=true，只校验 Spec 并输出每个元素/图层的 LISP 片段、执行器、建议包函数与检查步骤，不修改图纸；仅当显式传 dryRun=false 时才通过 entmake 执行安全可确定的基础图元（line/circle/lwpolyline/text/point），墙/门窗/轴网/房间等专业对象返回 unsupported 并建议 at-bim/at-arch/at-library 模板；不会自由生成或执行 LLM 代码，失败返回结构化错误。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        spec: { type: 'object', description: '待执行的 atlisp.design-spec.v1 对象（JSON 对象）' },
+        dryRun: { type: 'boolean', description: '是否只生成计划不执行；默认 true，只有显式 false 才修改图纸' },
+      },
+      required: ['spec'],
+    },
+  },
+  {
+    name: 'drawing_verify',
+    description:
+      '确定性图纸验收（只读，不修改图纸）：按 checks 逐项校验当前图纸或传入的 atlisp.drawing-facts.v1 facts，支持 entity_count（按类型/图层计数与 min/max/count）、layer_present、text_present、element_exists、bbox_inside（相对 container 或图框 bbox）、rule_set（基础规则）；screenshot 视觉检查标记 unsupported。返回每项 pass/fail/evidence 与总体 ok；用于绘图/改图后的自动化验证闭环。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        checks: {
+          type: 'array',
+          description: '检查项数组，每项 {id?, kind, params, required?}；kind 支持 entity_count/layer_present/text_present/element_exists/bbox_inside/rule_set/screenshot',
+          items: { type: 'object', description: '检查项对象 {id?, kind, params?, required?}' },
+        },
+        facts: { type: 'object', description: '可选 atlisp.drawing-facts.v1 对象；省略时自动调用 drawing_extract_facts 读取当前图纸' },
+        ...SNAPSHOT_OPTION_PROPS,
+      },
+      required: ['checks'],
+    },
+  },
+  {
+    name: 'drawing_diff',
+    description:
+      '纯 JS 比较两个 atlisp.drawing-facts.v1 对象，输出 summary/layers/entities/texts/blocks/issues 的 added/removed/changed 统计与示例（样例上限 maxSamples，默认 20）。用于图纸版本对比、改图前后差异核对、基准回归；不连接 CAD、不修改图纸。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        from: { type: 'object', description: '基准/旧版 atlisp.drawing-facts.v1 对象（JSON 对象）' },
+        to: { type: 'object', description: '对比/新版 atlisp.drawing-facts.v1 对象（JSON 对象）' },
+        maxSamples: { type: 'number', description: '每类 added/removed/changed 返回的样例上限，默认 20，范围 1-100' },
+      },
+      required: ['from', 'to'],
+    },
+  },
+  {
+    name: 'drawing_check_rules',
+    description:
+      '确定性规则审查入口（只读）：优先复用传入的 atlisp.drawing-facts.v1，未传则自动调用 drawing_extract_facts 读取当前图；在 JS 内执行基础规则 text-height-min、text-height-max、allowed-layers、lineweight（有数据时）、closed-polygon，并可选调用 CAD 内 at-validate 治理规则（包未加载时结构化降级，不抛异常）。输出 issues[]（rule_id/severity/evidence/source/message）与 summary，用于出图前自检/合规初筛；结果标注自检，不替代专业审查。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        facts: { type: 'object', description: '可选 atlisp.drawing-facts.v1 对象；省略时自动调用 drawing_extract_facts 读取当前图纸' },
+        profile: { type: 'string', description: '专业/规则包标识（如 arch），用于标注与透传 at-validate' },
+        rules: {
+          type: 'array',
+          description: '只执行指定的基础规则 id 列表（如 ["text-height-min","allowed-layers"]）；省略则执行全部内置规则',
+          items: { type: 'string', description: '基础规则 id' },
+        },
+        minTextHeight: { type: 'number', description: '文字高度下限（text-height-min）；mm 单位默认 2.5，其它单位不设则跳过' },
+        maxTextHeight: { type: 'number', description: '文字高度上限（text-height-max）；不设则跳过该规则' },
+        allowedLayers: {
+          type: 'array',
+          description: '允许的图层名清单（allowed-layers 规则）；不设则跳过该规则',
+          items: { type: 'string', description: '允许的图层名' },
+        },
+        minLineweight: { type: 'number', description: '最小线宽（lineweight 规则）；需 facts.entities 含 lineweight 数据' },
+        maxLineweight: { type: 'number', description: '最大线宽（lineweight 规则）；需 facts.entities 含 lineweight 数据' },
+        includeAtValidate: { type: 'boolean', description: '是否调用 CAD 内 at-validate:ai-governance-json（默认 false，包未加载时结构化降级）' },
+        ...SNAPSHOT_OPTION_PROPS,
+      },
+    },
+  },
+];

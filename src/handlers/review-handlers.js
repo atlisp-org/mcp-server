@@ -479,79 +479,312 @@ function finiteNumber(v) {
   return Number.isFinite(n) ? n : null;
 }
 
+function asArray(v) {
+  return Array.isArray(v) ? v : [];
+}
+
+function asObject(v) {
+  return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+}
+
+function safeString(v, fallback = '') {
+  if (typeof v === 'string') return v;
+  if (typeof v === 'number' && Number.isFinite(v)) return String(v);
+  return fallback;
+}
+
+function bboxFrom(v) {
+  const arr = asArray(v);
+  if (arr.length < 4) return [];
+  const nums = arr.slice(0, 4).map((x) => Number(x));
+  return nums.every((x) => Number.isFinite(x)) ? nums : [];
+}
+
+function clampConfidence(v, fallback = 0.5) {
+  const n = finiteNumber(v);
+  if (n === null) return fallback;
+  return Math.min(1, Math.max(0, n));
+}
+
+// ===== 语义对象保守启发式（deterministic heuristics, no VLM） =====
+// 约定：只在证据明确时产出对象；不确定的字段留空（不臆造），每条带 handle/layer/bbox/confidence。
+const ROOM_LAYER_RE = /(^|[-_ ])(room|space|zone|rm|area)([-_ ]|$)|房间|空间/i;
+const DOOR_RE = /door|门|(^|[-_ ])(m|fm|jlm|tlm|pm)\d{2,4}($|[-_ ])/i;
+const WINDOW_RE = /window|窗|(^|[-_ ])(c|tc|bc|lc|gc)\d{2,4}($|[-_ ])/i;
+const WIDTH_KEY_RE = /(width|宽|洞口宽|宽度|^b$|^w$)/i;
+const AXIS_LAYER_RE = /(axis|grid|轴|分格)/i;
+const GRID_LABEL_RE = /^[A-Za-z0-9]{1,4}(?:[/-][A-Za-z0-9]{1,4}){0,2}$/;
+const TITLEBLOCK_FIELD_GROUPS = [
+  { key: 'number', re: /^(图号|图号\/版本|number|drawing[_ ]?no\.?|drawing[_ ]?number|sheet[_ ]?no\.?)$/i },
+  { key: 'title', re: /^(图名|名称|工程名|title|name|drawing[_ ]?name)$/i },
+  { key: 'scale', re: /^(比例|scale)$/i },
+  { key: 'date', re: /^(日期|设计日期|出图日期|date|drawn[_ ]?date|issue[_ ]?date)$/i },
+];
+
+function isRoomLayer(name) {
+  return ROOM_LAYER_RE.test(safeString(name));
+}
+
+/** 纯数值/单位文本（如 "12"、"3.500"、"5000"）不当作房间名，避免把标注当房间名。 */
+function isNumericLabel(text) {
+  const t = safeString(text).trim();
+  if (!t) return true;
+  return /^[\d\s.,:;+\-*/=<>()（）%#]+$/.test(t);
+}
+
+function textInsideBBox(t, bbox) {
+  if (!bbox || bbox.length < 4) return false;
+  const x = finiteNumber(t?.x);
+  const y = finiteNumber(t?.y);
+  if (x === null || y === null) return false;
+  return x >= bbox[0] && x <= bbox[2] && y >= bbox[1] && y <= bbox[3];
+}
+
+function deriveRooms(polygonItems, textItems) {
+  const rooms = [];
+  polygonItems.forEach((p, idx) => {
+    const layer = safeString(p?.layer);
+    if (!isRoomLayer(layer)) return;
+    const bbox = bboxFrom(p?.bbox);
+    const area = finiteNumber(p?.area);
+    if (!bbox.length || area === null || area <= 0) return;
+    const inside = textItems.filter(
+      (t) => textInsideBBox(t, bbox) && !isNumericLabel(t?.text),
+    );
+    const nameText = inside.find((t) => isRoomLayer(t?.layer)) || inside[0];
+    const handle = safeString(p?.handle);
+    const name = nameText
+      ? safeString(nameText.text).trim().slice(0, 120)
+      : (handle ? `ROOM-${handle}` : `ROOM-${idx + 1}`);
+    const confidence = nameText ? (isRoomLayer(nameText.layer) ? 0.9 : 0.7) : 0.5;
+    rooms.push({
+      id: `R${rooms.length + 1}`,
+      name,
+      handle,
+      layer,
+      area,
+      bbox,
+      confidence,
+    });
+  });
+  return rooms;
+}
+
+function classifyInsert(insert) {
+  const name = safeString(insert?.name);
+  const layer = safeString(insert?.layer);
+  const primary = `${name} ${layer}`;
+  if (DOOR_RE.test(primary)) return { kind: 'door', confidence: 0.8 };
+  if (WINDOW_RE.test(primary)) return { kind: 'window', confidence: 0.8 };
+  const attribs = asObject(insert?.attributes);
+  const attribText = Object.entries(attribs)
+    .map(([k, v]) => `${safeString(k)} ${safeString(v)}`)
+    .join(' ');
+  if (DOOR_RE.test(attribText)) return { kind: 'door', confidence: 0.6 };
+  if (WINDOW_RE.test(attribText)) return { kind: 'window', confidence: 0.6 };
+  return null;
+}
+
+function extractWidth(attribs) {
+  for (const [key, value] of Object.entries(asObject(attribs))) {
+    if (!WIDTH_KEY_RE.test(safeString(key))) continue;
+    const cleaned = safeString(value).replace(/[^\d.-]/g, '');
+    if (!cleaned) continue;
+    const n = Number.parseFloat(cleaned);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return null;
+}
+
+function deriveDoorsWindows(insertItems) {
+  const doors = [];
+  const windows = [];
+  for (const ins of insertItems) {
+    const hit = classifyInsert(ins);
+    if (!hit) continue;
+    const layer = safeString(ins?.layer);
+    const handle = safeString(ins?.handle);
+    const type = safeString(ins?.name) || layer || hit.kind;
+    const item = {
+      handle,
+      type,
+      layer,
+      room: null,
+      confidence: hit.confidence,
+    };
+    const width = extractWidth(ins?.attributes);
+    if (width !== null) item.width = width;
+    if (hit.kind === 'door') doors.push(item);
+    else windows.push(item);
+  }
+  return { doors, windows };
+}
+
+function deriveGrids(textItems) {
+  const grids = [];
+  const seen = new Set();
+  for (const t of textItems) {
+    const layer = safeString(t?.layer);
+    if (!AXIS_LAYER_RE.test(layer)) continue;
+    const label = safeString(t?.text).trim();
+    if (!label || !GRID_LABEL_RE.test(label) || seen.has(label)) continue;
+    seen.add(label);
+    const grid = {
+      name: label,
+      handle: safeString(t?.handle),
+      layer,
+      confidence: 0.6,
+    };
+    if (/^\d+$/.test(label)) grid.direction = 'vertical';
+    else if (/^[A-Za-z]+$/.test(label)) grid.direction = 'horizontal';
+    const x = finiteNumber(t?.x);
+    const y = finiteNumber(t?.y);
+    if (grid.direction === 'vertical' && x !== null) grid.coordinate = x;
+    else if (grid.direction === 'horizontal' && y !== null) grid.coordinate = y;
+    grids.push(grid);
+  }
+  return grids;
+}
+
+function deriveIssues(frames, entities) {
+  const issues = [];
+  for (const frame of frames) {
+    const tb = frame.titleblock;
+    if (!tb || typeof tb !== 'object' || Array.isArray(tb)) continue;
+    const entries = Object.entries(tb);
+    const hasValue = (re) => entries.some(([k, v]) => re.test(k) && safeString(v).trim() !== '');
+    const hasCore = TITLEBLOCK_FIELD_GROUPS.some((g) => hasValue(g.re));
+    if (!hasCore) continue;
+    const missing = TITLEBLOCK_FIELD_GROUPS.filter((g) => !hasValue(g.re)).map((g) => g.key);
+    if (!missing.length) continue;
+    issues.push({
+      rule_id: 'TITLEBLOCK-MISSING-FIELD',
+      severity: 'warning',
+      message: `图签缺少字段: ${missing.join(', ')}`,
+      evidence: {
+        frame_handle: frame.handle || '',
+        frame_name: frame.name || '',
+        missing,
+      },
+      source: 'mcp-server:drawing_extract_facts',
+      confidence: 0.7,
+      suggestion: '补齐图签字段或确认图签属性映射',
+      category: 'titleblock',
+    });
+  }
+  const zeroLayer = entities.filter((e) => e.layer === '0' && e.type !== 'INSERT');
+  if (zeroLayer.length > 0) {
+    const types = Array.from(new Set(zeroLayer.map((e) => e.type))).slice(0, 10);
+    issues.push({
+      rule_id: 'LAYER-ZERO-ENTITY',
+      severity: 'info',
+      message: `${zeroLayer.length} 个图元位于图层 0（建议归入专业图层）`,
+      evidence: {
+        count: zeroLayer.length,
+        handles: zeroLayer.map((e) => e.handle).filter(Boolean).slice(0, 20),
+        types,
+      },
+      source: 'mcp-server:drawing_extract_facts',
+      confidence: 0.6,
+      suggestion: '按专业图层归类',
+      category: 'layer',
+    });
+  }
+  return issues;
+}
+
 export function factsFromSnapshot(snapshot = {}) {
-  const s = snapshot || {};
-  const frames = ((s.frames && s.frames.frames) || []).map((f, i) => {
-    const fields = f.fields && typeof f.fields === 'object' ? f.fields : null;
+  const s = asObject(snapshot);
+  const frameItems = asArray(asObject(s.frames).frames);
+  const frames = frameItems.map((raw, i) => {
+    const f = asObject(raw);
+    const fields = f.fields && typeof f.fields === 'object' && !Array.isArray(f.fields) ? f.fields : null;
     const name = (fields && (fields.title || fields.name || fields.number))
       || f.handle || `frame-${i + 1}`;
     return {
-      name: String(name),
-      handle: String(f.handle || ''),
-      layout: f.layout ?? s.currentLayout ?? null,
-      bbox: Array.isArray(f.bbox) ? f.bbox.map((v) => Number(v) || 0) : [],
-      scale: f.scale != null && f.scale !== '' ? String(f.scale) : null,
+      name: safeString(name, `frame-${i + 1}`),
+      handle: safeString(f.handle),
+      layout: f.layout ?? (s.currentLayout ? safeString(s.currentLayout) : null),
+      bbox: bboxFrom(f.bbox),
+      scale: f.scale != null && f.scale !== '' ? safeString(f.scale) : null,
       titleblock: fields,
       confidence: 1.0,
     };
   });
 
-  const layers = ((s.layers && s.layers.names) || []).map((name) => ({ name: String(name) }));
+  const layerNames = asArray(asObject(s.layers).names)
+    .map((name) => safeString(name))
+    .filter(Boolean);
+  const layers = layerNames.map((name) => ({ name, count: 0 }));
+
+  const insertItems = asArray(asObject(s.inserts).items).map(asObject);
+  const textItems = asArray(asObject(s.texts).items).map(asObject);
+  const tableItems = asArray(asObject(s.tables).items).map(asObject);
+  const dimItems = asArray(asObject(s.dimensions).items).map(asObject);
+  const polygonItems = asArray(asObject(s.polygons).items).map(asObject);
+  const geometryItems = asArray(asObject(s.geometry).items).map(asObject);
 
   const entities = [];
-  for (const i of (s.inserts && s.inserts.items) || []) {
+  for (const i of insertItems) {
     entities.push({
       type: 'INSERT',
-      handle: String(i.handle || ''),
-      layer: String(i.layer || ''),
-      block: String(i.name || ''),
-      attribs: i.attributes || {},
+      handle: safeString(i.handle),
+      layer: safeString(i.layer),
+      block: safeString(i.name),
+      attribs: asObject(i.attributes),
     });
   }
-  for (const t of (s.texts && s.texts.items) || []) {
+  for (const t of textItems) {
     entities.push({
-      type: String(t.type || 'TEXT'),
-      handle: String(t.handle || ''),
-      layer: String(t.layer || ''),
-      text: String(t.text || ''),
+      type: safeString(t.type, 'TEXT'),
+      handle: safeString(t.handle),
+      layer: safeString(t.layer),
+      text: safeString(t.text),
     });
   }
-  for (const t of (s.tables && s.tables.items) || []) {
-    entities.push({ type: 'ACAD_TABLE', handle: String(t.handle || ''), layer: String(t.layer || '') });
+  for (const t of tableItems) {
+    entities.push({ type: 'ACAD_TABLE', handle: safeString(t.handle), layer: safeString(t.layer) });
   }
-  for (const d of (s.dimensions && s.dimensions.items) || []) {
-    entities.push({ type: 'DIMENSION', handle: String(d.handle || ''), layer: String(d.layer || '') });
+  for (const d of dimItems) {
+    entities.push({ type: 'DIMENSION', handle: safeString(d.handle), layer: safeString(d.layer) });
   }
-  for (const p of (s.polygons && s.polygons.items) || []) {
+  for (const p of polygonItems) {
     entities.push({
       type: 'LWPOLYLINE',
-      handle: String(p.handle || ''),
-      layer: String(p.layer || ''),
-      bbox: Array.isArray(p.bbox) ? p.bbox.map((v) => Number(v) || 0) : [],
+      handle: safeString(p.handle),
+      layer: safeString(p.layer),
+      bbox: bboxFrom(p.bbox),
     });
   }
-  for (const g of (s.geometry && s.geometry.items) || []) {
+  for (const g of geometryItems) {
     entities.push({
-      type: String(g.type || 'GEOMETRY'),
-      handle: String(g.handle || ''),
-      layer: String(g.layer || ''),
+      type: safeString(g.type, 'GEOMETRY'),
+      handle: safeString(g.handle),
+      layer: safeString(g.layer),
     });
   }
 
-  const byBlock = (s.inserts && s.inserts.byBlock) || {};
+  const layerCounts = {};
+  for (const e of entities) {
+    if (!e.layer) continue;
+    layerCounts[e.layer] = (layerCounts[e.layer] || 0) + 1;
+  }
+  for (const layer of layers) layer.count = layerCounts[layer.name] || 0;
+
+  const byBlock = asObject(asObject(s.inserts).byBlock);
   const counts = {};
   for (const [k, v] of Object.entries(byBlock)) counts[k] = Number(v) || 0;
   if (Object.keys(counts).length === 0) {
-    for (const i of (s.inserts && s.inserts.items) || []) {
-      const k = i.name || '?';
+    for (const i of insertItems) {
+      const k = safeString(i.name) || '?';
       counts[k] = (counts[k] || 0) + 1;
     }
   }
   const attribTags = {};
-  for (const i of (s.inserts && s.inserts.items) || []) {
-    const k = i.name || '?';
+  for (const i of insertItems) {
+    const k = safeString(i.name) || '?';
     attribTags[k] = attribTags[k] || new Set();
-    for (const tag of Object.keys(i.attributes || {})) attribTags[k].add(tag);
+    for (const tag of Object.keys(asObject(i.attributes))) attribTags[k].add(tag);
   }
   const blocks = Object.entries(counts).map(([name, count]) => {
     const tags = Array.from(attribTags[name] || []);
@@ -563,12 +796,12 @@ export function factsFromSnapshot(snapshot = {}) {
     };
   });
 
-  const texts = ((s.texts && s.texts.items) || []).map((t) => {
+  const texts = textItems.map((t) => {
     const row = {
-      handle: String(t.handle || ''),
-      layer: String(t.layer || ''),
-      type: String(t.type || 'TEXT'),
-      content: String(t.text || ''),
+      handle: safeString(t.handle),
+      layer: safeString(t.layer),
+      type: safeString(t.type, 'TEXT'),
+      content: safeString(t.text),
     };
     const x = finiteNumber(t.x);
     const y = finiteNumber(t.y);
@@ -579,48 +812,54 @@ export function factsFromSnapshot(snapshot = {}) {
     return row;
   });
 
-  const tables = ((s.tables && s.tables.items) || []).map((t) => ({
-    handle: String(t.handle || ''),
-    layer: String(t.layer || ''),
-    row_count: Number(t.rows) || 0,
-    col_count: Number(t.cols) || 0,
+  const tables = tableItems.map((t) => ({
+    handle: safeString(t.handle),
+    layer: safeString(t.layer),
+    row_count: Math.max(0, Math.round(Number(t.rows) || 0)),
+    col_count: Math.max(0, Math.round(Number(t.cols) || 0)),
     rows: Array.isArray(t.cells)
-      ? t.cells.map((row) => (Array.isArray(row) ? row.map((v) => String(v ?? '')) : []))
+      ? t.cells.map((row) => (Array.isArray(row) ? row.map((v) => safeString(v)) : []))
       : [],
     source: 'ACAD_TABLE',
   }));
 
-  const dimensions = ((s.dimensions && s.dimensions.items) || []).map((d) => ({
-    handle: String(d.handle || ''),
-    layer: String(d.layer || ''),
+  const dimensions = dimItems.map((d) => ({
+    handle: safeString(d.handle),
+    layer: safeString(d.layer),
     type: 'DIMENSION',
-    text: d.text != null && d.text !== '' ? String(d.text) : null,
+    text: d.text != null && d.text !== '' ? safeString(d.text) : null,
     measured: finiteNumber(d.measurement),
   }));
 
+  // 语义对象（rooms/doors/windows/grids）与带证据问题（issues）：保守启发式
+  const rooms = deriveRooms(polygonItems, textItems);
+  const { doors, windows } = deriveDoorsWindows(insertItems);
+  const grids = deriveGrids(textItems);
+  const issues = deriveIssues(frames, entities);
+
   const summary = {
-    entity_count: Number(s.entityCount) || 0,
-    layer_count: Number(s.layers && s.layers.count) || layers.length,
+    entity_count: Math.max(0, Math.round(Number(s.entityCount) || 0)),
+    layer_count: Math.max(0, Math.round(Number(asObject(s.layers).count) || 0)) || layers.length,
     block_count: blocks.length,
-    frame_count: Number(s.frames && s.frames.count) || frames.length,
-    text_count: Number(s.texts && s.texts.total) || texts.length,
-    dimension_count: Number(s.dimensions && s.dimensions.total) || dimensions.length,
-    table_count: Number(s.tables && s.tables.total) || tables.length,
-    room_count: 0,
-    door_count: 0,
-    window_count: 0,
-    issue_count: 0,
+    frame_count: Math.max(0, Math.round(Number(asObject(s.frames).count) || 0)) || frames.length,
+    text_count: Math.max(0, Math.round(Number(asObject(s.texts).total) || 0)) || texts.length,
+    dimension_count: Math.max(0, Math.round(Number(asObject(s.dimensions).total) || 0)) || dimensions.length,
+    table_count: Math.max(0, Math.round(Number(asObject(s.tables).total) || 0)) || tables.length,
+    room_count: rooms.length,
+    door_count: doors.length,
+    window_count: windows.length,
+    issue_count: issues.length,
   };
 
   return {
     schema: 'atlisp.drawing-facts.v1',
     generated: new Date().toISOString(),
     source: {
-      drawing: String(s.dwgName || ''),
-      path: s.dwgPath ? String(s.dwgPath) : null,
+      drawing: safeString(s.dwgName),
+      path: s.dwgPath ? safeString(s.dwgPath) : null,
       units: insunitsName(s.insunits),
       scale: null,
-      cad_platform: s.platform ? String(s.platform) : null,
+      cad_platform: s.platform ? safeString(s.platform) : null,
       cad_version: null,
       extractor: 'mcp-server:drawing_audit_snapshot',
       extractor_version: 'mcp-server',
@@ -634,33 +873,331 @@ export function factsFromSnapshot(snapshot = {}) {
     texts,
     tables,
     dimensions,
-    rooms: [],
-    doors: [],
-    windows: [],
-    grids: [],
-    issues: [],
+    rooms,
+    doors,
+    windows,
+    grids,
+    issues,
     provenance: {
       pipeline: 'mcp:drawing_audit_snapshot->atlisp.drawing-facts.v1',
       vision_used: false,
       model: '',
       extractor_version: 'mcp-server',
-      note: '确定性实体事实；语义对象/视觉线索/规则问题由下游分析补充；自检不替代专业审查',
+      note: '确定性实体事实 + 保守启发式语义推导（rooms/doors/windows/grids/issues）；无法确定时留空，不臆造；自检不替代专业审查',
+      heuristics: [
+        'rooms: 图层含 room/space/zone/area/房间/空间 的闭合多段线；名称取 bbox 内非数值文字，无则用 handle 派生',
+        'doors/windows: 块名/图层（及属性文本）匹配 door/门/M#### 或 window/窗/C####；宽度取属性 width/宽',
+        'grids: 轴网图层（axis/grid/轴）上的短编号文字；数字→vertical，字母→horizontal',
+        'issues: 图签缺字段（TITLEBLOCK-MISSING-FIELD）、图层 0 上的非块图元（LAYER-ZERO-ENTITY）',
+        'layers[].count 来自抽样实体明细，超过快照上限时可能小于真实值',
+      ],
+      disclaimer: '自检结果，不替代专业审查',
     },
   };
+}
+
+// ===== atlisp.drawing-facts.v1 轻量 schema 自检（不引入 ajv，只覆盖本契约实际用到的子集） =====
+const FACT_SEVERITY_ENUM = new Set(['info', 'warning', 'error', 'critical']);
+const FACT_REQUIRED_ARRAYS = ['frames', 'layers', 'entities', 'texts', 'dimensions', 'tables'];
+const FACT_OPTIONAL_ARRAYS = ['blocks', 'rooms', 'doors', 'windows', 'grids', 'issues'];
+const FACT_SUMMARY_COUNT_KEYS = [
+  ['room_count', 'rooms'],
+  ['door_count', 'doors'],
+  ['window_count', 'windows'],
+  ['issue_count', 'issues'],
+];
+
+function isPlainObject(v) {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function checkFactConfidence(errors, path, item) {
+  if (!item || item.confidence === undefined || item.confidence === null) return;
+  if (typeof item.confidence !== 'number' || !Number.isFinite(item.confidence)
+    || item.confidence < 0 || item.confidence > 1) {
+    errors.push({ path: `${path}.confidence`, message: 'confidence 必须是 0~1 的数字' });
+  }
+}
+
+function checkFactBbox(errors, path, item) {
+  if (!item || item.bbox === undefined) return;
+  if (!Array.isArray(item.bbox)
+    || item.bbox.some((v) => typeof v !== 'number' || !Number.isFinite(v))) {
+    errors.push({ path: `${path}.bbox`, message: 'bbox 必须是数字数组' });
+  }
+}
+
+/**
+ * 校验 atlisp.drawing-facts.v1 契约（必填字段/类型/枚举/计数一致）。
+ * 返回 { valid, errors: [{path, message}] }；供 handler 入口自检与单测使用。
+ */
+export function validateDrawingFacts(facts) {
+  const errors = [];
+  if (!isPlainObject(facts)) {
+    return { valid: false, errors: [{ path: '$', message: 'facts 必须是对象' }] };
+  }
+  if (facts.schema !== 'atlisp.drawing-facts.v1') {
+    errors.push({ path: 'schema', message: '必须是 atlisp.drawing-facts.v1' });
+  }
+  if (typeof facts.generated !== 'string') {
+    errors.push({ path: 'generated', message: '必须是字符串' });
+  }
+  if (!isPlainObject(facts.source)) {
+    errors.push({ path: 'source', message: '缺少 source 对象' });
+  } else {
+    if (typeof facts.source.drawing !== 'string') errors.push({ path: 'source.drawing', message: '必须是字符串' });
+    if (typeof facts.source.units !== 'string') errors.push({ path: 'source.units', message: '必须是字符串' });
+    if (facts.source.path != null && typeof facts.source.path !== 'string') {
+      errors.push({ path: 'source.path', message: '必须是字符串或 null' });
+    }
+    if (facts.source.scale != null && typeof facts.source.scale !== 'string') {
+      errors.push({ path: 'source.scale', message: '必须是字符串或 null' });
+    }
+  }
+
+  for (const key of FACT_REQUIRED_ARRAYS) {
+    if (!Array.isArray(facts[key])) {
+      errors.push({ path: key, message: '必须是数组（schema required）' });
+    }
+  }
+  for (const key of FACT_OPTIONAL_ARRAYS) {
+    if (facts[key] !== undefined && !Array.isArray(facts[key])) {
+      errors.push({ path: key, message: '必须是数组' });
+    }
+  }
+
+  if (Array.isArray(facts.frames)) {
+    facts.frames.forEach((f, i) => {
+      const p = `frames[${i}]`;
+      if (!isPlainObject(f)) { errors.push({ path: p, message: '必须是对象' }); return; }
+      if (typeof f.name !== 'string') errors.push({ path: `${p}.name`, message: '缺少必填字段 name' });
+      if (f.handle !== undefined && typeof f.handle !== 'string') errors.push({ path: `${p}.handle`, message: '必须是字符串' });
+      checkFactBbox(errors, p, f);
+      checkFactConfidence(errors, p, f);
+    });
+  }
+  if (Array.isArray(facts.layers)) {
+    facts.layers.forEach((l, i) => {
+      const p = `layers[${i}]`;
+      if (!isPlainObject(l)) { errors.push({ path: p, message: '必须是对象' }); return; }
+      if (typeof l.name !== 'string') errors.push({ path: `${p}.name`, message: '缺少必填字段 name' });
+      if (l.count !== undefined && (!Number.isInteger(l.count) || l.count < 0)) {
+        errors.push({ path: `${p}.count`, message: 'count 必须是非负整数' });
+      }
+      if (l.frozen !== undefined && typeof l.frozen !== 'boolean') errors.push({ path: `${p}.frozen`, message: '必须是布尔值' });
+      if (l.off !== undefined && typeof l.off !== 'boolean') errors.push({ path: `${p}.off`, message: '必须是布尔值' });
+    });
+  }
+  if (Array.isArray(facts.entities)) {
+    facts.entities.forEach((e, i) => {
+      const p = `entities[${i}]`;
+      if (!isPlainObject(e)) { errors.push({ path: p, message: '必须是对象' }); return; }
+      if (typeof e.type !== 'string') errors.push({ path: `${p}.type`, message: '缺少必填字段 type' });
+      if (e.handle !== undefined && typeof e.handle !== 'string') errors.push({ path: `${p}.handle`, message: '必须是字符串' });
+      if (e.layer !== undefined && typeof e.layer !== 'string') errors.push({ path: `${p}.layer`, message: '必须是字符串' });
+      if (e.attribs !== undefined && !isPlainObject(e.attribs)) errors.push({ path: `${p}.attribs`, message: '必须是对象' });
+      checkFactBbox(errors, p, e);
+    });
+  }
+  if (Array.isArray(facts.blocks)) {
+    facts.blocks.forEach((b, i) => {
+      const p = `blocks[${i}]`;
+      if (!isPlainObject(b)) { errors.push({ path: p, message: '必须是对象' }); return; }
+      if (typeof b.name !== 'string') errors.push({ path: `${p}.name`, message: '缺少必填字段 name' });
+      if (!Number.isInteger(b.count) || b.count < 0) {
+        errors.push({ path: `${p}.count`, message: '缺少必填字段 count（非负整数）' });
+      }
+      if (b.has_attributes !== undefined && typeof b.has_attributes !== 'boolean') {
+        errors.push({ path: `${p}.has_attributes`, message: '必须是布尔值' });
+      }
+    });
+  }
+  if (Array.isArray(facts.texts)) {
+    facts.texts.forEach((t, i) => {
+      const p = `texts[${i}]`;
+      if (!isPlainObject(t)) { errors.push({ path: p, message: '必须是对象' }); return; }
+      if (typeof t.content !== 'string') errors.push({ path: `${p}.content`, message: '缺少必填字段 content' });
+      for (const k of ['x', 'y', 'height']) {
+        if (t[k] !== undefined && (typeof t[k] !== 'number' || !Number.isFinite(t[k]))) {
+          errors.push({ path: `${p}.${k}`, message: '必须是数字' });
+        }
+      }
+    });
+  }
+  if (Array.isArray(facts.tables)) {
+    facts.tables.forEach((t, i) => {
+      const p = `tables[${i}]`;
+      if (!isPlainObject(t)) { errors.push({ path: p, message: '必须是对象' }); return; }
+      for (const k of ['row_count', 'col_count']) {
+        if (!Number.isInteger(t[k]) || t[k] < 0) {
+          errors.push({ path: `${p}.${k}`, message: `缺少必填字段 ${k}（非负整数）` });
+        }
+      }
+      if (t.rows !== undefined && !Array.isArray(t.rows)) errors.push({ path: `${p}.rows`, message: '必须是数组' });
+    });
+  }
+  if (Array.isArray(facts.dimensions)) {
+    facts.dimensions.forEach((d, i) => {
+      const p = `dimensions[${i}]`;
+      if (!isPlainObject(d)) { errors.push({ path: p, message: '必须是对象' }); return; }
+      if (typeof d.type !== 'string') errors.push({ path: `${p}.type`, message: '缺少必填字段 type' });
+      if (d.measured !== undefined && d.measured !== null && typeof d.measured !== 'number') {
+        errors.push({ path: `${p}.measured`, message: '必须是数字或 null' });
+      }
+    });
+  }
+  if (Array.isArray(facts.rooms)) {
+    facts.rooms.forEach((r, i) => {
+      const p = `rooms[${i}]`;
+      if (!isPlainObject(r)) { errors.push({ path: p, message: '必须是对象' }); return; }
+      if (typeof r.name !== 'string') errors.push({ path: `${p}.name`, message: '缺少必填字段 name' });
+      if (r.area !== undefined && (typeof r.area !== 'number' || !Number.isFinite(r.area))) {
+        errors.push({ path: `${p}.area`, message: 'area 必须是数字' });
+      }
+      checkFactBbox(errors, p, r);
+      checkFactConfidence(errors, p, r);
+    });
+  }
+  for (const key of ['doors', 'windows']) {
+    if (!Array.isArray(facts[key])) continue;
+    facts[key].forEach((d, i) => {
+      const p = `${key}[${i}]`;
+      if (!isPlainObject(d)) { errors.push({ path: p, message: '必须是对象' }); return; }
+      if (typeof d.type !== 'string') errors.push({ path: `${p}.type`, message: '缺少必填字段 type' });
+      if (d.width !== undefined && (typeof d.width !== 'number' || !Number.isFinite(d.width))) {
+        errors.push({ path: `${p}.width`, message: 'width 必须是数字' });
+      }
+      checkFactBbox(errors, p, d);
+      checkFactConfidence(errors, p, d);
+    });
+  }
+  if (Array.isArray(facts.grids)) {
+    facts.grids.forEach((g, i) => {
+      const p = `grids[${i}]`;
+      if (!isPlainObject(g)) { errors.push({ path: p, message: '必须是对象' }); return; }
+      if (typeof g.name !== 'string') errors.push({ path: `${p}.name`, message: '缺少必填字段 name' });
+      if (g.direction !== undefined && typeof g.direction !== 'string') errors.push({ path: `${p}.direction`, message: '必须是字符串' });
+      if (g.coordinate !== undefined && (typeof g.coordinate !== 'number' || !Number.isFinite(g.coordinate))) {
+        errors.push({ path: `${p}.coordinate`, message: '必须是数字' });
+      }
+    });
+  }
+  if (Array.isArray(facts.issues)) {
+    facts.issues.forEach((it, i) => {
+      const p = `issues[${i}]`;
+      if (!isPlainObject(it)) { errors.push({ path: p, message: '必须是对象' }); return; }
+      if (typeof it.rule_id !== 'string' || it.rule_id === '') errors.push({ path: `${p}.rule_id`, message: '缺少必填字段 rule_id' });
+      if (!FACT_SEVERITY_ENUM.has(it.severity)) {
+        errors.push({ path: `${p}.severity`, message: 'severity 必须是 info|warning|error|critical' });
+      }
+      if (typeof it.message !== 'string') errors.push({ path: `${p}.message`, message: '缺少必填字段 message' });
+      if (it.evidence !== undefined && !isPlainObject(it.evidence)) errors.push({ path: `${p}.evidence`, message: '必须是对象' });
+      checkFactConfidence(errors, p, it);
+    });
+  }
+
+  if (!isPlainObject(facts.summary)) {
+    errors.push({ path: 'summary', message: '缺少 summary 对象' });
+  } else {
+    for (const k of [
+      'entity_count', 'layer_count', 'block_count', 'frame_count',
+      'text_count', 'dimension_count', 'table_count',
+    ]) {
+      if (!Number.isInteger(facts.summary[k]) || facts.summary[k] < 0) {
+        errors.push({ path: `summary.${k}`, message: '缺少必填字段（非负整数）' });
+      }
+    }
+    for (const [countKey, arrayKey] of FACT_SUMMARY_COUNT_KEYS) {
+      const count = facts.summary[countKey];
+      if (!Number.isInteger(count) || count < 0) {
+        errors.push({ path: `summary.${countKey}`, message: '必须是非负整数' });
+      } else if (Array.isArray(facts[arrayKey]) && count !== facts[arrayKey].length) {
+        errors.push({
+          path: `summary.${countKey}`,
+          message: `与 ${arrayKey}.length (${facts[arrayKey].length}) 不一致`,
+        });
+      }
+    }
+  }
+  return { valid: errors.length === 0, errors };
+}
+
+/** 修正可安全修正的问题（补数组/同步计数/钳制 confidence/枚举），保证输出契约合规。 */
+export function normalizeDrawingFacts(facts) {
+  const f = isPlainObject(facts) ? facts : {};
+  for (const key of [...FACT_REQUIRED_ARRAYS, ...FACT_OPTIONAL_ARRAYS]) {
+    if (!Array.isArray(f[key])) f[key] = [];
+  }
+  f.issues = f.issues.map((it) => {
+    const issue = isPlainObject(it) ? { ...it } : {};
+    if (!FACT_SEVERITY_ENUM.has(issue.severity)) issue.severity = 'warning';
+    if (typeof issue.rule_id !== 'string' || issue.rule_id === '') issue.rule_id = String(issue.rule_id ?? 'UNKNOWN');
+    if (typeof issue.message !== 'string') issue.message = String(issue.message ?? '');
+    if (issue.confidence != null) issue.confidence = clampConfidence(issue.confidence, 0.5);
+    if (issue.evidence !== undefined && !isPlainObject(issue.evidence)) issue.evidence = {};
+    return issue;
+  });
+  for (const key of ['frames', 'rooms', 'doors', 'windows', 'grids']) {
+    f[key] = f[key].map((item) => {
+      if (!isPlainObject(item)) return item;
+      const out = { ...item };
+      if (out.confidence != null) out.confidence = clampConfidence(out.confidence, 0.5);
+      if (out.bbox != null) out.bbox = bboxFrom(out.bbox);
+      return out;
+    });
+  }
+  const summary = isPlainObject(f.summary) ? { ...f.summary } : {};
+  const defaults = {
+    entity_count: 0,
+    layer_count: f.layers.length,
+    block_count: f.blocks.length,
+    frame_count: f.frames.length,
+    text_count: f.texts.length,
+    dimension_count: f.dimensions.length,
+    table_count: f.tables.length,
+  };
+  for (const [k, fallback] of Object.entries(defaults)) {
+    const n = Math.round(Number(summary[k]));
+    summary[k] = Number.isFinite(n) && n >= 0 ? n : fallback;
+  }
+  for (const [countKey, arrayKey] of FACT_SUMMARY_COUNT_KEYS) {
+    summary[countKey] = f[arrayKey].length;
+  }
+  f.summary = summary;
+  return f;
 }
 
 export async function drawingExtractFacts(params = {}) {
   const snap = await drawingAuditSnapshot(params);
   if (snap && snap.isError) return snap;
   const snapshot = snap && snap.structuredContent;
-  if (!snapshot || snapshot.connected === false) {
+  if (!snapshot || typeof snapshot !== 'object' || snapshot.connected === false) {
     return {
-      content: [{ type: 'text', text: '提取图纸事实失败：CAD 未连接' }],
+      content: [{ type: 'text', text: '提取图纸事实失败：CAD 未连接或快照为空' }],
       isError: true,
     };
   }
   try {
-    const facts = factsFromSnapshot(snapshot);
+    const facts = normalizeDrawingFacts(factsFromSnapshot(snapshot));
+    const check = validateDrawingFacts(facts);
+    facts.provenance = {
+      ...asObject(facts.provenance),
+      schema_check: {
+        schema: 'atlisp.drawing-facts.v1',
+        valid: check.valid,
+        error_count: check.errors.length,
+        checked_at: new Date().toISOString(),
+      },
+    };
+    if (!check.valid) {
+      const detail = check.errors.slice(0, 10).map((e) => `${e.path}: ${e.message}`).join('; ');
+      log(`drawingExtractFacts schema self-check failed: ${detail}`);
+      return {
+        content: [{ type: 'text', text: `提取图纸事实失败：schema 自检未通过 (${detail})` }],
+        structuredContent: { valid: false, errors: check.errors },
+        isError: true,
+      };
+    }
     return {
       content: [{ type: 'text', text: JSON.stringify(facts, null, 2) }],
       structuredContent: facts,
