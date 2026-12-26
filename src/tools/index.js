@@ -82,7 +82,7 @@ const READ_ONLY_TOOLS = new Set([
   'audit_log_query', 'audit_log_stats',
   'cad_pool_list', 'cad_pool_stats', 'cad_pool_health',
   'get_3d_solid_info',
-  'library_search', 'library_categories', 'library_info', 'pattern_search',
+  'library_search', 'library_categories', 'library_info', 'library_audit', 'pattern_search',
   'watch_list', 'webhook_list', 'webhook_log',
   'lisp_repl_list', 'lisp_repl_history',
   'agent_list_context', 'agent_get_context',
@@ -106,6 +106,8 @@ const READ_ONLY_TOOLS = new Set([
   'list_frames',
   // 重复实体查询 / 施工图深度审查快照：只读扫描，不改图
   'cad_duplicates', 'drawing_audit_snapshot',
+  // IFC 文件质量审查 / BIM 碰撞粗检：只读
+  'bim_ifc_audit', 'bim_clash',
   // 图纸知识库（atlisp-dwg-kb）：HTTP 只读查询，不碰 CAD
   'dwg_kb_health', 'dwg_kb_stats', 'dwg_kb_search', 'dwg_kb_query',
   'dwg_kb_list_drawings', 'dwg_kb_projects', 'dwg_kb_layers', 'dwg_kb_blocks',
@@ -347,15 +349,15 @@ export const toolsByName = new Map(tools.map(t => [t.name, t]));
 import config from '../config.js';
 
 // ===================== Token 成本治理：工具暴露档位 =====================
-// 402 个工具 schema 全量下发约 419KB（≈100k tokens），对多数任务是纯 token 浪费。
+// 410 个工具 schema 全量下发约 425KB（≈102k tokens），对多数任务是纯 token 浪费。
 // 默认 standard：兼顾常用编辑能力与 token 成本；full 需要显式开启。
 // 档位按 addAnnotations() 写入的 annotations.category 划分（映射见 getToolCategory）：
 //
 // | 档位       | 工具数(约) | 包含 category                                                                  |
 // |------------|-----------|---------------------------------------------------------------------------------|
 // | minimal    | 121       | 系统、选择与属性、图层、绘图与3D、空间查询、包与函数、元工具                       |
-// | standard   | 281       | minimal + 修改、编辑、块、标注与填充、文字、打印、文件、视口、坐标系与布局、样式、扩展数据、图纸知识库、规范标准 |
-// | full       | 402       | 全部（需要显式 --tool-profile full）                                            |
+// | standard   | 298       | minimal + 修改、编辑、块、标注与填充、文字、打印、文件、视口、坐标系与布局、样式、扩展数据、图纸知识库、规范标准、BIM |
+// | full       | 410       | 全部（需要显式 --tool-profile full）                                            |
 //
 // 只影响 tools/list 等发现接口（getVisibleTools）；被过滤的工具仍可通过 search_tools /
 // list_tools_by_category 检索并直接调用（工具调用校验走完整 toolsByName）。
@@ -366,7 +368,7 @@ export const PROFILE_CATEGORIES = {
   standard: new Set([
     '系统', '选择与属性', '图层', '绘图与3D', '空间查询', '包与函数', '元工具', '任务',
     '修改', '编辑', '块', '标注与填充', '文字', '打印', '文件',
-    '视口', '坐标系与布局', '样式', '扩展数据', '图纸知识库', '规范标准',
+    '视口', '坐标系与布局', '样式', '扩展数据', '图纸知识库', '规范标准', 'BIM',
   ]),
   full: null, // null = 不按 category 过滤
 };

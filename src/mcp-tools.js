@@ -170,6 +170,7 @@ export const TOOL_HANDLERS = {
     library_insert:       lazy('library_insert', (a) => a || {}),
     library_categories:   lazy('library_categories', (a) => a || {}),
     library_info:         lazy('library_info', (a) => a || {}),
+    library_audit:        lazy('library_audit', (a) => a || {}),
 
     // === 填充图案（pattern-handlers.js）===
     pattern_search:       lazy('pattern_search', (a) => a || {}),
@@ -356,6 +357,13 @@ export const TOOL_HANDLERS = {
     bim_add_level:         lazy('bim_add_level', (a) => [a?.id, a?.name, a?.elevation, a?.height]),
     bim_recognize:         lazy('bim_recognize', (a) => [a?.level, a?.height]),
     bim_set_pset:          lazy('bim_set_pset', (a) => [a?.handle, a?.key, a?.value]),
+    bim_floor:             lazy('bim_floor', (a) => [a?.level, a?.thickness, a?.mode]),
+    bim_level_copy:        lazy('bim_level_copy', (a) => [a?.from, a?.to, a?.dz]),
+    bim_clash:             lazy('bim_clash', (a) => [a?.level]),
+    bim_align_levels:      lazy('bim_align_levels', (a) => [a?.level]),
+    bim_schedule_csv:      lazy('bim_schedule_csv', (a) => [a?.path]),
+    bim_set_wall_layers:   lazy('bim_set_wall_layers', (a) => [a?.spec]),
+    bim_ifc_audit:         lazy('bim_ifc_audit', (a) => ({ ifcPath: a?.ifcPath, mapPath: a?.mapPath, schemaValidate: a?.schemaValidate, expressRules: a?.expressRules })),
 
     // === Styles ===
     create_dimension_style:lazy('create_dimension_style', (a) => [a?.name, a?.color, a?.arrow, a?.textStyle]),

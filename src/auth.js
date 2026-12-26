@@ -43,6 +43,7 @@ const TOOL_PERMISSIONS = {
   'library_search': 'read',
   'library_categories': 'read',
   'library_info': 'read',
+  'library_audit': 'read',
   'pattern_search': 'read',
   'skill_search': 'read',
   'skill_list_installed': 'read',

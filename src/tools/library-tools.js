@@ -16,20 +16,28 @@ export const tools = [
   {
     name: 'library_search',
     description:
-      '搜索 @lisp 在线图库（24699 个专业符号：建筑/结构/给排水/暖通/电气/室内/园林/绿化/机械/图框/图例）。支持中文名称、拼音、拼音首字母（如 "dsm" → 单扇门）、规格（"M6x40"）、标准号（"GB5782"）。索引自动从 atlisp.cn 下载并缓存，**不需要本机有图库副本**。当用户要"放个门/窗/家具/苗木/阀门/标准件/图框"或问"图库里有没有…"时调用。只读，不修改图纸。',
+      '搜索 @lisp 在线图库（24699 个专业符号：建筑/结构/给排水/暖通/电气/室内/园林/绿化/机械/图框/图例）。支持中文名称、拼音、拼音首字母（如 "dsm" → 单扇门）、规格（"M6x40"）、标准号（"GB5782"），并做语义同义词扩展（如 "大门" → 入口/门楼/岗亭），可用 tag/disc/has_png/no_dup 多条件筛选。索引自动从 atlisp.cn 下载并缓存，**不需要本机有图库副本**。当用户要"放个门/窗/家具/苗木/阀门/标准件/图框"或问"图库里有没有…"时调用。只读，不修改图纸。',
     inputSchema: {
       type: 'object',
       properties: {
-        query: { type: 'string', description: '关键字：中文名/拼音/拼音首字母/规格。例："平开门"、"dsm"、"M6x40"、"银杏"' },
-        category: { type: 'string', description: '限定专业或子目录，如 "室内"、"电气/元件库"、"图框库"。可选。' },
+        query: { type: 'string', description: '关键字：中文名/拼音/拼音首字母/规格/标签。例："平开门"、"dsm"、"M6x40"、"银杏"。只筛选时可留空。' },
+        category: { type: 'string', description: '限定专业或子目录（按 id 前缀），如 "室内"、"电气/元件库"、"图框库"。可选。' },
+        disc: { type: 'string', description: '按专业精确筛选（如 "园林"、"电气"）。可选。' },
+        tag: { type: 'string', description: '按标签/关键字筛选（来自增强索引，如 "标准节点"、"室外"）。可选。' },
+        has_png: { type: 'boolean', description: '只返回有预览图的符号。可选。' },
+        no_dup: { type: 'boolean', description: '排除疑似重复图块（dup=true）。可选。' },
+        semantic: { type: 'boolean', description: '是否启用同义词扩展，默认 true。' },
+        sort: { type: 'string', enum: ['relevance', 'name'], description: '排序：relevance（默认，相关度）或 name（名称）。' },
         limit: { type: 'number', description: '返回条数，默认 20，最大 100' },
       },
-      required: ['query'],
+      required: [],
     },
     outputSchema: {
       type: 'object',
       properties: {
         count: { type: 'number', description: '命中总数（可能大于返回条数）' },
+        expandedTerms: { type: 'array', items: { type: 'string' }, description: '实际使用的检索词（含同义词扩展）' },
+        filters: { type: 'object', description: '已应用的筛选条件（如有）' },
         items: {
           type: 'array',
           description: '符号列表',
@@ -43,11 +51,31 @@ export const tools = [
               size: { type: 'array', items: { type: 'number' }, description: '包围盒尺寸 [宽,高]（符号单位）' },
               units: { type: 'number', description: '$INSUNITS（0=未定义）' },
               png: { type: 'string', description: '缩略图 URL，可用视觉核对' },
+              tags: { type: 'array', items: { type: 'string' }, description: '标签（增强索引，如有）' },
             },
           },
         },
       },
       required: ['count', 'items'],
+    },
+  },
+  {
+    name: 'library_audit',
+    description:
+      '审查当前图纸的图块合规性（CAD 端 ATLIB-CHECK）：扫描图纸里的块参照，对照在线图库与标准节点库，区分 standard-candidate（标准节点候选，须专业复核）/ 图库符号 / 未入库，并给未入库图块附上图库搜索建议。只读，不修改图纸。当用户问"这个图的块合规吗/有没有非标块/块规范审查"时调用。',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        total: { type: 'number', description: '块参照总数' },
+        unique: { type: 'number', description: '唯一块名数' },
+        standard: { type: 'number', description: '标准节点候选的块参照数' },
+        unknown: { type: 'number', description: '未入库的块参照数' },
+        items: { type: 'array', description: '按块名的审查条目（name/count/status/id/std_node/suggestions）' },
+      },
     },
   },
   {

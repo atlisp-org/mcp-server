@@ -227,8 +227,8 @@ function scoreOf(item, q) {
   return 0;
 }
 
-function slim(item) {
-  return {
+function slim(item, tags) {
+  const out = {
     id: item.id,
     name: item.name,
     category: item.disc,
@@ -237,6 +237,101 @@ function slim(item) {
     units: item.units || 0,
     png: pngUrl(item.id),
   };
+  if (Array.isArray(tags) && tags.length) out.tags = tags;
+  return out;
+}
+
+/* ── 可选增强索引：同义词/场景（library-semantic.json）与标签/视觉指纹
+ * （library-enrich.json）。文件在服务端 /dw/library/index/ 下，行顺序与
+ * library-web.json 的 items 一一对应。拿不到时静默降级：语义搜索退回普通
+ * 子串匹配，筛选仍可用。 */
+function optionalJsonFile(name) {
+  const root = libraryRoot();
+  const local = path.join(root, 'index', name);
+  if (fs.existsSync(local)) return local;
+  const cached = path.join(cacheDir(), name);
+  if (fs.existsSync(cached)) return cached;
+  return null;
+}
+
+async function ensureOptionalJson(name) {
+  const file = optionalJsonFile(name);
+  if (file) {
+    try {
+      return readJson(file);
+    } catch (e) {
+      logError(`library optional index read failed (${file}): ${e.message}`);
+    }
+  }
+  try {
+    const url = `${libraryBase()}/dw/library/index/${name}`;
+    const res = await fetch(url, {
+      headers: { 'User-Agent': 'Mozilla/5.0 atlisp-mcp' },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) return null;
+    const text = await res.text();
+    const dir = cacheDir();
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, name), text);
+    return JSON.parse(text);
+  } catch (e) {
+    logError(`library optional index fetch failed (${name}): ${e.message}`);
+    return null;
+  }
+}
+
+let _semantic = null;
+let _semanticLoaded = false;
+
+async function ensureSemantic() {
+  if (_semanticLoaded) return _semantic;
+  _semanticLoaded = true;
+  const raw = await ensureOptionalJson('library-semantic.json');
+  _semantic = raw && raw.synonyms && typeof raw.synonyms === 'object' ? raw : null;
+  return _semantic;
+}
+
+let _enrich = null;
+let _enrichLoaded = false;
+
+async function ensureEnrich() {
+  if (_enrichLoaded) return _enrich;
+  _enrichLoaded = true;
+  const raw = await ensureOptionalJson('library-enrich.json');
+  if (raw && Array.isArray(raw.rows)) {
+    _enrich = {
+      rows: raw.rows,
+      tags: raw.rows.map((r) => String((r && r[1]) || '').split('|').filter(Boolean)),
+      dhash: raw.rows.map((r) => String((r && r[0]) || '')),
+    };
+  }
+  return _enrich;
+}
+
+function expandTerms(query, semantic) {
+  const ql = String(query || '').toLowerCase();
+  const terms = [ql];
+  if (semantic && semantic.synonyms) {
+    for (const [key, vals] of Object.entries(semantic.synonyms)) {
+      const k = String(key).toLowerCase();
+      if (k === ql || k.includes(ql)) {
+        for (const t of vals || []) {
+          const lt = String(t).toLowerCase();
+          if (!terms.includes(lt)) terms.push(lt);
+        }
+      }
+    }
+  }
+  const parts = ql.split(/\s+/).filter(Boolean);
+  if (parts.length > 1) {
+    for (const p of parts) if (!terms.includes(p)) terms.push(p);
+  }
+  return terms;
+}
+
+function truthyFlag(v) {
+  return v === true || v === 1 || v === '1' || v === 'true';
 }
 
 function indexSourceHint() {
@@ -248,9 +343,16 @@ function indexSourceHint() {
 
 export async function librarySearch(args = {}) {
   const query = String(args.query || '').trim();
-  if (!query) return mcpError('query 不能为空');
   const limit = Math.min(Math.max(Number(args.limit) || 20, 1), 100);
   const category = String(args.category || '').trim();
+  const disc = String(args.disc || '').trim();
+  const tag = String(args.tag || '').trim().toLowerCase();
+  const hasPng = truthyFlag(args.has_png);
+  const noDup = truthyFlag(args.no_dup);
+  const sort = String(args.sort || 'relevance').toLowerCase();
+  const filtered = Boolean(disc || tag || hasPng || noDup);
+
+  if (!query && !filtered && !category) return mcpError('query 不能为空');
 
   let index;
   try {
@@ -259,20 +361,49 @@ export async function librarySearch(args = {}) {
     return mcpError(`图库索引不可用：${e.message}\n${indexSourceHint()}`);
   }
 
+  // 语义扩展（同义词）+ 标签/视觉指纹（library-enrich.json）；拿不到就降级
+  const semantic = args.semantic === false || args.semantic === 'false' ? null : await ensureSemantic();
+  const enrich = await ensureEnrich();
+  const terms = query ? expandTerms(query, semantic) : [];
+
   const hits = [];
-  for (const item of index.items) {
+  for (let i = 0; i < index.items.length; i++) {
+    const item = index.items[i];
     if (category && !String(item.id).startsWith(category)) continue;
-    const s = scoreOf(item, query);
-    if (s > 0) hits.push([s, item]);
+    if (disc && item.disc !== disc) continue;
+    if (hasPng && !item.png) continue;
+    if (noDup && item.dup) continue;
+    const tags = enrich && enrich.tags[i] ? enrich.tags[i] : null;
+    if (tag && (!tags || !tags.some((t) => t.toLowerCase().includes(tag)))) continue;
+
+    let s = 0;
+    if (terms.length) {
+      for (const term of terms) {
+        const ts = scoreOf(item, term);
+        if (ts > s) s = ts;
+        if (ts === 0 && tags) {
+          if (tags.some((t) => t.toLowerCase().includes(term))) s = Math.max(s, 220);
+        }
+      }
+    } else {
+      s = 1;
+    }
+    if (s > 0) hits.push([s, item, tags]);
   }
-  hits.sort((a, b) => b[0] - a[0] || String(a[1].name).localeCompare(String(b[1].name)));
-  const items = hits.slice(0, limit).map(([, item]) => slim(item));
+  if (sort === 'name') {
+    hits.sort((a, b) => String(a[1].name).localeCompare(String(b[1].name)));
+  } else {
+    hits.sort((a, b) => b[0] - a[0] || String(a[1].name).localeCompare(String(b[1].name)));
+  }
+  const items = hits.slice(0, limit).map(([, item, tags]) => slim(item, tags));
 
   const payload = {
     count: hits.length,
     returned: items.length,
     generated: index.generated || '',
     indexSource: index.source,
+    ...(terms.length > 1 ? { expandedTerms: terms } : {}),
+    ...(filtered ? { filters: { disc, tag, hasPng, noDup } } : {}),
     items,
   };
   return {
@@ -577,6 +708,65 @@ export async function libraryInsert(args = {}) {
     fetchedBy: pathMode === 'cad' ? 'cad' : 'mcp',
     ...(md ? { unitsUndefined: true } : {}),
     raw: text.slice(0, 400),
+  };
+  return {
+    content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+    structuredContent: payload,
+  };
+}
+
+/* ── 图纸图块合规审查（CAD 端 ATLIB-CHECK 的 MCP 入口）──────────────────
+ * 在 CAD 端调用 at-library:ai-audit-json：扫描当前图纸的块参照，对照在线图库与
+ * 标准节点库，区分 standard-candidate（标准节点候选，须专业复核）/ 图库符号 /
+ * 未入库，并给未入库图块附上图库搜索建议。只读，不改图纸。 */
+export async function libraryAudit(_args = {}) {
+  if (!cad.connected) {
+    try {
+      await cad.connect();
+    } catch {
+      /* ignore */
+    }
+    if (!cad.connected) return mcpError('未连接 CAD');
+  }
+
+  const code = [
+    '(progn',
+    '  (setq r (vl-catch-all-apply (quote at-library:ai-audit-json) nil))',
+    '  (if (vl-catch-all-error-p r)',
+    '      (progn',
+    '        (setq f (findfile "packages/at-library/audit.lsp"))',
+    '        (if (and f (not (vl-catch-all-error-p (vl-catch-all-apply (quote load) (list f)))))',
+    '            nil',
+    '          (vl-catch-all-apply (quote @::load-pkg) (list "at-library" nil)))',
+    '        (setq r (vl-catch-all-apply (quote at-library:ai-audit-json) nil))))',
+    '  (if (vl-catch-all-error-p r)',
+    '      (strcat "ERR:" (vl-catch-all-error-message r))',
+    '      r))',
+  ].join('\n');
+
+  let text;
+  try {
+    text = await cad.sendCommandWithResult(code);
+  } catch (e) {
+    return mcpError(`CAD 执行失败：${e.message}`);
+  }
+  const raw = typeof text === 'string' ? text : JSON.stringify(text);
+  if (raw.includes('ERR:')) return mcpError(`图块审查失败：${raw.slice(0, 400)}`);
+  const start = raw.indexOf('{');
+  const end = raw.lastIndexOf('}');
+  if (start < 0 || end < start) return mcpError(`图块审查未返回 JSON：${raw.slice(0, 300)}`);
+  let result;
+  try {
+    result = JSON.parse(raw.slice(start, end + 1));
+  } catch (e) {
+    return mcpError(`图块审查结果解析失败：${e.message}（${raw.slice(0, 200)}）`);
+  }
+  const payload = {
+    total: result.total || 0,
+    unique: result.unique || 0,
+    standard: result.standard || 0,
+    unknown: result.unknown || 0,
+    items: Array.isArray(result.items) ? result.items : [],
   };
   return {
     content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],

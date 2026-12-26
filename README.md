@@ -1,6 +1,6 @@
 ﻿# @lisp MCP Server
 
-MCP (Model Context Protocol) Server for @lisp on CAD — 为 CAD 环境提供 @lisp 包管理服务的 MCP 服务器，同时为 AI Agent 操控 CAD 提供 **402 个调用工具**和通道。自 v1.8.32 起，Windows 自动启动支持后台静默运行（无终端窗口）。
+MCP (Model Context Protocol) Server for @lisp on CAD — 为 CAD 环境提供 @lisp 包管理服务的 MCP 服务器，同时为 AI Agent 操控 CAD 提供 **410 个调用工具**和通道。自 v1.8.32 起，Windows 自动启动支持后台静默运行（无终端窗口）。
 
 支持 **AutoCAD / ZWCAD / GStarCAD / BricsCAD**，通过 COM 互操作与 CAD 通信。
 
@@ -32,7 +32,7 @@ MCP (Model Context Protocol) Server for @lisp on CAD — 为 CAD 环境提供 @l
 
 - **连接多平台 CAD** — AutoCAD / ZWCAD / GStarCAD / BricsCAD
 - **执行 AutoLISP** — 执行 LISP 代码并获取结果
-- **AI Agent 控制 CAD** — 402 个 MCP 工具，涵盖绘图、编辑、查询、管理、长任务
+- **AI Agent 控制 CAD** — 410 个 MCP 工具，涵盖绘图、编辑、查询、管理、长任务
 - **包管理** — 列出、搜索、安装 @lisp 包
 - **自动安装 @lisp** — 连接 CAD 后自动安装/加载核心与函数库（未保存图纸时安全跳过）
 - **批量操作** — 批量复制/移动/旋转/缩放/镜像/偏移/改名/改色/改图层
@@ -405,14 +405,26 @@ atlisp-mcp --no-auto-install-atlisp
 
 ---
 
-## 工具列表 (402)
+## 工具列表 (410)
 
 > 所有工具的 `description` 和参数说明已针对 AI Agent 优化——包含触发条件、参数示例、交叉引用和后果提示，帮助 Agent 更准确选择和使用工具。
 >
-> 工具按 `TOOL_PROFILE` 分档暴露：`standard`（默认，281 个常用工具）、
-> `minimal`（121 个核心工具）、`full`（402 个）。`full` 需要显式
+> 工具按 `TOOL_PROFILE` 分档暴露：`standard`（默认，298 个常用工具）、
+> `minimal`（121 个核心工具）、`full`（410 个）。`full` 需要显式
 > `--tool-profile full` 或环境变量开启；被过滤的工具仍可通过 `search_tools`
 > / `list_tools_by_category` 检索后直接调用。
+
+### BIM 与 IFC
+
+| 工具 | 说明 | 参数 |
+|------|------|------|
+| `bim_floor` | 生成楼层楼地面（at-bim FLOOR / IfcSlab） | `level` / `thickness` / `mode` |
+| `bim_level_copy` | 复制 BIM 标准层（at-bim ai-level-copy） | `from` / `to` / `dz` |
+| `bim_ifc_audit` | IFC 设计质量确定性审查（只读，无需 CAD） | `ifcPath` / `mapPath` / `schemaValidate` / `expressRules` |
+| `bim_clash` | 同层构件碰撞/冲突粗检（只读） | `level` |
+| `bim_align_levels` | 结构栅格对齐楼层、修复上下层错位 | `level` |
+| `bim_schedule_csv` | 导出工程量明细 CSV | `path` |
+| `bim_set_wall_layers` | 设置墙体材料层（如 C30:200,XPS:50） | `spec` |
 
 ### 系统与 CAD 连接 (12)
 
