@@ -1021,12 +1021,10 @@ function verifyOne(f, kind, params) {
     case 'rule_set':
       return verifyRuleSet(f, params);
     case 'screenshot':
-      return {
-        pass: false,
-        status: 'unsupported',
-        evidence: { kind: 'screenshot' },
-        message: '截图视觉检查需要 export_bmp + VLM，本工具不执行（确定性检查优先）',
-      };
+      return degradedScreenshot(params, {
+        reason: 'VISUAL_PROVIDER_UNAVAILABLE',
+        message: '未配置视觉提供方（visualProvider/screenshotProvider），截图视觉检查降级为 unsupported；确定性检查仍可正常执行',
+      });
     default:
       return {
         pass: false,
@@ -1037,31 +1035,267 @@ function verifyOne(f, kind, params) {
   }
 }
 
-export function runVerifyChecks(facts, checks) {
-  const f = asObject(facts);
-  const list = asArray(checks);
-  const results = [];
-  for (let i = 0; i < list.length; i += 1) {
-    const ck = isPlainObject(list[i]) ? list[i] : {};
-    const {
-      id: rawId,
-      kind: rawKind,
-      required: rawRequired,
-      description: rawDescription,
-      params: rawParams,
-      ...restParams
-    } = ck;
-    const kind = safeString(rawKind);
-    const params = { ...restParams, ...(isPlainObject(rawParams) ? rawParams : {}) };
-    const result = verifyOne(f, kind, params);
-    results.push({
+// =============================================================================
+// 4.1) screenshot 视觉检查适配层（可注入、可降级；确定性检查优先）
+//
+// 视觉提供方（visualProvider / screenshotProvider / setScreenshotProvider）：
+//   - 函数：async (ctx) => result，或对象 { name?, inspect(ctx)/analyze(ctx)/check(ctx) }
+//   - ctx: { facts, kind: 'screenshot', params, prompt, screenshot, check }
+//   - result: { pass: boolean, message?, evidence?, confidence?, verdict? }
+//     verdict 支持 pass/fail/uncertain/unsupported；uncertain/unsupported 会降级。
+// 视觉结论仅作为 screenshot 检查项，标记 advisory=true，不覆盖其它确定性检查。
+// =============================================================================
+
+let defaultVisualProvider = null;
+
+/**
+ * 配置全局默认视觉提供方（可注入，用于嵌入/测试；传 null 清除）。
+ * 优先级：单次调用的 options/params.visualProvider > 全局默认。
+ */
+export function setScreenshotProvider(provider) {
+  defaultVisualProvider = provider || null;
+  return defaultVisualProvider;
+}
+
+function resolveVisualProvider(options = {}) {
+  const supplied = options.visualProvider !== undefined
+    ? options.visualProvider
+    : (options.screenshotProvider !== undefined ? options.screenshotProvider : defaultVisualProvider);
+  if (supplied === null || supplied === undefined) return { provider: null, invalid: false };
+  if (typeof supplied === 'function') {
+    return {
+      provider: { name: safeString(supplied.providerName) || 'visual-provider', invoke: supplied },
+      invalid: false,
+    };
+  }
+  if (isPlainObject(supplied)) {
+    const fn = typeof supplied.inspect === 'function' ? supplied.inspect
+      : (typeof supplied.analyze === 'function' ? supplied.analyze
+        : (typeof supplied.check === 'function' ? supplied.check : null));
+    if (fn) {
+      return {
+        provider: {
+          name: safeString(supplied.name) || safeString(supplied.id) || 'visual-provider',
+          invoke: fn.bind(supplied),
+        },
+        invalid: false,
+      };
+    }
+  }
+  return { provider: null, invalid: true };
+}
+
+function screenshotPrompt(params) {
+  return safeString(params.prompt ?? params.expect ?? params.expected ?? params.criteria ?? '').slice(0, 2000);
+}
+
+function degradedScreenshot(params, {
+  reason, message, status = 'unsupported', providerName = null, extra = {},
+} = {}) {
+  return {
+    pass: false,
+    status,
+    degraded: true,
+    reason,
+    advisory: true,
+    evidence: {
+      kind: 'screenshot',
+      provider: providerName,
+      prompt: screenshotPrompt(params) || null,
+      advisory: true,
+      deterministic: false,
+      ...extra,
+    },
+    message,
+  };
+}
+
+function buildScreenshotContext(f, params, check) {
+  return {
+    facts: f,
+    kind: 'screenshot',
+    params,
+    prompt: screenshotPrompt(params),
+    screenshot: params.screenshot ?? asObject(f).screenshot ?? null,
+    check: check || null,
+  };
+}
+
+function normalizeVisualResult(raw, { params, providerName }) {
+  if (!isPlainObject(raw)) {
+    return degradedScreenshot(params, {
+      status: 'error',
+      reason: 'VISUAL_PROVIDER_INVALID_RESULT',
+      providerName,
+      message: '视觉提供方返回值无效：必须是包含 pass/verdict 的结果对象',
+    });
+  }
+  if (raw.error) {
+    return degradedScreenshot(params, {
+      status: 'error',
+      reason: 'VISUAL_PROVIDER_ERROR',
+      providerName,
+      extra: { error: safeString(raw.error).slice(0, 500) },
+      message: `视觉提供方返回错误: ${safeString(raw.error).slice(0, 500)}`,
+    });
+  }
+  let pass;
+  let forcedStatus = null;
+  if (raw.uncertain === true || raw.supported === false) {
+    forcedStatus = 'unsupported';
+  } else if (typeof raw.pass === 'boolean') {
+    pass = raw.pass;
+  } else {
+    const verdict = safeString(raw.verdict ?? raw.status).toLowerCase();
+    if (verdict === 'pass' || verdict === 'ok') pass = true;
+    else if (verdict === 'fail' || verdict === 'failed') pass = false;
+    else if (verdict === 'uncertain' || verdict === 'unsupported') forcedStatus = 'unsupported';
+  }
+  if (forcedStatus) {
+    const isUncertain = safeString(raw.verdict ?? raw.status).toLowerCase() === 'uncertain' || raw.uncertain === true;
+    return degradedScreenshot(params, {
+      status: 'unsupported',
+      reason: isUncertain ? 'VISUAL_PROVIDER_UNCERTAIN' : 'VISUAL_PROVIDER_UNSUPPORTED',
+      providerName,
+      message: safeString(raw.message)
+        || (isUncertain ? '视觉提供方无法确定结论，已降级为 unsupported' : '视觉提供方不支持该截图检查'),
+    });
+  }
+  if (typeof pass !== 'boolean') {
+    return degradedScreenshot(params, {
+      status: 'error',
+      reason: 'VISUAL_PROVIDER_INVALID_RESULT',
+      providerName,
+      message: '视觉提供方返回值无效：缺少布尔 pass 或 verdict(pass/fail/uncertain/unsupported)',
+    });
+  }
+  const rawEvidence = isPlainObject(raw.evidence) ? raw.evidence : {};
+  const evidence = {
+    ...rawEvidence,
+    kind: 'screenshot',
+    provider: providerName,
+    prompt: screenshotPrompt(params) || null,
+    advisory: true,
+    deterministic: false,
+  };
+  const confidence = finiteNumber(raw.confidence);
+  if (confidence !== null) {
+    evidence.confidence = Math.max(0, Math.min(1, confidence));
+  }
+  return {
+    pass,
+    status: pass ? 'pass' : 'fail',
+    degraded: false,
+    advisory: true,
+    evidence,
+    message: safeString(raw.message) || (pass ? '视觉检查通过' : '视觉检查未通过'),
+  };
+}
+
+function withTimeout(promise, timeoutMs) {
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`视觉提供方超时（${timeoutMs}ms）`)), timeoutMs);
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+function verifyScreenshotSync(f, params, options = {}) {
+  const resolved = resolveVisualProvider(options);
+  if (resolved.invalid) {
+    return degradedScreenshot(params, {
+      reason: 'VISUAL_PROVIDER_INVALID',
+      message: '视觉提供方无效：必须是函数或含 inspect(ctx)/analyze(ctx)/check(ctx) 的对象',
+    });
+  }
+  if (!resolved.provider) {
+    return degradedScreenshot(params, {
+      reason: 'VISUAL_PROVIDER_UNAVAILABLE',
+      message: '未配置视觉提供方（visualProvider/screenshotProvider），截图视觉检查降级为 unsupported；确定性检查仍可正常执行',
+    });
+  }
+  const { provider } = resolved;
+  try {
+    const raw = provider.invoke(buildScreenshotContext(f, params, options.check));
+    if (raw && typeof raw.then === 'function') {
+      return degradedScreenshot(params, {
+        reason: 'VISUAL_PROVIDER_ASYNC_REQUIRED',
+        providerName: provider.name,
+        message: '视觉提供方为异步实现，请通过 drawing_verify 或 runVerifyChecksAsync 执行截图检查',
+      });
+    }
+    return normalizeVisualResult(raw, { params, providerName: provider.name });
+  } catch (e) {
+    return degradedScreenshot(params, {
+      status: 'error',
+      reason: 'VISUAL_PROVIDER_ERROR',
+      providerName: provider.name,
+      extra: { error: safeString(e?.message).slice(0, 500) },
+      message: `视觉提供方执行失败: ${safeString(e?.message) || String(e)}`,
+    });
+  }
+}
+
+async function verifyScreenshotAsync(f, params, options = {}) {
+  const resolved = resolveVisualProvider(options);
+  if (resolved.invalid) {
+    return degradedScreenshot(params, {
+      reason: 'VISUAL_PROVIDER_INVALID',
+      message: '视觉提供方无效：必须是函数或含 inspect(ctx)/analyze(ctx)/check(ctx) 的对象',
+    });
+  }
+  if (!resolved.provider) {
+    return degradedScreenshot(params, {
+      reason: 'VISUAL_PROVIDER_UNAVAILABLE',
+      message: '未配置视觉提供方（visualProvider/screenshotProvider），截图视觉检查降级为 unsupported；确定性检查仍可正常执行',
+    });
+  }
+  const { provider } = resolved;
+  try {
+    const ctx = buildScreenshotContext(f, params, options.check);
+    const timeoutMs = finiteNumber(params.timeoutMs);
+    const call = () => Promise.resolve().then(() => provider.invoke(ctx));
+    const raw = timeoutMs !== null && timeoutMs > 0
+      ? await withTimeout(call(), timeoutMs)
+      : await call();
+    return normalizeVisualResult(raw, { params, providerName: provider.name });
+  } catch (e) {
+    return degradedScreenshot(params, {
+      status: 'error',
+      reason: 'VISUAL_PROVIDER_ERROR',
+      providerName: provider.name,
+      extra: { error: safeString(e?.message).slice(0, 500) },
+      message: `视觉提供方执行失败: ${safeString(e?.message) || String(e)}`,
+    });
+  }
+}
+
+function normalizeCheckEntry(ck, i) {
+  const {
+    id: rawId,
+    kind: rawKind,
+    required: rawRequired,
+    description: rawDescription,
+    params: rawParams,
+    ...restParams
+  } = isPlainObject(ck) ? ck : {};
+  const kind = safeString(rawKind);
+  const params = { ...restParams, ...(isPlainObject(rawParams) ? rawParams : {}) };
+  return {
+    kind,
+    params,
+    meta: {
       id: safeString(rawId) || `check-${i + 1}`,
       kind: kind || '(missing)',
       required: rawRequired !== false,
       ...(rawDescription ? { description: safeString(rawDescription) } : {}),
-      ...result,
-    });
-  }
+    },
+  };
+}
+
+function finalizeVerifyResults(results) {
   const total = results.length;
   const passed = results.filter((r) => r.pass).length;
   return {
@@ -1071,6 +1305,37 @@ export function runVerifyChecks(facts, checks) {
     failed: total - passed,
     checks: results,
   };
+}
+
+export function runVerifyChecks(facts, checks, options = {}) {
+  const f = asObject(facts);
+  const list = asArray(checks);
+  const results = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const { kind, params, meta } = normalizeCheckEntry(list[i], i);
+    const result = kind === 'screenshot'
+      ? verifyScreenshotSync(f, params, { ...options, check: meta })
+      : verifyOne(f, kind, params);
+    results.push({ ...meta, ...result });
+  }
+  return finalizeVerifyResults(results);
+}
+
+export async function runVerifyChecksAsync(facts, checks, options = {}) {
+  const f = asObject(facts);
+  const list = asArray(checks);
+  const results = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const { kind, params, meta } = normalizeCheckEntry(list[i], i);
+    let result;
+    if (kind === 'screenshot') {
+      result = await verifyScreenshotAsync(f, params, { ...options, check: meta });
+    } else {
+      result = verifyOne(f, kind, params);
+    }
+    results.push({ ...meta, ...result });
+  }
+  return finalizeVerifyResults(results);
 }
 
 export async function drawingVerify(params = {}) {
@@ -1097,7 +1362,8 @@ export async function drawingVerify(params = {}) {
     }, { isError: true });
   }
   const facts = loaded.facts;
-  const result = runVerifyChecks(facts, checks);
+  const visualProvider = params.visualProvider ?? params.screenshotProvider;
+  const result = await runVerifyChecksAsync(facts, checks, { visualProvider });
   return structuredResult({
     ok: result.ok,
     facts_source: loaded.source,

@@ -30,6 +30,8 @@ const {
   runBasicRules,
   drawingCheckRules,
   runVerifyChecks,
+  runVerifyChecksAsync,
+  setScreenshotProvider,
   drawingVerify,
   diffFacts,
   drawingDiff,
@@ -385,7 +387,14 @@ describe('drawing-ai · drawing_verify', () => {
     expect(sc.ok).toBe(false);
     expect(sc.failed).toBe(7);
     expect(sc.passed).toBe(0);
-    expect(sc.checks.find((c) => c.id === 'f6').status).toBe('unsupported');
+    const screenshotCheck = sc.checks.find((c) => c.id === 'f6');
+    expect(screenshotCheck.status).toBe('unsupported');
+    expect(screenshotCheck).toMatchObject({
+      pass: false,
+      degraded: true,
+      reason: 'VISUAL_PROVIDER_UNAVAILABLE',
+      advisory: true,
+    });
     expect(sc.checks.find((c) => c.id === 'f7').status).toBe('unsupported');
     expect(sc.checks.find((c) => c.id === 'f1').evidence).toMatchObject({ actual: 1, min: 5 });
     expect(sc.checks.find((c) => c.id === 'f5').pass).toBe(false);
@@ -407,6 +416,142 @@ describe('drawing-ai · drawing_verify', () => {
     const r = runVerifyChecks(baseFacts(), [{ kind: 'layer_present', params: { name: 'WALL' } }]);
     expect(r.ok).toBe(true);
     expect(r.checks[0].pass).toBe(true);
+  });
+
+  it('screenshot 通过可注入视觉提供方执行，返回 advisory 证据', async () => {
+    const facts = baseFacts();
+    const visualProvider = vi.fn(async (ctx) => {
+      expect(ctx.kind).toBe('screenshot');
+      expect(ctx.prompt).toBe('确认图签完整');
+      expect(ctx.facts).toBe(facts);
+      return {
+        pass: true,
+        message: '图签标题与图号清晰可见',
+        confidence: 0.92,
+        evidence: { observation: '图签区域无遮挡', region: [0, 0, 420, 40] },
+      };
+    });
+    const res = await drawingVerify({
+      facts,
+      checks: [
+        { id: 's1', kind: 'screenshot', params: { prompt: '确认图签完整' } },
+        { id: 'd1', kind: 'layer_present', params: { name: 'WALL' } },
+      ],
+      visualProvider,
+    });
+    expect(visualProvider).toHaveBeenCalledTimes(1);
+    const sc = res.structuredContent;
+    expect(sc.ok).toBe(true);
+    expect(sc.passed).toBe(2);
+    const shot = sc.checks.find((c) => c.id === 's1');
+    expect(shot).toMatchObject({
+      pass: true,
+      status: 'pass',
+      degraded: false,
+      advisory: true,
+      message: '图签标题与图号清晰可见',
+      evidence: {
+        kind: 'screenshot',
+        provider: 'visual-provider',
+        prompt: '确认图签完整',
+        advisory: true,
+        deterministic: false,
+        observation: '图签区域无遮挡',
+        region: [0, 0, 420, 40],
+        confidence: 0.92,
+      },
+    });
+    expect(sc.checks.find((c) => c.id === 'd1').status).toBe('pass');
+  });
+
+  it('screenshot 无视觉提供方时明确降级 unsupported，deterministic 检查仍正常', async () => {
+    const res = await drawingVerify({
+      facts: baseFacts(),
+      checks: [
+        { id: 's1', kind: 'screenshot', params: { prompt: '检查整体布局' } },
+        { id: 'd1', kind: 'entity_count', params: { count: 4 } },
+      ],
+    });
+    const sc = res.structuredContent;
+    expect(sc.ok).toBe(false);
+    expect(sc.passed).toBe(1);
+    expect(sc.failed).toBe(1);
+    const shot = sc.checks.find((c) => c.id === 's1');
+    expect(shot).toMatchObject({
+      pass: false,
+      status: 'unsupported',
+      degraded: true,
+      reason: 'VISUAL_PROVIDER_UNAVAILABLE',
+      advisory: true,
+    });
+    expect(shot.evidence).toMatchObject({ kind: 'screenshot', prompt: '检查整体布局', provider: null });
+    expect(sc.checks.find((c) => c.id === 'd1').status).toBe('pass');
+  });
+
+  it('视觉提供方异常/不确定时结构化降级，不抛出异常', async () => {
+    const throwing = await drawingVerify({
+      facts: baseFacts(),
+      checks: [{ id: 's1', kind: 'screenshot', params: { prompt: 'x' } }],
+      visualProvider: async () => { throw new Error('VLM offline'); },
+    });
+    const t = throwing.structuredContent.checks[0];
+    expect(throwing.isError).toBeFalsy();
+    expect(t).toMatchObject({
+      pass: false,
+      status: 'error',
+      degraded: true,
+      reason: 'VISUAL_PROVIDER_ERROR',
+    });
+    expect(t.message).toContain('VLM offline');
+
+    const uncertain = await drawingVerify({
+      facts: baseFacts(),
+      checks: [{ id: 's2', kind: 'screenshot', params: { prompt: 'x' } }],
+      visualProvider: { name: 'mock-vlm', inspect: async () => ({ verdict: 'uncertain', message: '分辨率不足' }) },
+    });
+    const u = uncertain.structuredContent.checks[0];
+    expect(u).toMatchObject({
+      pass: false,
+      status: 'unsupported',
+      degraded: true,
+      reason: 'VISUAL_PROVIDER_UNCERTAIN',
+      evidence: { provider: 'mock-vlm' },
+    });
+  });
+
+  it('视觉通过不能覆盖确定性检查失败（确定性优先）', async () => {
+    const res = await drawingVerify({
+      facts: baseFacts(),
+      checks: [
+        { id: 'd1', kind: 'layer_present', params: { name: 'MISSING_LAYER' } },
+        { id: 's1', kind: 'screenshot', params: { prompt: '看起来正确' } },
+      ],
+      visualProvider: { inspect: () => ({ pass: true, message: '视觉上没问题', evidence: { note: 'ok' } }) },
+    });
+    const sc = res.structuredContent;
+    expect(sc.checks.find((c) => c.id === 's1').status).toBe('pass');
+    expect(sc.checks.find((c) => c.id === 'd1').status).toBe('fail');
+    expect(sc.ok).toBe(false);
+  });
+
+  it('setScreenshotProvider 注入全局视觉提供方，异步同步入口行为明确', async () => {
+    const provider = vi.fn(async () => ({ pass: true, message: 'ok', evidence: { ok: true } }));
+    try {
+      setScreenshotProvider(provider);
+      const asyncResult = await runVerifyChecksAsync(
+        baseFacts(),
+        [{ kind: 'screenshot', params: { prompt: 'p' } }],
+      );
+      expect(asyncResult.checks[0].status).toBe('pass');
+      const syncResult = runVerifyChecks(baseFacts(), [{ kind: 'screenshot', params: { prompt: 'p' } }]);
+      expect(syncResult.checks[0]).toMatchObject({
+        status: 'unsupported',
+        degraded: true,
+        reason: 'VISUAL_PROVIDER_ASYNC_REQUIRED',
+      });
+    } finally {
+      setScreenshotProvider(null);
+    }
   });
 });
 

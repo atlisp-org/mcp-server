@@ -47,7 +47,7 @@ export const tools = [
   {
     name: 'drawing_verify',
     description:
-      '确定性图纸验收（只读，不修改图纸）：按 checks 逐项校验当前图纸或传入的 atlisp.drawing-facts.v1 facts，支持 entity_count（按类型/图层计数与 min/max/count）、layer_present、text_present、element_exists、bbox_inside（相对 container 或图框 bbox）、rule_set（基础规则）；screenshot 视觉检查标记 unsupported。返回每项 pass/fail/evidence 与总体 ok；用于绘图/改图后的自动化验证闭环。',
+      '确定性图纸验收（只读，不修改图纸）：按 checks 逐项校验当前图纸或传入的 atlisp.drawing-facts.v1 facts，支持 entity_count（按类型/图层计数与 min/max/count）、layer_present、text_present、element_exists、bbox_inside（相对 container 或图框 bbox）、rule_set（基础规则）；screenshot 视觉检查通过可注入的视觉提供方（visualProvider/screenshotProvider，含 inspect(ctx)/analyze(ctx)/check(ctx)）执行，未提供时结构化降级为 unsupported，视觉结论仅作 advisory 不覆盖确定性检查。返回每项 pass/fail/evidence 与总体 ok；用于绘图/改图后的自动化验证闭环。',
     inputSchema: {
       type: 'object',
       properties: {
