@@ -145,6 +145,99 @@ describe('review-handlers · drawing_audit_snapshot', () => {
     expect(r.structuredContent.frames.error).toContain('lib missing');
   });
 
+  it('快照 LISP 采集图层属性、文字/标注样式、UCS 与动态块信息', () => {
+    const code = buildAuditSnapshotCode();
+    for (const token of [
+      'layerDetails', 'textStyles', 'dimStyles', 'UCSORG', 'UCSXDIR',
+      'GetDynamicBlockProperties', 'EffectiveName', 'tblnext "dimstyle"',
+    ]) {
+      expect(code).toContain(token);
+    }
+  });
+
+  it('返回图层属性、样式、UCS、单位换算与动态块/属性（不臆造缺失值）', async () => {
+    const snapshot = `((dwgName . "dyn.dwg") (dwgPath . "C:/dyn.dwg") (dwgTitle . 1) (insunits . 4) (currentLayout . "Model")
+      (layerDetails (((name . "0") (color . 7) (linetype . "Continuous") (lineweight_dxf . 25) (flags . 0))
+                     ((name . "HIDE") (color . -3) (linetype . "DASHED") (flags . 1))
+                     ((name . "NODETAILS"))))
+      (textStyles (((name . "STD") (font . "simplex.shx") (fixed_height . 0.0))))
+      (dimStyles (((name . "ISO-25") (dimscale . 100.0) (dimasz . 2.5))))
+      (ucs ((name . "UCS1") (origin (1000.0 2000.0 0.0)) (xdir (1.0 0.0 0.0)) (ydir (0.0 1.0 0.0)) (world . 0)))
+      (entityCount . 2) (entityCounts ((INSERT . 1) (TEXT . 1)))
+      (layerCount . 3) (layerNames ("0" "HIDE" "NODETAILS")) (layouts "Model")
+      (blockCounts ((*U12 . 1))) (insertTotal . 1)
+      (inserts (((handle . "I1") (name . "*U12") (layer . "DOOR") (effectiveName . "DOOR_DYN") (dynamic . 1)
+                 (dynamicProps (("宽度" . 900.0) ("开启方向" . "左"))) (attributes (("编号" . "M1"))))))
+      (insertsTruncated . nil) (textTotal . 1)
+      (texts (((handle . "T1") (layer . "TEXT") (type . "TEXT") (text . "A") (height . 3.5) (style . "STD") (x . 1.0) (y . 2.0))))
+      (textsTruncated . nil) (tableTotal . 0) (tables nil) (tablesTruncated . nil)
+      (polygonTotal . 0) (polygons nil) (polygonsTruncated . nil)
+      (dimensionTotal . 0) (dimensions nil) (dimensionsTruncated . nil)
+      (geometryTotal . 0) (geometry nil) (geometryTruncated . nil))`;
+    mockSendCommandWithResult.mockResolvedValueOnce(snapshot);
+    const r = await drawingAuditSnapshot({ includeFrames: false });
+    expect(r.isError).toBeFalsy();
+    const p = r.structuredContent;
+    expect(p.layers.items).toEqual([
+      { name: '0', color: 7, off: false, linetype: 'Continuous', lineweight_dxf: 25, flags: 0, frozen: false },
+      { name: 'HIDE', color: 3, off: true, linetype: 'DASHED', flags: 1, frozen: true },
+      { name: 'NODETAILS' },
+    ]);
+    expect(p.layers.source).toBe('LAYER_TABLE');
+    expect(p.textStyles[0]).toEqual({ name: 'STD', font: 'simplex.shx', fixed_height: 0 });
+    expect(p.dimStyles[0]).toMatchObject({ name: 'ISO-25', dimscale: 100, dimasz: 2.5 });
+    expect(p.ucs).toMatchObject({ name: 'UCS1', origin: [1000, 2000, 0] });
+    expect(p.inserts.items[0]).toMatchObject({
+      name: '*U12',
+      effectiveName: 'DOOR_DYN',
+      dynamic: true,
+      dynamicProperties: { 宽度: 900, 开启方向: '左' },
+      attributes: { 编号: 'M1' },
+    });
+
+    mockSendCommandWithResult.mockResolvedValueOnce(snapshot);
+    const f = (await drawingExtractFacts({ includeFrames: true })).structuredContent;
+    expect(f.source).toMatchObject({
+      units: 'mm', insunits: 4, mm_per_unit: 1, units_source: 'CAD:INSUNITS',
+    });
+    expect(f.source.coordinate_system).toMatchObject({
+      entity_coordinates: 'WCS',
+      ucs: { name: 'UCS1', origin: [1000, 2000, 0], world_view: false },
+    });
+    expect(f.source.text_styles[0]).toEqual({ name: 'STD', font: 'simplex.shx', fixed_height: 0 });
+    expect(f.source.dim_styles[0]).toEqual({ name: 'ISO-25', dimscale: 100, dimasz: 2.5, dimtxt: null });
+    expect(f.layers).toEqual([
+      expect.objectContaining({ name: '0', color: 7, linetype: 'Continuous', lineweight: 0.25 }),
+      expect.objectContaining({ name: 'HIDE', color: 3, off: true, frozen: true, linetype: 'DASHED' }),
+      expect.objectContaining({ name: 'NODETAILS' }),
+    ]);
+    expect(f.layers[2]).not.toHaveProperty('linetype');
+    expect(f.layers[2]).not.toHaveProperty('lineweight');
+    expect(f.entities.find((e) => e.type === 'INSERT')).toMatchObject({
+      block: '*U12', effective_block: 'DOOR_DYN', dynamic: true,
+      dynamic_properties: { 宽度: 900, 开启方向: '左' },
+    });
+    expect(f.blocks[0]).toMatchObject({
+      name: '*U12', count: 1, dynamic: true, effective_name: 'DOOR_DYN',
+      dynamic_properties: ['宽度', '开启方向'],
+    });
+    expect(f.texts[0].style).toBe('STD');
+  });
+
+  it('INSUNITS=0 时 mm_per_unit 为 null（不臆造单位换算）', async () => {
+    mockSendCommandWithResult.mockResolvedValueOnce(
+      SAMPLE.replace('(insunits . 4)', '(insunits . 0)'),
+    );
+    const f = (await drawingExtractFacts({})).structuredContent;
+    expect(f.source).toMatchObject({ units: 'unitless', insunits: 0, mm_per_unit: null });
+  });
+
+  it('图框比例写入 source.scale 并回传来源', async () => {
+    const f = (await drawingExtractFacts({})).structuredContent;
+    expect(f.source.scale).toBe('1:100');
+    expect(f.source.scale_source).toBe('frame:F1');
+  });
+
   it('CAD 命令失败返回 isError', async () => {
     mockSendCommandWithResult.mockRejectedValue(new Error('No open document'));
     const r = await drawingAuditSnapshot({});

@@ -18,6 +18,9 @@ import { parseLispRecursive, escapeLispString } from '../handler-utils.js';
 import { validateLispCode } from '../lisp-security.js';
 import { ensureCad } from './resource-utils.js';
 import { drawingExtractFacts } from './review-handlers.js';
+import {
+  insunitsCode, insunitsInfo, parseScaleString, resolveLayerColor, lineweightToDxf,
+} from './drafting-conventions.js';
 
 export const DESIGN_SPEC_SCHEMA = 'atlisp.design-spec.v1';
 export const DRAWING_FACTS_SCHEMA = 'atlisp.drawing-facts.v1';
@@ -1591,13 +1594,34 @@ function lispStr(s) {
   return `"${escapeLispString(flat)}"`;
 }
 
-function layerSnippet(layer) {
+function layerSnippetDetailed(layer) {
   const name = safeString(layer?.name).slice(0, 200);
   if (!name) return null;
-  const rawColor = Number(layer.color);
-  const color = Number.isFinite(rawColor) ? Math.round(rawColor) : 7;
-  const lt = safeString(layer.linetype, 'Continuous').slice(0, 100) || 'Continuous';
-  return `(if (not (tblsearch "LAYER" ${lispStr(name)})) (entmake (list '(0 . "LAYER") '(100 . "AcDbSymbolTableRecord") '(100 . "AcDbLayerTableRecord") (cons 2 ${lispStr(name)}) '(70 . 0) (cons 62 ${color}) (cons 6 ${lispStr(lt)}))))`;
+  const parts = [
+    `'(0 . "LAYER")`,
+    `'(100 . "AcDbSymbolTableRecord")`,
+    `'(100 . "AcDbLayerTableRecord")`,
+    `(cons 2 ${lispStr(name)})`,
+    `'(70 . 0)`,
+  ];
+  const omitted = [];
+  if (layer?.color !== undefined && layer?.color !== null && layer?.color !== '') {
+    const color = resolveLayerColor(layer.color);
+    if (color === null) omitted.push('color');
+    else parts.push(`(cons 62 ${color})`);
+  }
+  if (layer?.linetype !== undefined && layer?.linetype !== null && String(layer.linetype).trim() !== '') {
+    parts.push(`(cons 6 ${lispStr(safeString(layer.linetype).slice(0, 100))})`);
+  }
+  if (layer?.lineweight !== undefined && layer?.lineweight !== null && layer?.lineweight !== '') {
+    const lw = lineweightToDxf(layer.lineweight);
+    if (lw === null) omitted.push('lineweight');
+    else parts.push(`(cons 370 ${lw})`);
+  }
+  return {
+    lisp: `(if (not (tblsearch "LAYER" ${lispStr(name)})) (entmake (list ${parts.join(' ')})))`,
+    omitted,
+  };
 }
 
 function suggestPackage(type, el) {
@@ -1705,10 +1729,13 @@ function buildElementSnippet(el, type, layer) {
       if (geometry.rotation !== undefined || params.rotation !== undefined) {
         notes.push('rotation 暂不执行（角度单位歧义）');
       }
+      const style = safeString(params.style) || safeString(geometry.style);
+      const stylePart = style ? ` (cons 7 ${lispStr(style)})` : '';
+      if (style) notes.push(`使用显式文字样式 ${style}`);
       return {
         ok: true,
         dxfType: 'TEXT',
-        lisp: `(entmake (list '(0 . "TEXT") (cons 8 ${lyr}) (cons 10 ${lispPoint(pos)}) (cons 40 ${fmtNum(height)}) (cons 1 ${lispStr(content)})))`,
+        lisp: `(entmake (list '(0 . "TEXT") (cons 8 ${lyr})${stylePart} (cons 10 ${lispPoint(pos)}) (cons 40 ${fmtNum(height)}) (cons 1 ${lispStr(content)})))`,
         notes,
       };
     }
@@ -1729,9 +1756,14 @@ export function buildApplyPlan(spec) {
   const unsupported = [];
 
   for (const layer of asArray(s.layers).filter(isPlainObject)) {
-    const lisp = layerSnippet(layer);
-    if (!lisp) continue;
-    layers.push({ name: safeString(layer.name), action: 'create_if_missing', lisp });
+    const built = layerSnippetDetailed(layer);
+    if (!built) continue;
+    const row = { name: safeString(layer.name), action: 'create_if_missing', lisp: built.lisp };
+    if (built.omitted.length > 0) {
+      row.omitted_fields = built.omitted;
+      row.default_source = 'CAD';
+    }
+    layers.push(row);
   }
 
   asArray(s.elements).filter(isPlainObject).forEach((el, i) => {
@@ -1805,10 +1837,22 @@ export function buildApplyPlan(spec) {
     });
   }
 
+  const declaredUnits = safeString(s.units);
+  const unitCode = insunitsCode(declaredUnits);
+  const unitInfo = insunitsInfo(unitCode);
+  const scaleInfo = parseScaleString(s.scale);
   const plan = {
     schema: DESIGN_SPEC_SCHEMA,
     mode: safeString(s.mode, 'create'),
-    units: safeString(s.units),
+    units: declaredUnits,
+    units_info: {
+      declared: declaredUnits,
+      insunits: unitCode,
+      name: unitInfo.name,
+      mm_per_unit: unitInfo.mm_per_unit,
+      source: 'design_spec',
+    },
+    scale_info: scaleInfo ? { ...scaleInfo, source: 'design_spec' } : null,
     valid: validation.valid,
     layers,
     elements,

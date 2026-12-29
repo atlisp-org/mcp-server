@@ -6,6 +6,9 @@ import { log } from '../logger.js';
 import { ensureCad } from './resource-utils.js';
 import { parseLispRecursive } from '../handler-utils.js';
 import { getFrames } from './resource-snapshot.js';
+import { insunitsInfo, insunitsName, normalizeScale } from './drafting-conventions.js';
+
+export { insunitsName };
 
 function clampInt(value, fallback, min, max) {
   const n = Number(value);
@@ -75,13 +78,49 @@ export function buildAuditSnapshotCode(options = {}) {
               (setq cells (cons (reverse row) cells))
               (setq r (1+ r)))
             (list (cons 'rows rows) (cons 'cols cols) (cons 'cells (reverse cells))))))))
-  (setq _at:snap-lcount 0 _at:snap-lnames nil)
+  (setq _at:snap-lcount 0 _at:snap-lnames nil _at:snap-ldets nil)
   (setq _at:snap-le (tblnext "layer" t))
   (while _at:snap-le
     (setq _at:snap-lcount (1+ _at:snap-lcount))
     (if (< (length _at:snap-lnames) 200)
       (setq _at:snap-lnames (cons (cdr (assoc 2 _at:snap-le)) _at:snap-lnames)))
+    (if (< (length _at:snap-ldets) 500)
+      (progn
+        (setq _at:snap-lc (cdr (assoc 62 _at:snap-le))
+              _at:snap-lt (cdr (assoc 6 _at:snap-le))
+              _at:snap-lw (cdr (assoc 370 _at:snap-le))
+              _at:snap-lf (cdr (assoc 70 _at:snap-le))
+              _at:snap-ld nil)
+        (setq _at:snap-ld (cons (cons 'name (cdr (assoc 2 _at:snap-le))) _at:snap-ld))
+        (if (numberp _at:snap-lc) (setq _at:snap-ld (cons (cons 'color _at:snap-lc) _at:snap-ld)))
+        (if (stringp _at:snap-lt) (setq _at:snap-ld (cons (cons 'linetype _at:snap-lt) _at:snap-ld)))
+        (if (numberp _at:snap-lw) (setq _at:snap-ld (cons (cons 'lineweight_dxf _at:snap-lw) _at:snap-ld)))
+        (if (numberp _at:snap-lf) (setq _at:snap-ld (cons (cons 'flags _at:snap-lf) _at:snap-ld)))
+        (setq _at:snap-ldets (cons _at:snap-ld _at:snap-ldets))))
     (setq _at:snap-le (tblnext "layer" nil)))
+  (setq _at:snap-tstyles nil)
+  (setq _at:snap-tse (tblnext "style" t))
+  (while _at:snap-tse
+    (if (< (length _at:snap-tstyles) 100)
+      (setq _at:snap-tstyles
+        (cons (list
+                (cons 'name (cdr (assoc 2 _at:snap-tse)))
+                (cons 'font (if (stringp (cdr (assoc 3 _at:snap-tse))) (cdr (assoc 3 _at:snap-tse)) ""))
+                (cons 'fixed_height (if (numberp (cdr (assoc 40 _at:snap-tse))) (cdr (assoc 40 _at:snap-tse)) 0.0)))
+              _at:snap-tstyles)))
+    (setq _at:snap-tse (tblnext "style" nil)))
+  (setq _at:snap-dstyles nil)
+  (setq _at:snap-dse (tblnext "dimstyle" t))
+  (while _at:snap-dse
+    (if (< (length _at:snap-dstyles) 100)
+      (setq _at:snap-dstyles
+        (cons (list
+                (cons 'name (cdr (assoc 2 _at:snap-dse)))
+                (cons 'dimscale (if (numberp (cdr (assoc 40 _at:snap-dse))) (cdr (assoc 40 _at:snap-dse)) nil))
+                (cons 'dimasz (if (numberp (cdr (assoc 41 _at:snap-dse))) (cdr (assoc 41 _at:snap-dse)) nil))
+                (cons 'dimtxt (if (numberp (cdr (assoc 140 _at:snap-dse))) (cdr (assoc 140 _at:snap-dse)) nil)))
+              _at:snap-dstyles)))
+    (setq _at:snap-dse (tblnext "dimstyle" nil)))
   (setq _at:snap-ss (ssget "_X") _at:snap-total 0)
   (if _at:snap-ss
     (progn
@@ -206,12 +245,46 @@ export function buildAuditSnapshotCode(options = {}) {
                             (if (cdr (assoc 1 _at:snap-sed)) (cdr (assoc 1 _at:snap-sed)) ""))
                       _at:snap-att))
                   (setq _at:snap-sub (entnext _at:snap-sub)))
+                (setq _at:snap-obj (vl-catch-all-apply 'vlax-ename->vla-object (list _at:snap-e))
+                      _at:snap-eff nil _at:snap-dprops nil _at:snap-dynflag 0)
+                (if (not (vl-catch-all-error-p _at:snap-obj))
+                  (progn
+                    (setq _at:snap-eff (vl-catch-all-apply 'vlax-get (list _at:snap-obj 'EffectiveName)))
+                    (if (vl-catch-all-error-p _at:snap-eff) (setq _at:snap-eff nil))
+                    (if (and (stringp _at:snap-eff) (/= _at:snap-eff _at:snap-bn))
+                      (setq _at:snap-dynflag 1))
+                    (if (and (stringp _at:snap-bn) (= (substr _at:snap-bn 1 2) "*U"))
+                      (setq _at:snap-dynflag 1))
+                    (setq _at:snap-dyps (vl-catch-all-apply 'vlax-invoke (list _at:snap-obj 'GetDynamicBlockProperties)))
+                    (if (not (vl-catch-all-error-p _at:snap-dyps))
+                      (foreach _at:snap-dp _at:snap-dyps
+                        (if (< (length _at:snap-dprops) 30)
+                          (progn
+                            (setq _at:snap-pn (vl-catch-all-apply 'vlax-get (list _at:snap-dp 'PropertyName))
+                                  _at:snap-pv (vl-catch-all-apply 'vlax-get (list _at:snap-dp 'Value)))
+                            (if (not (vl-catch-all-error-p _at:snap-pn))
+                              (progn
+                                (setq _at:snap-dynflag 1)
+                                (if (not (vl-catch-all-error-p _at:snap-pv))
+                                  (progn
+                                    (setq _at:snap-pv2 (vl-catch-all-apply 'vlax-variant-value (list _at:snap-pv)))
+                                    (if (not (vl-catch-all-error-p _at:snap-pv2)) (setq _at:snap-pv _at:snap-pv2))))
+                                (setq _at:snap-dprops
+                                  (cons
+                                    (cons (if (stringp _at:snap-pn) _at:snap-pn (vl-princ-to-string _at:snap-pn))
+                                          (cond ((vl-catch-all-error-p _at:snap-pv) "")
+                                                ((or (numberp _at:snap-pv) (stringp _at:snap-pv)) _at:snap-pv)
+                                                (1 (vl-princ-to-string _at:snap-pv))))
+                                    _at:snap-dprops)))))))))))
                 (setq _at:snap-inserts
                   (cons
                     (list
                       (cons 'handle (if _at:snap-h _at:snap-h ""))
                       (cons 'name _at:snap-bn)
                       (cons 'layer (if _at:snap-lay _at:snap-lay "0"))
+                      (cons 'effectiveName (if (stringp _at:snap-eff) _at:snap-eff ""))
+                      (cons 'dynamic _at:snap-dynflag)
+                      (list 'dynamicProps (reverse _at:snap-dprops))
                       (list 'attributes (reverse _at:snap-att)))
                     _at:snap-inserts)))
               (setq _at:snap-inscut 1)))
@@ -245,6 +318,13 @@ export function buildAuditSnapshotCode(options = {}) {
         (setq _at:snap-i (1+ _at:snap-i)))))
   (setq _at:snap-layouts (vl-catch-all-apply 'layoutlist nil))
   (if (vl-catch-all-error-p _at:snap-layouts) (setq _at:snap-layouts nil))
+  (setq _at:snap-ucs
+    (list
+      (cons 'name (getvar "UCSNAME"))
+      (cons 'origin (getvar "UCSORG"))
+      (cons 'xdir (getvar "UCSXDIR"))
+      (cons 'ydir (getvar "UCSYDIR"))
+      (cons 'world (getvar "WORLDVIEW"))))
   (vl-prin1-to-string
     (list
       (cons 'dwgName (getvar "DWGNAME"))
@@ -252,6 +332,10 @@ export function buildAuditSnapshotCode(options = {}) {
       (cons 'dwgTitle (getvar "DWGTITLED"))
       (cons 'insunits (getvar "INSUNITS"))
       (cons 'currentLayout (getvar "CTAB"))
+      (list 'layerDetails (reverse _at:snap-ldets))
+      (list 'textStyles (reverse _at:snap-tstyles))
+      (list 'dimStyles (reverse _at:snap-dstyles))
+      (list 'ucs _at:snap-ucs)
       (cons 'entityCount _at:snap-total)
       (list 'entityCounts _at:snap-ents)
       (cons 'layerCount _at:snap-lcount)
@@ -369,7 +453,50 @@ export async function drawingAuditSnapshot(params = {}) {
       layers: {
         count: Number(raw.layerCount) || 0,
         names: Array.isArray(raw.layerNames) ? raw.layerNames.map(String) : [],
+        items: alistItems(raw.layerDetails).map((l) => {
+          const item = { name: String(l.name ?? '') };
+          const colorRaw = Number(l.color);
+          if (Number.isFinite(colorRaw) && colorRaw !== 0) {
+            item.color = Math.abs(Math.round(colorRaw));
+            item.off = colorRaw < 0;
+          }
+          if (typeof l.linetype === 'string' && l.linetype !== '') item.linetype = l.linetype;
+          const lw = Number(l.lineweight_dxf);
+          if (Number.isFinite(lw)) item.lineweight_dxf = Math.round(lw);
+          const flags = Number(l.flags);
+          if (Number.isFinite(flags)) {
+            item.flags = Math.round(flags);
+            item.frozen = Boolean(flags & 1);
+          }
+          return item;
+        }).filter((l) => l.name !== ''),
+        source: 'LAYER_TABLE',
       },
+      textStyles: alistItems(raw.textStyles).map((st) => ({
+        name: String(st.name ?? ''),
+        font: typeof st.font === 'string' ? st.font : '',
+        fixed_height: finiteNumber(st.fixed_height),
+      })).filter((st) => st.name !== ''),
+      dimStyles: alistItems(raw.dimStyles).map((ds) => ({
+        name: String(ds.name ?? ''),
+        dimscale: finiteNumber(ds.dimscale),
+        dimasz: finiteNumber(ds.dimasz),
+        dimtxt: finiteNumber(ds.dimtxt),
+      })).filter((ds) => ds.name !== ''),
+      ucs: (() => {
+        const u = raw.ucs ? alistToObject(raw.ucs) : {};
+        const point = (v) => Array.isArray(v) && v.length >= 2
+          && v.slice(0, 3).every((n) => Number.isFinite(Number(n)))
+          ? v.slice(0, 3).map(Number) : null;
+        return {
+          name: typeof u.name === 'string' && u.name !== '' ? u.name : null,
+          origin: point(u.origin),
+          xdir: point(u.xdir),
+          ydir: point(u.ydir),
+          world_view: Number(u.world) === 1,
+          source: raw.ucs ? 'CAD:UCS*' : null,
+        };
+      })(),
       layouts: Array.isArray(raw.layouts) ? raw.layouts.map(String) : [],
       inserts: {
         total: Number(raw.insertTotal) || 0,
@@ -379,6 +506,15 @@ export async function drawingAuditSnapshot(params = {}) {
           handle: String(i.handle || ''),
           name: String(i.name || ''),
           layer: String(i.layer || ''),
+          effectiveName: typeof i.effectiveName === 'string' && i.effectiveName !== '' ? i.effectiveName : null,
+          dynamic: Number(i.dynamic) === 1,
+          dynamicProperties: i.dynamicProps
+            ? Object.fromEntries(
+                Object.entries(alistToObject(i.dynamicProps))
+                  .slice(0, 30)
+                  .map(([k, v]) => [String(k).slice(0, 64), typeof v === 'number' ? v : String(v ?? '').slice(0, 200)]),
+              )
+            : {},
           attributes: i.attributes
             ? Object.fromEntries(
                 Object.entries(alistToObject(i.attributes))
@@ -461,20 +597,10 @@ export async function drawingAuditSnapshot(params = {}) {
 // 稳定契约供 agent / server / KB / 基准评测消费（docs/schemas/atlisp.drawing-facts.v1）。
 // =============================================================================
 
-const INSUNITS_NAME = {
-  0: 'unitless', 1: 'inches', 2: 'feet', 3: 'miles', 4: 'mm', 5: 'cm', 6: 'm',
-  7: 'km', 8: 'microinches', 9: 'mils', 10: 'yards', 11: 'angstroms',
-  12: 'nanometers', 13: 'microns', 14: 'decimeters', 15: 'decameters',
-  16: 'hectometers', 17: 'gigameters', 18: 'astronomical units',
-  19: 'light years', 20: 'parsecs',
-};
-
-export function insunitsName(code) {
-  const n = Number(code);
-  return INSUNITS_NAME[n] || (Number.isFinite(n) ? String(n) : 'unitless');
-}
+// INSUNITS 表/换算统一在 drafting-conventions.js（insunitsName 上面已重导出）。
 
 function finiteNumber(v) {
+  if (v === null || v === undefined || v === '' || typeof v === 'boolean') return null;
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
 }
@@ -715,7 +841,21 @@ export function factsFromSnapshot(snapshot = {}) {
   const layerNames = asArray(asObject(s.layers).names)
     .map((name) => safeString(name))
     .filter(Boolean);
-  const layers = layerNames.map((name) => ({ name, count: 0 }));
+  const layerDetails = asArray(asObject(s.layers).items).filter(isPlainObject);
+  const layers = layerDetails.length > 0
+    ? layerDetails.map((l) => {
+        const row = { name: safeString(l.name), count: 0 };
+        for (const k of ['color', 'linetype', 'lineweight_dxf', 'flags']) {
+          if (l[k] !== undefined && l[k] !== null && l[k] !== '') row[k] = l[k];
+        }
+        if (typeof l.off === 'boolean') row.off = l.off;
+        if (typeof l.frozen === 'boolean') row.frozen = l.frozen;
+        if (l.lineweight === undefined && finiteNumber(l.lineweight_dxf) !== null) {
+          row.lineweight = finiteNumber(l.lineweight_dxf) / 100;
+        }
+        return row;
+      }).filter((l) => l.name !== '')
+    : layerNames.map((name) => ({ name, count: 0 }));
 
   const insertItems = asArray(asObject(s.inserts).items).map(asObject);
   const textItems = asArray(asObject(s.texts).items).map(asObject);
@@ -726,21 +866,29 @@ export function factsFromSnapshot(snapshot = {}) {
 
   const entities = [];
   for (const i of insertItems) {
-    entities.push({
+    const ent = {
       type: 'INSERT',
       handle: safeString(i.handle),
       layer: safeString(i.layer),
       block: safeString(i.name),
       attribs: asObject(i.attributes),
-    });
+    };
+    const effective = typeof i.effectiveName === 'string' ? i.effectiveName : '';
+    if (effective && effective !== ent.block) ent.effective_block = effective;
+    if (i.dynamic === true || Number(i.dynamic) === 1) ent.dynamic = true;
+    const dynProps = asObject(i.dynamicProperties);
+    if (Object.keys(dynProps).length > 0) ent.dynamic_properties = dynProps;
+    entities.push(ent);
   }
   for (const t of textItems) {
-    entities.push({
+    const ent = {
       type: safeString(t.type, 'TEXT'),
       handle: safeString(t.handle),
       layer: safeString(t.layer),
       text: safeString(t.text),
-    });
+    };
+    if (typeof t.style === 'string' && t.style !== '') ent.style = t.style;
+    entities.push(ent);
   }
   for (const t of tableItems) {
     entities.push({ type: 'ACAD_TABLE', handle: safeString(t.handle), layer: safeString(t.layer) });
@@ -786,14 +934,34 @@ export function factsFromSnapshot(snapshot = {}) {
     attribTags[k] = attribTags[k] || new Set();
     for (const tag of Object.keys(asObject(i.attributes))) attribTags[k].add(tag);
   }
+  const blockDyn = {};
+  for (const i of insertItems) {
+    const rawName = safeString(i.name) || '?';
+    const effective = typeof i.effectiveName === 'string' && i.effectiveName !== '' ? i.effectiveName : null;
+    const isDyn = i.dynamic === true || Number(i.dynamic) === 1;
+    const dynProps = Object.keys(asObject(i.dynamicProperties));
+    if (!effective && !isDyn && dynProps.length === 0) continue;
+    const entry = blockDyn[rawName] || { dynamic: false, effective_name: null, property_names: new Set() };
+    if (isDyn) entry.dynamic = true;
+    if (effective && effective !== rawName) entry.effective_name = effective;
+    for (const p of dynProps) entry.property_names.add(p);
+    blockDyn[rawName] = entry;
+  }
   const blocks = Object.entries(counts).map(([name, count]) => {
     const tags = Array.from(attribTags[name] || []);
-    return {
+    const row = {
       name,
       count,
       has_attributes: tags.length > 0,
       attrib_tags: tags,
     };
+    const dyn = blockDyn[name];
+    if (dyn) {
+      row.dynamic = dyn.dynamic;
+      if (dyn.effective_name) row.effective_name = dyn.effective_name;
+      if (dyn.property_names.size > 0) row.dynamic_properties = Array.from(dyn.property_names);
+    }
+    return row;
   });
 
   const texts = textItems.map((t) => {
@@ -809,6 +977,7 @@ export function factsFromSnapshot(snapshot = {}) {
     if (x !== null) row.x = x;
     if (y !== null) row.y = y;
     if (h !== null) row.height = h;
+    if (typeof t.style === 'string' && t.style !== '') row.style = t.style;
     return row;
   });
 
@@ -823,13 +992,19 @@ export function factsFromSnapshot(snapshot = {}) {
     source: 'ACAD_TABLE',
   }));
 
-  const dimensions = dimItems.map((d) => ({
-    handle: safeString(d.handle),
-    layer: safeString(d.layer),
-    type: 'DIMENSION',
-    text: d.text != null && d.text !== '' ? safeString(d.text) : null,
-    measured: finiteNumber(d.measurement),
-  }));
+  const dimensions = dimItems.map((d) => {
+    const row = {
+      handle: safeString(d.handle),
+      layer: safeString(d.layer),
+      type: 'DIMENSION',
+      text: d.text != null && d.text !== '' ? safeString(d.text) : null,
+      measured: finiteNumber(d.measurement),
+    };
+    if (typeof d.style === 'string' && d.style !== '') row.style = d.style;
+    const dimtype = finiteNumber(d.dimtype);
+    if (dimtype !== null) row.dimtype = dimtype;
+    return row;
+  });
 
   // 语义对象（rooms/doors/windows/grids）与带证据问题（issues）：保守启发式
   const rooms = deriveRooms(polygonItems, textItems);
@@ -851,6 +1026,29 @@ export function factsFromSnapshot(snapshot = {}) {
     issue_count: issues.length,
   };
 
+  const unitInfo = insunitsInfo(s.insunits);
+  let scaleInfo = { scale: null, source: null };
+  for (const f of frames) {
+    if (f.scale === null || f.scale === undefined || f.scale === '') continue;
+    const normalized = normalizeScale(f.scale, `frame:${f.handle || f.name || 'unknown'}`);
+    if (normalized.scale) {
+      scaleInfo = normalized;
+      break;
+    }
+  }
+  const rawUcs = asObject(s.ucs);
+  const coordinateSystem = {
+    entity_coordinates: 'WCS',
+    ucs: {
+      name: typeof rawUcs.name === 'string' && rawUcs.name !== '' ? rawUcs.name : null,
+      origin: Array.isArray(rawUcs.origin) ? rawUcs.origin : null,
+      xdir: Array.isArray(rawUcs.xdir) ? rawUcs.xdir : null,
+      ydir: Array.isArray(rawUcs.ydir) ? rawUcs.ydir : null,
+      world_view: rawUcs.world_view === true,
+    },
+    source: rawUcs.source || 'CAD:UCS*',
+  };
+
   return {
     schema: 'atlisp.drawing-facts.v1',
     generated: new Date().toISOString(),
@@ -858,7 +1056,23 @@ export function factsFromSnapshot(snapshot = {}) {
       drawing: safeString(s.dwgName),
       path: s.dwgPath ? safeString(s.dwgPath) : null,
       units: insunitsName(s.insunits),
-      scale: null,
+      insunits: unitInfo.code,
+      mm_per_unit: unitInfo.mm_per_unit,
+      units_source: 'CAD:INSUNITS',
+      scale: scaleInfo.scale,
+      scale_source: scaleInfo.source,
+      coordinate_system: coordinateSystem,
+      text_styles: asArray(s.textStyles).map(asObject).filter((st) => safeString(st.name)).map((st) => ({
+        name: safeString(st.name),
+        font: safeString(st.font),
+        fixed_height: finiteNumber(st.fixed_height),
+      })),
+      dim_styles: asArray(s.dimStyles).map(asObject).filter((ds) => safeString(ds.name)).map((ds) => ({
+        name: safeString(ds.name),
+        dimscale: finiteNumber(ds.dimscale),
+        dimasz: finiteNumber(ds.dimasz),
+        dimtxt: finiteNumber(ds.dimtxt),
+      })),
       cad_platform: s.platform ? safeString(s.platform) : null,
       cad_version: null,
       extractor: 'mcp-server:drawing_audit_snapshot',
@@ -953,6 +1167,17 @@ export function validateDrawingFacts(facts) {
     if (facts.source.scale != null && typeof facts.source.scale !== 'string') {
       errors.push({ path: 'source.scale', message: '必须是字符串或 null' });
     }
+    if (facts.source.insunits !== undefined && facts.source.insunits !== null
+      && (typeof facts.source.insunits !== 'number' || !Number.isInteger(facts.source.insunits))) {
+      errors.push({ path: 'source.insunits', message: '必须是整数或 null' });
+    }
+    if (facts.source.mm_per_unit !== undefined && facts.source.mm_per_unit !== null
+      && (typeof facts.source.mm_per_unit !== 'number' || !Number.isFinite(facts.source.mm_per_unit))) {
+      errors.push({ path: 'source.mm_per_unit', message: '必须是数字或 null' });
+    }
+    if (facts.source.coordinate_system !== undefined && !isPlainObject(facts.source.coordinate_system)) {
+      errors.push({ path: 'source.coordinate_system', message: '必须是对象' });
+    }
   }
 
   for (const key of FACT_REQUIRED_ARRAYS) {
@@ -986,6 +1211,13 @@ export function validateDrawingFacts(facts) {
       }
       if (l.frozen !== undefined && typeof l.frozen !== 'boolean') errors.push({ path: `${p}.frozen`, message: '必须是布尔值' });
       if (l.off !== undefined && typeof l.off !== 'boolean') errors.push({ path: `${p}.off`, message: '必须是布尔值' });
+      if (l.color !== undefined && (!Number.isInteger(l.color) || l.color < 0)) {
+        errors.push({ path: `${p}.color`, message: 'color 必须是非负整数 ACI' });
+      }
+      if (l.linetype !== undefined && typeof l.linetype !== 'string') errors.push({ path: `${p}.linetype`, message: '必须是字符串' });
+      if (l.lineweight !== undefined && (typeof l.lineweight !== 'number' || !Number.isFinite(l.lineweight) || l.lineweight < 0)) {
+        errors.push({ path: `${p}.lineweight`, message: 'lineweight 必须是非负数字（mm）' });
+      }
     });
   }
   if (Array.isArray(facts.entities)) {
@@ -996,6 +1228,13 @@ export function validateDrawingFacts(facts) {
       if (e.handle !== undefined && typeof e.handle !== 'string') errors.push({ path: `${p}.handle`, message: '必须是字符串' });
       if (e.layer !== undefined && typeof e.layer !== 'string') errors.push({ path: `${p}.layer`, message: '必须是字符串' });
       if (e.attribs !== undefined && !isPlainObject(e.attribs)) errors.push({ path: `${p}.attribs`, message: '必须是对象' });
+      if (e.dynamic !== undefined && typeof e.dynamic !== 'boolean') errors.push({ path: `${p}.dynamic`, message: '必须是布尔值' });
+      if (e.dynamic_properties !== undefined && !isPlainObject(e.dynamic_properties)) {
+        errors.push({ path: `${p}.dynamic_properties`, message: '必须是对象' });
+      }
+      if (e.effective_block !== undefined && typeof e.effective_block !== 'string') {
+        errors.push({ path: `${p}.effective_block`, message: '必须是字符串' });
+      }
       checkFactBbox(errors, p, e);
     });
   }

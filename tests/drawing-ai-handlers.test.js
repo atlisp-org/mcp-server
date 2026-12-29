@@ -779,6 +779,45 @@ describe('drawing-ai · design_spec_apply', () => {
     expect(mockSendCommandWithResult).not.toHaveBeenCalled();
   });
 
+  it('图层创建不臆造颜色/线型，支持线宽与文字样式，计划回传单位/比例信息', () => {
+    const spec = sampleSpec({
+      layers: [
+        { name: 'PLAIN' },
+        { name: 'CUSTOM', color: 'red', linetype: 'DASHED', lineweight: 0.25 },
+        { name: 'BADCOLOR', color: 'not-a-color', linetype: '' },
+      ],
+      elements: [
+        {
+          id: 'text-styled', type: 'text', layer: 'CUSTOM', text: '说明',
+          geometry: { position: [0, 0] }, params: { height: 3.5, style: 'STD' },
+        },
+      ],
+      constraints: [],
+    });
+    const { validation, plan } = buildApplyPlan(spec);
+    expect(validation.valid).toBe(true);
+    const plain = plan.layers.find((l) => l.name === 'PLAIN');
+    expect(plain.lisp).not.toContain('(cons 62');
+    expect(plain.lisp).not.toContain('(cons 6 ');
+    expect(plain.lisp).not.toContain('(cons 370');
+    const custom = plan.layers.find((l) => l.name === 'CUSTOM');
+    expect(custom.lisp).toContain('(cons 62 1)');
+    expect(custom.lisp).toContain('(cons 6 "DASHED")');
+    expect(custom.lisp).toContain('(cons 370 25)');
+    const bad = plan.layers.find((l) => l.name === 'BADCOLOR');
+    expect(bad.lisp).not.toContain('(cons 62');
+    expect(bad.omitted_fields).toEqual(['color']);
+    expect(bad.default_source).toBe('CAD');
+    const text = plan.elements.find((e) => e.id === 'text-styled');
+    expect(text.lisp).toContain('(cons 7 "STD")');
+    expect(plan.units_info).toMatchObject({
+      declared: 'mm', insunits: 4, name: 'mm', mm_per_unit: 1, source: 'design_spec',
+    });
+    expect(plan.scale_info).toMatchObject({
+      text: '1:100', numerator: 1, denominator: 100, ratio: 0.01, source: 'design_spec',
+    });
+  });
+
   it('buildApplyPlan 对不合法 spec 仍返回 validation 错误', () => {
     const { validation, plan } = buildApplyPlan({ schema: 'wrong' });
     expect(validation.valid).toBe(false);

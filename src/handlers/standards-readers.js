@@ -9,7 +9,12 @@ function loadStandardsFile(filename) {
   const filePath = path.join(STANDARDS_DIR, filename);
   try {
     const raw = fs.readFileSync(filePath, 'utf-8');
-    return JSON.parse(raw);
+    const data = JSON.parse(raw);
+    // 不臆造缺失的版本/名称：只保留文件里真实存在的字段，并在 source 里注明来源文件
+    if (data && typeof data === 'object' && !Array.isArray(data)) {
+      data._source = { file: filename, version: typeof data.version === 'string' ? data.version : null };
+    }
+    return data;
   } catch (e) {
     log(`Error loading standards file ${filename}: ${e.message}`);
     return null;
@@ -99,9 +104,10 @@ export function listAvailableStandards() {
       return {
         key,
         name: data.name || key,
-        version: data.version || '1.0',
+        version: typeof data.version === 'string' ? data.version : null,
         description: data.description || '',
-        categories: Object.keys(data.categories || {})
+        categories: Object.keys(data.categories || {}),
+        source: { file: f }
       };
     }).filter(Boolean);
   } catch (e) {
