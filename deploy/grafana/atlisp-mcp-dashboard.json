@@ -1,5 +1,7 @@
 {
-  "annotations": { "list": [] },
+  "annotations": {
+    "list": []
+  },
   "editable": true,
   "graphTooltip": 1,
   "links": [],
@@ -7,9 +9,22 @@
     {
       "type": "timeseries",
       "title": "工具调用速率（按结果）",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
-      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 0
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        },
+        "overrides": []
+      },
       "targets": [
         {
           "refId": "A",
@@ -21,21 +36,59 @@
     {
       "type": "timeseries",
       "title": "工具耗时 P50 / P95 / P99",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
-      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "fieldConfig": { "defaults": { "unit": "ms" }, "overrides": [] },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 0
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms"
+        },
+        "overrides": []
+      },
       "targets": [
-        { "refId": "A", "expr": "max(atlisp_mcp_tool_duration_ms_p50)", "legendFormat": "P50" },
-        { "refId": "B", "expr": "max(atlisp_mcp_tool_duration_ms_p95)", "legendFormat": "P95" },
-        { "refId": "C", "expr": "max(atlisp_mcp_tool_duration_ms_p99)", "legendFormat": "P99" }
+        {
+          "refId": "A",
+          "expr": "max(atlisp_mcp_tool_duration_ms_p50)",
+          "legendFormat": "P50"
+        },
+        {
+          "refId": "B",
+          "expr": "max(atlisp_mcp_tool_duration_ms_p95)",
+          "legendFormat": "P95"
+        },
+        {
+          "refId": "C",
+          "expr": "max(atlisp_mcp_tool_duration_ms_p99)",
+          "legendFormat": "P99"
+        }
       ]
     },
     {
       "type": "timeseries",
       "title": "单工具 P95 耗时",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
-      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "fieldConfig": { "defaults": { "unit": "ms" }, "overrides": [] },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms"
+        },
+        "overrides": []
+      },
       "targets": [
         {
           "refId": "A",
@@ -47,41 +100,108 @@
     {
       "type": "timeseries",
       "title": "错误 / CAD 命令速率",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
-      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
       "targets": [
-        { "refId": "A", "expr": "rate(atlisp_mcp_errors_total[5m])", "legendFormat": "errors" },
-        { "refId": "B", "expr": "rate(atlisp_mcp_cad_commands_total[5m])", "legendFormat": "cad commands" }
+        {
+          "refId": "A",
+          "expr": "rate(atlisp_mcp_errors_total[5m])",
+          "legendFormat": "errors"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(atlisp_mcp_cad_commands_total[5m])",
+          "legendFormat": "cad commands"
+        }
       ]
     },
     {
       "type": "stat",
       "title": "活跃会话",
-      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 16 },
-      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "targets": [{ "refId": "A", "expr": "atlisp_mcp_sessions_active" }]
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 0,
+        "y": 16
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "atlisp_mcp_sessions_active"
+        }
+      ]
     },
     {
       "type": "stat",
       "title": "CAD 连接",
-      "gridPos": { "h": 6, "w": 6, "x": 6, "y": 16 },
-      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 6,
+        "y": 16
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
       "fieldConfig": {
         "defaults": {
           "mappings": [
-            { "type": "value", "options": { "0": { "text": "未连接", "color": "red" }, "1": { "text": "已连接", "color": "green" } } }
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "未连接",
+                  "color": "red"
+                },
+                "1": {
+                  "text": "已连接",
+                  "color": "green"
+                }
+              }
+            }
           ]
         },
         "overrides": []
       },
-      "targets": [{ "refId": "A", "expr": "atlisp_mcp_cad_connected" }]
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "atlisp_mcp_cad_connected"
+        }
+      ]
     },
     {
       "type": "gauge",
       "title": "堆使用率",
-      "gridPos": { "h": 6, "w": 6, "x": 12, "y": 16 },
-      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 12,
+        "y": 16
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
       "fieldConfig": {
         "defaults": {
           "unit": "percentunit",
@@ -90,45 +210,107 @@
           "thresholds": {
             "mode": "absolute",
             "steps": [
-              { "color": "green", "value": null },
-              { "color": "yellow", "value": 0.6 },
-              { "color": "red", "value": 0.8 }
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 0.6
+              },
+              {
+                "color": "red",
+                "value": 0.8
+              }
             ]
           }
         },
         "overrides": []
       },
-      "targets": [{ "refId": "A", "expr": "atlisp_mcp_heap_used_ratio" }]
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "atlisp_mcp_heap_used_ratio"
+        }
+      ]
     },
     {
       "type": "stat",
       "title": "运行时长",
-      "gridPos": { "h": 6, "w": 6, "x": 18, "y": 16 },
-      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
-      "targets": [{ "refId": "A", "expr": "atlisp_mcp_uptime" }]
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 18,
+        "y": 16
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "atlisp_mcp_uptime"
+        }
+      ]
     },
     {
       "type": "timeseries",
       "title": "进程内存",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 22 },
-      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "fieldConfig": { "defaults": { "unit": "bytes" }, "overrides": [] },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 22
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
       "targets": [
         {
           "refId": "A",
           "expr": "atlisp_mcp_memory_bytes",
           "legendFormat": "{{type}}"
         },
-        { "refId": "B", "expr": "atlisp_mcp_heap_limit_bytes", "legendFormat": "heap limit" }
+        {
+          "refId": "B",
+          "expr": "atlisp_mcp_heap_limit_bytes",
+          "legendFormat": "heap limit"
+        }
       ]
     },
     {
       "type": "timeseries",
       "title": "Sampling 调用与 token 速率",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 22 },
-      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 22
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
       "targets": [
         {
           "refId": "A",
@@ -146,11 +328,177 @@
           "legendFormat": "output tokens/s"
         }
       ]
+    },
+    {
+      "type": "timeseries",
+      "title": "工具错误率",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 30
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(atlisp_mcp_tool_call_total{result=\"error\"}[5m])) / clamp_min(sum(rate(atlisp_mcp_tool_call_total[5m])), 0.001)",
+          "legendFormat": "错误率"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "工具调用与耗时（按实例）",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 30
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (instance) (rate(atlisp_mcp_tool_instance_call_total[5m]))",
+          "legendFormat": "{{instance}} 调用/s"
+        },
+        {
+          "refId": "B",
+          "expr": "max by (instance) (atlisp_mcp_tool_instance_duration_ms_p95)",
+          "legendFormat": "{{instance}} P95 ms"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "任务队列深度",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 38
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "atlisp_mcp_task_queue_depth",
+          "legendFormat": "{{state}}"
+        },
+        {
+          "refId": "B",
+          "expr": "atlisp_mcp_task_queue_concurrency",
+          "legendFormat": "并发上限"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Peer 转发成功率与耗时",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 38
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(atlisp_mcp_peer_forward_total{result=\"success\"}[5m])) / clamp_min(sum(rate(atlisp_mcp_peer_forward_total[5m])), 0.001)",
+          "legendFormat": "成功率"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (peer, result) (rate(atlisp_mcp_peer_forward_total[5m]))",
+          "legendFormat": "{{peer}}/{{result}}"
+        },
+        {
+          "refId": "C",
+          "expr": "max by (peer) (atlisp_mcp_peer_forward_duration_ms_p95)",
+          "legendFormat": "{{peer}} P95 ms"
+        }
+      ]
+    },
+    {
+      "type": "table",
+      "title": "最近工具调用（实例 / correlationId）",
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 46
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "atlisp_mcp_tool_last_call_info",
+          "format": "table",
+          "instant": true
+        },
+        {
+          "refId": "B",
+          "expr": "atlisp_mcp_tool_last_call_duration_ms",
+          "format": "table",
+          "instant": true
+        }
+      ]
     }
   ],
   "refresh": "30s",
   "schemaVersion": 39,
-  "tags": ["atlisp", "mcp"],
+  "tags": [
+    "atlisp",
+    "mcp"
+  ],
   "templating": {
     "list": [
       {
@@ -163,7 +511,10 @@
       }
     ]
   },
-  "time": { "from": "now-6h", "to": "now" },
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
   "timezone": "browser",
   "title": "@lisp MCP Server",
   "uid": "atlisp-mcp",

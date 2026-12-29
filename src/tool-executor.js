@@ -82,6 +82,11 @@ async function endUndo(instance) {
 
 async function runToolCall(name, args, options) {
     const correlationId = options.correlationId || randomUUID();
+    const stateCtx = mcpContext.getStore();
+    if (stateCtx) {
+        stateCtx._lastCorrelationId = correlationId;
+        stateCtx._lastToolInstance = args?.instance || null;
+    }
     const handler = TOOL_HANDLERS[name];
     if (!handler) {
         const customResult = callCustomTool(name, args);

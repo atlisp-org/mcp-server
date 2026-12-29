@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-const { fakePeer, otherPeer, configMock, peerManagerMock, loggerMock } = vi.hoisted(() => ({
+const { fakePeer, otherPeer, configMock, peerManagerMock, loggerMock, metricsMock } = vi.hoisted(() => ({
   fakePeer: {
     id: 'remote-10.0.0.5-9999',
     host: '10.0.0.5',
@@ -35,6 +35,7 @@ const { fakePeer, otherPeer, configMock, peerManagerMock, loggerMock } = vi.hois
     selectBestPeer: vi.fn(),
   },
   loggerMock: { log: vi.fn(), error: vi.fn(), warn: vi.fn(), debug: vi.fn(), closeLog: vi.fn() },
+  metricsMock: { trackPeerForward: vi.fn() },
 }));
 
 vi.mock('../src/peer-manager.js', () => ({
@@ -44,6 +45,7 @@ vi.mock('../src/config.js', () => ({
   default: configMock,
 }));
 vi.mock('../src/logger.js', () => loggerMock);
+vi.mock('../src/metrics.js', () => metricsMock);
 
 const fetchMock = vi.fn();
 
@@ -184,6 +186,7 @@ describe('peer-forward', () => {
 
       await forwardToolCall(fakePeer.id, 'eval_lisp', { code: '(1+ 1)' });
       expect(peerManagerMock.recordForwardResult).toHaveBeenCalledWith(fakePeer, true, expect.any(Number));
+      expect(metricsMock.trackPeerForward).toHaveBeenCalledWith(fakePeer.id, true, expect.any(Number));
     });
 
     it('records a failed forward', async () => {
@@ -191,6 +194,7 @@ describe('peer-forward', () => {
 
       await expect(forwardToolCall(fakePeer.id, 'eval_lisp', {})).rejects.toThrow('connection refused');
       expect(peerManagerMock.recordForwardResult).toHaveBeenCalledWith(fakePeer, false, expect.any(Number));
+      expect(metricsMock.trackPeerForward).toHaveBeenCalledWith(fakePeer.id, false, expect.any(Number));
     });
   });
 

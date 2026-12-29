@@ -1,6 +1,7 @@
 // @ts-check
 import peerManager from './peer-manager.js';
 import config from './config.js';
+import { trackPeerForward } from './metrics.js';
 
 const DEFAULT_TIMEOUT = 30000;
 
@@ -17,71 +18,88 @@ class PeerProxy {
    * @param {string} [options.apikey] - API Key
    */
   async forward(peerId, request, options = {}) {
-    const peer = this._resolvePeer(peerId);
-    if (!peer) {
-      throw new Error(`Peer not found: ${peerId}`);
-    }
+    const metricStartedAt = Date.now();
+    let metricPeer = typeof peerId === 'string' && peerId ? peerId : 'unknown';
+    let metricRecorded = false;
+    const recordForwardMetric = (ok) => {
+      if (metricRecorded) return;
+      metricRecorded = true;
+      trackPeerForward(metricPeer, ok, Date.now() - metricStartedAt);
+    };
 
-    if (!peer.healthy) {
-      throw new Error(`Peer unhealthy: ${peer.hostname} (${peer.url})`);
-    }
-
-    // 熔断闸门：open 拒绝；half-open 仅放行一次探测
-    const circuit = peerManager.getCircuitState(peer);
-    if (circuit === 'open') {
-      throw new Error(`Peer circuit open (熔断冷却中): ${peer.hostname} (${peer.url})`);
-    }
-    if (circuit === 'half-open') {
-      if (peer.probeInFlight) {
-        throw new Error(`Peer circuit half-open (探测进行中): ${peer.hostname} (${peer.url})`);
-      }
-      peer.probeInFlight = true;
-    }
-
-    const url = `${peer.url}/mcp`;
-    const timeout = options.timeout || DEFAULT_TIMEOUT;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeout);
-    const startedAt = Date.now();
     try {
-      const headers = {
-        'Content-Type': 'application/json',
-        'Accept': 'application/json, text/event-stream',
-      };
+      const peer = this._resolvePeer(peerId);
+      if (!peer) {
+        throw new Error(`Peer not found: ${peerId}`);
+      }
+      metricPeer = peer.id || peer.hostname || metricPeer;
 
-      const apikey = options.apikey || peer.apikey || config.apiKey;
-      if (apikey) {
-        headers['Authorization'] = `Bearer ${apikey}`;
+      if (!peer.healthy) {
+        throw new Error(`Peer unhealthy: ${peer.hostname} (${peer.url})`);
       }
 
-      const res = await fetch(url, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(request),
-        signal: controller.signal,
-      });
-
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}: ${res.statusText}`);
+      // 熔断闸门：open 拒绝；half-open 仅放行一次探测
+      const circuit = peerManager.getCircuitState(peer);
+      if (circuit === 'open') {
+        throw new Error(`Peer circuit open (熔断冷却中): ${peer.hostname} (${peer.url})`);
+      }
+      if (circuit === 'half-open') {
+        if (peer.probeInFlight) {
+          throw new Error(`Peer circuit half-open (探测进行中): ${peer.hostname} (${peer.url})`);
+        }
+        peer.probeInFlight = true;
       }
 
-      const contentType = res.headers.get('content-type') || '';
-      const text = await res.text();
+      const url = `${peer.url}/mcp`;
+      const timeout = options.timeout || DEFAULT_TIMEOUT;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeout);
+      const startedAt = Date.now();
+      try {
+        const headers = {
+          'Content-Type': 'application/json',
+          'Accept': 'application/json, text/event-stream',
+        };
 
-      const parsed = contentType.includes('text/event-stream')
-        ? this._parseSSE(text)
-        : JSON.parse(text);
+        const apikey = options.apikey || peer.apikey || config.apiKey;
+        if (apikey) {
+          headers['Authorization'] = `Bearer ${apikey}`;
+        }
 
-      peerManager.recordForwardResult(peer, true, Date.now() - startedAt);
-      return parsed;
+        const res = await fetch(url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(request),
+          signal: controller.signal,
+        });
+
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}: ${res.statusText}`);
+        }
+
+        const contentType = res.headers.get('content-type') || '';
+        const text = await res.text();
+
+        const parsed = contentType.includes('text/event-stream')
+          ? this._parseSSE(text)
+          : JSON.parse(text);
+
+        peerManager.recordForwardResult(peer, true, Date.now() - startedAt);
+        recordForwardMetric(true);
+        return parsed;
+      } catch (e) {
+        peerManager.recordForwardResult(peer, false, Date.now() - startedAt);
+        recordForwardMetric(false);
+        if (e.name === 'AbortError') {
+          throw new Error(`Peer request timeout: ${peer.url}`, { cause: e });
+        }
+        throw e;
+      } finally {
+        clearTimeout(timer);
+      }
     } catch (e) {
-      peerManager.recordForwardResult(peer, false, Date.now() - startedAt);
-      if (e.name === 'AbortError') {
-        throw new Error(`Peer request timeout: ${peer.url}`, { cause: e });
-      }
+      recordForwardMetric(false);
       throw e;
-    } finally {
-      clearTimeout(timer);
     }
   }
 

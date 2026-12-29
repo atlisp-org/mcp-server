@@ -22,7 +22,7 @@ import { listPrompts, getPrompt } from './handlers/prompt-handlers.js';
 import { SERVER_NAME, SERVER_VERSION, SERVER_CAPABILITIES } from './constants.js';
 import { subscribe, unsubscribe, list as subList } from './subscription-manager.js';
 import { mcpContext } from './mcp-server-state.js';
-import { trackToolCall, trackError } from './metrics.js';
+import { trackToolCall, trackToolContext, trackError } from './metrics.js';
 import { checkToolRateLimit } from './rate-limiter.js';
 import { log, error as logError } from './logger.js';
 
@@ -114,8 +114,19 @@ export function createMcpServer(handlers = {}) {
                 isDestructive: Boolean(toolDef?.annotations?.destructiveHint),
                 sessionId: mcpContext.getStore()?.sessionId || '',
             });
+            const recordToolContext = (success) => {
+                const ctx = mcpContext.getStore();
+                trackToolContext({
+                    tool: name,
+                    durationMs: Date.now() - startTime,
+                    success,
+                    instance: args?.instance || ctx?._lastToolInstance || 'default',
+                    correlationId: ctx?._lastCorrelationId || '',
+                });
+            };
             if (verdict.action === 'declined') {
                 trackToolCall(name, Date.now() - startTime, false);
+                recordToolContext(false);
                 trackError();
                 return mcpErrorResponse(new MCPError(
                     ERROR_CODES.USER_DECLINED,
@@ -125,10 +136,20 @@ export function createMcpServer(handlers = {}) {
             }
 
             const result = await handleToolCall(name, args || {}, { notifyProgress });
-            trackToolCall(name, Date.now() - startTime, !result.isError);
+            const success = !result.isError;
+            trackToolCall(name, Date.now() - startTime, success);
+            recordToolContext(success);
             return result;
         } catch (e) {
             trackToolCall(name, Date.now() - startTime, false);
+            const ctx = mcpContext.getStore();
+            trackToolContext({
+                tool: name,
+                durationMs: Date.now() - startTime,
+                success: false,
+                instance: args?.instance || ctx?._lastToolInstance || 'default',
+                correlationId: ctx?._lastCorrelationId || '',
+            });
             trackError();
             throw e;
         }

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { log, error as logError } from './logger.js';
 import { MCPError, ERROR_CODES } from './errors.js';
+import { setTaskQueueMetrics } from './metrics.js';
 
 /**
  * 长任务引擎：把耗时工具调用从 MCP 请求里解耦出来。
@@ -76,6 +77,15 @@ export class TaskEngine {
     this._clock = options.now || Date.now;
     this._loaded = false;
     this._writing = false;
+    this._updateMetrics();
+  }
+
+  _updateMetrics() {
+    setTaskQueueMetrics({
+      queued: this.queue.length,
+      running: this.running,
+      concurrency: this.concurrency,
+    });
   }
 
   /** 懒加载落盘任务；进程重启时把未完成任务标记失败。 */
@@ -187,6 +197,7 @@ export class TaskEngine {
       if (!task || task.status !== 'queued') continue;
       this._run(task);
     }
+    this._updateMetrics();
   }
 
   _emitProgress(task, current, total, message) {
@@ -258,6 +269,7 @@ export class TaskEngine {
       this.running -= 1;
       this._save();
       this._pump();
+      this._updateMetrics();
     }
   }
 
@@ -299,6 +311,7 @@ export class TaskEngine {
       this._emitProgress(task, task.progress.current, task.progress.total, '取消请求已记录，等待当前步骤结束');
     }
     this._save();
+    this._updateMetrics();
     return publicView(task);
   }
 
@@ -319,6 +332,7 @@ export class TaskEngine {
     this.queue = [];
     this.running = 0;
     this._loaded = true;
+    this._updateMetrics();
     if (!keepFile) {
       try { fs.unlinkSync(this.file); } catch { /* 文件本来就不存在 */ }
     }

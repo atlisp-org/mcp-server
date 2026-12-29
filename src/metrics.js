@@ -40,6 +40,10 @@ function percentile(sorted, p) {
   return sorted[Math.max(0, Math.min(idx, sorted.length - 1))];
 }
 
+function escapeLabelValue(value) {
+  return String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
+}
+
 class Metrics {
     constructor() {
         this.counters = new Map();
@@ -47,6 +51,9 @@ class Metrics {
         this.startTime = Date.now();
         this.otelCounterCache = new Map();
         this.otelHistogramCache = new Map();
+        // 最近一次工具调用摘要（按 tool+instance 去重，规模有界），
+        // 用于在 /metrics 里暴露 correlationId / 实例 / 最近耗时。
+        this.lastCallInfo = new Map();
     }
 
     getOtelCounter(name, labels = {}) {
@@ -104,7 +111,8 @@ class Metrics {
     }
 
     makeKey(name, labels) {
-        const labelStr = Object.entries(labels).sort().map(([k, v]) => `${k}="${v}"`).join(',');
+        const labelStr = Object.entries(labels).sort()
+            .map(([k, v]) => `${k}="${escapeLabelValue(v)}"`).join(',');
         return labelStr ? `${name}{${labelStr}}` : name;
     }
 
@@ -115,6 +123,33 @@ class Metrics {
     static splitKey(key) {
         const idx = key.indexOf('{');
         return idx < 0 ? [key, ''] : [key.slice(0, idx), key.slice(idx)];
+    }
+
+    _renderHistogramBlock(lines, namePrefix, metricName, help) {
+        const keys = [...this.histograms.keys()].filter((key) => key.startsWith(namePrefix));
+        if (keys.length === 0) return;
+        lines.push(`# HELP atlisp_mcp_${metricName} ${help}`);
+        lines.push(`# TYPE atlisp_mcp_${metricName} histogram`);
+        for (const key of keys) {
+            const bucket = this.histograms.get(key);
+            const avg = bucket.count > 0 ? bucket.sum / bucket.count : 0;
+            const sorted = [...bucket.values].sort((a, b) => a - b);
+            const p50 = percentile(sorted, 0.5);
+            const p90 = percentile(sorted, 0.9);
+            const p95 = percentile(sorted, 0.95);
+            const p99 = percentile(sorted, 0.99);
+            // 后缀必须在标签之前（Prometheus 文本格式要求），否则 scrape 报错。
+            const [name, labels] = Metrics.splitKey(key);
+            lines.push(`atlisp_mcp_${name}_count${labels} ${bucket.count}`);
+            lines.push(`atlisp_mcp_${name}_sum${labels} ${bucket.sum.toFixed(2)}`);
+            lines.push(`atlisp_mcp_${name}_avg${labels} ${avg.toFixed(2)}`);
+            lines.push(`atlisp_mcp_${name}_min${labels} ${bucket.min.toFixed(2)}`);
+            lines.push(`atlisp_mcp_${name}_max${labels} ${bucket.max.toFixed(2)}`);
+            lines.push(`atlisp_mcp_${name}_p50${labels} ${p50.toFixed(2)}`);
+            lines.push(`atlisp_mcp_${name}_p90${labels} ${p90.toFixed(2)}`);
+            lines.push(`atlisp_mcp_${name}_p95${labels} ${p95.toFixed(2)}`);
+            lines.push(`atlisp_mcp_${name}_p99${labels} ${p99.toFixed(2)}`);
+        }
     }
 
     getMetrics() {
@@ -162,6 +197,51 @@ class Metrics {
             }
         }
 
+        lines.push('# HELP atlisp_mcp_tool_instance_call_total Tool calls by instance');
+        lines.push('# TYPE atlisp_mcp_tool_instance_call_total counter');
+        for (const [key, value] of this.counters) {
+            if (key.startsWith('tool_instance_call_total')) {
+                lines.push(`atlisp_mcp_${key} ${value}`);
+            }
+        }
+
+        this._renderHistogramBlock(
+            lines, 'tool_instance_duration_ms',
+            'tool_instance_duration_ms', 'Tool call duration in milliseconds by instance',
+        );
+
+        lines.push('# HELP atlisp_mcp_tool_last_call_info Last observed tool call (correlationId / instance)');
+        lines.push('# TYPE atlisp_mcp_tool_last_call_info gauge');
+        lines.push('# HELP atlisp_mcp_tool_last_call_duration_ms Last observed tool call duration in milliseconds');
+        lines.push('# TYPE atlisp_mcp_tool_last_call_duration_ms gauge');
+        const lastCalls = [...this.lastCallInfo.values()]
+            .sort((a, b) => `${a.tool}:${a.instance}`.localeCompare(`${b.tool}:${b.instance}`));
+        for (const info of lastCalls) {
+            const labels = `correlationId="${escapeLabelValue(info.correlationId)}",instance="${escapeLabelValue(info.instance)}",result="${info.success ? 'success' : 'error'}",tool="${escapeLabelValue(info.tool)}"`;
+            lines.push(`atlisp_mcp_tool_last_call_info{${labels}} 1`);
+            lines.push(`atlisp_mcp_tool_last_call_duration_ms{${labels}} ${info.durationMs}`);
+        }
+
+        lines.push('# HELP atlisp_mcp_peer_forward_total Total peer forward attempts');
+        lines.push('# TYPE atlisp_mcp_peer_forward_total counter');
+        for (const [key, value] of this.counters) {
+            if (key.startsWith('peer_forward_total')) {
+                lines.push(`atlisp_mcp_${key} ${value}`);
+            }
+        }
+        this._renderHistogramBlock(
+            lines, 'peer_forward_duration_ms',
+            'peer_forward_duration_ms', 'Peer forward duration in milliseconds',
+        );
+
+        lines.push('# HELP atlisp_mcp_task_queue_depth Task queue depth by state');
+        lines.push('# TYPE atlisp_mcp_task_queue_depth gauge');
+        lines.push(`atlisp_mcp_task_queue_depth{state="queued"} ${this.counters.get('task_queue_queued') || 0}`);
+        lines.push(`atlisp_mcp_task_queue_depth{state="running"} ${this.counters.get('task_queue_running') || 0}`);
+        lines.push('# HELP atlisp_mcp_task_queue_concurrency Task engine concurrency limit');
+        lines.push('# TYPE atlisp_mcp_task_queue_concurrency gauge');
+        lines.push(`atlisp_mcp_task_queue_concurrency ${this.counters.get('task_queue_concurrency') || 0}`);
+
         lines.push('# HELP atlisp_mcp_cad_commands_total Total CAD commands sent');
         lines.push('# TYPE atlisp_mcp_cad_commands_total counter');
         lines.push(`atlisp_mcp_cad_commands_total ${this.counters.get('cad_commands_total') || 0}`);
@@ -202,6 +282,7 @@ class Metrics {
     reset() {
         this.counters.clear();
         this.histograms.clear();
+        this.lastCallInfo.clear();
         this.startTime = Date.now();
     }
 }
@@ -219,6 +300,40 @@ export function trackMcpMethod(method) {
 export function trackToolCall(toolName, durationMs, success = true) {
     metrics.increment('tool_call_total', { tool: toolName, result: success ? 'success' : 'error' });
     metrics.histogram('tool_duration_ms', durationMs, { tool: toolName });
+}
+
+export function trackToolContext({
+    tool,
+    durationMs = 0,
+    success = true,
+    instance = 'default',
+    correlationId = '',
+} = {}) {
+    const toolName = tool || 'unknown';
+    const inst = instance || 'default';
+    const result = success ? 'success' : 'error';
+    metrics.increment('tool_instance_call_total', { tool: toolName, result, instance: inst });
+    metrics.histogram('tool_instance_duration_ms', durationMs, { tool: toolName, instance: inst });
+    metrics.lastCallInfo.set(`${toolName}\u0000${inst}`, {
+        tool: toolName,
+        instance: inst,
+        success: Boolean(success),
+        durationMs,
+        correlationId: correlationId || '',
+    });
+}
+
+export function trackPeerForward(peerId, success, latencyMs = 0) {
+    const peer = peerId || 'unknown';
+    const result = success ? 'success' : 'error';
+    metrics.increment('peer_forward_total', { peer, result });
+    metrics.histogram('peer_forward_duration_ms', Math.max(0, Number(latencyMs) || 0), { peer });
+}
+
+export function setTaskQueueMetrics({ queued = 0, running = 0, concurrency = 0 } = {}) {
+    metrics.counters.set('task_queue_queued', Math.max(0, Number(queued) || 0));
+    metrics.counters.set('task_queue_running', Math.max(0, Number(running) || 0));
+    metrics.counters.set('task_queue_concurrency', Math.max(0, Number(concurrency) || 0));
 }
 
 export function trackCadCommand() {

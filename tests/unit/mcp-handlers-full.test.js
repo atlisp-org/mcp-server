@@ -43,6 +43,7 @@ vi.mock('../../src/metrics.js', () => ({
   trackRequest: vi.fn(),
   trackMcpMethod: vi.fn(),
   trackToolCall: vi.fn(),
+  trackToolContext: vi.fn(),
   trackCadCommand: vi.fn(),
   trackError: vi.fn(),
   setActiveSessions: vi.fn(),
@@ -76,7 +77,7 @@ const { listPrompts, getPrompt } = await import('../../src/handlers/prompt-handl
 const subManager = await import('../../src/subscription-manager.js');
 const { checkToolRateLimit } = await import('../../src/rate-limiter.js');
 const { setClientRoots } = await import('../../src/client-roots.js');
-const { trackToolCall, trackError } = await import('../../src/metrics.js');
+const { trackToolCall, trackToolContext, trackError } = await import('../../src/metrics.js');
 const { log } = await import('../../src/logger.js');
 
 const { handleToolCall } = toolHandlerMock;
@@ -182,6 +183,28 @@ describe('tools/call', () => {
     expect(handleToolCall).toHaveBeenCalledWith('search_tools', { query: 'a' }, { notifyProgress: null });
     expect(trackToolCall).toHaveBeenCalledWith('search_tools', expect.any(Number), true);
     expect(trackError).not.toHaveBeenCalled();
+  });
+
+  it('记录工具上下文指标（实例与 correlationId）', async () => {
+    state.ctx = { sessionId: 's1', _lastCorrelationId: 'corr-abc', _lastToolInstance: 'inst-a' };
+    await client.callTool({ name: 'search_tools', arguments: { instance: 'inst-b' } });
+    expect(trackToolContext).toHaveBeenCalledWith(expect.objectContaining({
+      tool: 'search_tools',
+      success: true,
+      instance: 'inst-b',
+      correlationId: 'corr-abc',
+    }));
+    state.ctx = null;
+  });
+
+  it('无实例与上下文时工具上下文指标回落默认值', async () => {
+    await client.callTool({ name: 'plain', arguments: {} });
+    expect(trackToolContext).toHaveBeenCalledWith(expect.objectContaining({
+      tool: 'plain',
+      success: true,
+      instance: 'default',
+      correlationId: '',
+    }));
   });
 
   it('handleToolCall 抛错时向上抛出并记录错误指标', async () => {
