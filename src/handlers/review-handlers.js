@@ -48,6 +48,7 @@ export function buildAuditSnapshotCode(options = {}) {
   (setq _at:snap-ents nil _at:snap-dims nil _at:snap-texts nil _at:snap-geoms nil)
   (setq _at:snap-tables nil)
   (setq _at:snap-polys nil)
+  (setq _at:snap-vps nil _at:snap-vpcount 0)
   (setq _at:snap-inserts nil)
   (setq _at:snap-blks nil _at:snap-dcount 0 _at:snap-tcount 0 _at:snap-gcount 0 _at:snap-icount 0)
   (setq _at:snap-dcut 0 _at:snap-tcut 0 _at:snap-gcut 0 _at:snap-tbcnt 0 _at:snap-tbcut 0)
@@ -228,7 +229,21 @@ export function buildAuditSnapshotCode(options = {}) {
                                 (list 'bbox (list _at:snap-x1 _at:snap-y1 _at:snap-x2 _at:snap-y2)))
                               _at:snap-polys))))))
                   (setq _at:snap-pcut 1)))))
-                    ((= _at:snap-typ "INSERT")
+          ((= _at:snap-typ "VIEWPORT")
+            (setq _at:snap-vpcount (1+ _at:snap-vpcount))
+            (if (< (length _at:snap-vps) 200)
+              (setq _at:snap-vps
+                (cons
+                  (list
+                    (cons 'handle (if _at:snap-h _at:snap-h ""))
+                    (cons 'layer (if _at:snap-lay _at:snap-lay "0"))
+                    (cons 'layout (if (cdr (assoc 410 _at:snap-ed)) (cdr (assoc 410 _at:snap-ed)) ""))
+                    (cons 'id (if (numberp (cdr (assoc 69 _at:snap-ed))) (cdr (assoc 69 _at:snap-ed)) 0))
+                    (cons 'width (if (numberp (cdr (assoc 40 _at:snap-ed))) (cdr (assoc 40 _at:snap-ed)) 0.0))
+                    (cons 'height (if (numberp (cdr (assoc 41 _at:snap-ed))) (cdr (assoc 41 _at:snap-ed)) 0.0))
+                    (cons 'flags (if (numberp (cdr (assoc 90 _at:snap-ed))) (cdr (assoc 90 _at:snap-ed)) 0)))
+                  _at:snap-vps))))
+          ((= _at:snap-typ "INSERT")
             (setq _at:snap-icount (1+ _at:snap-icount))
             (setq _at:snap-bn (cdr (assoc 2 _at:snap-ed)))
             (if (null _at:snap-bn) (setq _at:snap-bn "?"))
@@ -275,7 +290,7 @@ export function buildAuditSnapshotCode(options = {}) {
                                           (cond ((vl-catch-all-error-p _at:snap-pv) "")
                                                 ((or (numberp _at:snap-pv) (stringp _at:snap-pv)) _at:snap-pv)
                                                 (1 (vl-princ-to-string _at:snap-pv))))
-                                    _at:snap-dprops)))))))))))
+                                    _at:snap-dprops))))))))))
                 (setq _at:snap-inserts
                   (cons
                     (list
@@ -341,6 +356,8 @@ export function buildAuditSnapshotCode(options = {}) {
       (cons 'layerCount _at:snap-lcount)
       (list 'layerNames (reverse _at:snap-lnames))
       (list 'layouts _at:snap-layouts)
+      (cons 'viewportTotal _at:snap-vpcount)
+      (list 'viewports (reverse _at:snap-vps))
       (list 'blockCounts _at:snap-blks)
       (cons 'insertTotal _at:snap-icount)
       (list 'inserts (reverse _at:snap-inserts))
@@ -498,6 +515,18 @@ export async function drawingAuditSnapshot(params = {}) {
         };
       })(),
       layouts: Array.isArray(raw.layouts) ? raw.layouts.map(String) : [],
+      viewports: {
+        total: Number(raw.viewportTotal) || 0,
+        items: alistItems(raw.viewports).map((v) => ({
+          handle: String(v.handle || ''),
+          layer: String(v.layer || ''),
+          layout: String(v.layout || ''),
+          id: Number(v.id) || 0,
+          width: Number(v.width) || 0,
+          height: Number(v.height) || 0,
+          flags: Number(v.flags) || 0,
+        })),
+      },
       inserts: {
         total: Number(raw.insertTotal) || 0,
         truncated: Boolean(raw.insertsTruncated),
@@ -722,6 +751,20 @@ function extractWidth(attribs) {
   return null;
 }
 
+const OPENING_NO_KEY_RE = /^(编号|门窗编号|代号|型号|number|no\.?|code|mark|tag|id)$/i;
+
+function extractOpeningNumber(insert) {
+  const attribs = asObject(insert?.attributes);
+  for (const [key, value] of Object.entries(attribs)) {
+    if (!OPENING_NO_KEY_RE.test(safeString(key).trim())) continue;
+    const text = safeString(value).trim();
+    if (text) return text.slice(0, 64);
+  }
+  const name = safeString(insert?.effectiveName) || safeString(insert?.name);
+  const m = name.match(/(?:^|[-_ ])((?:M|FM|JLM|TLM|PM|C|TC|BC|LC|GC)\d{2,4})(?:$|[-_ ])/i);
+  return m ? m[1].toUpperCase() : null;
+}
+
 function deriveDoorsWindows(insertItems) {
   const doors = [];
   const windows = [];
@@ -740,10 +783,58 @@ function deriveDoorsWindows(insertItems) {
     };
     const width = extractWidth(ins?.attributes);
     if (width !== null) item.width = width;
+    const number = extractOpeningNumber(ins);
+    if (number) item.number = number;
+    for (const [k, v] of Object.entries(asObject(ins?.attributes))) {
+      if (/^(标高|底标高|elevation|level)$/i.test(safeString(k).trim())) {
+        const n = Number.parseFloat(safeString(v).replace(/[^\d.+-]/g, ''));
+        if (Number.isFinite(n)) item.elevation = n;
+      }
+    }
     if (hit.kind === 'door') doors.push(item);
     else windows.push(item);
   }
   return { doors, windows };
+}
+
+const ELEVATION_RE = /^(?:标高\s*)?(?:±|\+|-|%%[pP])?\s*\d+\.\d{2,3}\s*(?:m)?$/;
+
+function parseElevationText(raw) {
+  const text = safeString(raw).trim();
+  if (!text) return null;
+  const m = text.match(/(?:±|\+|-|%%[pP])?\s*(\d+\.\d{2,3})/);
+  if (!m) return null;
+  let value = Number.parseFloat(m[1]);
+  if (!Number.isFinite(value)) return null;
+  if (/^\s*-/.test(text)) value = -Math.abs(value);
+  return value;
+}
+
+function deriveElevations(textItems) {
+  const out = [];
+  for (const t of textItems) {
+    const layer = safeString(t?.layer);
+    const text = safeString(t?.text).trim();
+    if (!text) continue;
+    const layerHint = /(elev|标高|level|mark)/i.test(layer);
+    if (!layerHint && !/^[±+]\s*\d+\.\d{2,3}$/.test(text) && !/^%%[pP]/.test(text)) continue;
+    if (!ELEVATION_RE.test(text)) continue;
+    const value = parseElevationText(text);
+    if (value === null) continue;
+    const item = {
+      text,
+      value,
+      handle: safeString(t.handle),
+      layer,
+      confidence: layerHint ? 0.8 : 0.6,
+    };
+    const x = finiteNumber(t.x);
+    const y = finiteNumber(t.y);
+    if (x !== null) item.x = x;
+    if (y !== null) item.y = y;
+    out.push(item);
+  }
+  return out;
 }
 
 function deriveGrids(textItems) {
@@ -1010,6 +1101,24 @@ export function factsFromSnapshot(snapshot = {}) {
   const rooms = deriveRooms(polygonItems, textItems);
   const { doors, windows } = deriveDoorsWindows(insertItems);
   const grids = deriveGrids(textItems);
+  const elevations = deriveElevations(textItems);
+  const layoutNames = asArray(s.layouts).map((v) => safeString(v)).filter(Boolean);
+  const layoutObjects = layoutNames.map((name) => ({
+    name,
+    current: name === safeString(s.currentLayout),
+    viewport_count: asArray(asObject(s.viewports).items)
+      .filter((v) => safeString(v.layout).toLowerCase() === name.toLowerCase()).length,
+  }));
+  const viewports = asArray(asObject(s.viewports).items).map((v) => ({
+    handle: safeString(v.handle),
+    layer: safeString(v.layer),
+    layout: safeString(v.layout),
+    id: Math.round(finiteNumber(v.id) ?? 0),
+    width: finiteNumber(v.width) ?? 0,
+    height: finiteNumber(v.height) ?? 0,
+    flags: Math.round(finiteNumber(v.flags) ?? 0),
+    locked: Boolean((Math.round(finiteNumber(v.flags) ?? 0) & 16384)),
+  })).filter((v) => v.layout !== '');
   const issues = deriveIssues(frames, entities);
 
   const summary = {
@@ -1023,6 +1132,9 @@ export function factsFromSnapshot(snapshot = {}) {
     room_count: rooms.length,
     door_count: doors.length,
     window_count: windows.length,
+    elevation_count: elevations.length,
+    layout_count: layoutObjects.length,
+    viewport_count: viewports.length,
     issue_count: issues.length,
   };
 
@@ -1091,6 +1203,9 @@ export function factsFromSnapshot(snapshot = {}) {
     doors,
     windows,
     grids,
+    elevations,
+    layouts: layoutObjects,
+    viewports,
     issues,
     provenance: {
       pipeline: 'mcp:drawing_audit_snapshot->atlisp.drawing-facts.v1',
@@ -1102,6 +1217,9 @@ export function factsFromSnapshot(snapshot = {}) {
         'rooms: 图层含 room/space/zone/area/房间/空间 的闭合多段线；名称取 bbox 内非数值文字，无则用 handle 派生',
         'doors/windows: 块名/图层（及属性文本）匹配 door/门/M#### 或 window/窗/C####；宽度取属性 width/宽',
         'grids: 轴网图层（axis/grid/轴）上的短编号文字；数字→vertical，字母→horizontal',
+        'elevations: 标高图层或 ±0.000 形式的标高文字，解析为数值（m）',
+        'doors/windows: 从属性 编号/型号/code 或块名 M####/C#### 提取 number',
+        'layouts/viewports: layoutlist 名称与图纸空间 VIEWPORT 实体（layout/id/尺寸/flags/locked）',
         'issues: 图签缺字段（TITLEBLOCK-MISSING-FIELD）、图层 0 上的非块图元（LAYER-ZERO-ENTITY）',
         'layers[].count 来自抽样实体明细，超过快照上限时可能小于真实值',
       ],
@@ -1113,7 +1231,7 @@ export function factsFromSnapshot(snapshot = {}) {
 // ===== atlisp.drawing-facts.v1 轻量 schema 自检（不引入 ajv，只覆盖本契约实际用到的子集） =====
 const FACT_SEVERITY_ENUM = new Set(['info', 'warning', 'error', 'critical']);
 const FACT_REQUIRED_ARRAYS = ['frames', 'layers', 'entities', 'texts', 'dimensions', 'tables'];
-const FACT_OPTIONAL_ARRAYS = ['blocks', 'rooms', 'doors', 'windows', 'grids', 'issues'];
+const FACT_OPTIONAL_ARRAYS = ['blocks', 'rooms', 'doors', 'windows', 'grids', 'elevations', 'layouts', 'viewports', 'issues'];
 const FACT_SUMMARY_COUNT_KEYS = [
   ['room_count', 'rooms'],
   ['door_count', 'doors'],
@@ -1303,6 +1421,12 @@ export function validateDrawingFacts(facts) {
       const p = `${key}[${i}]`;
       if (!isPlainObject(d)) { errors.push({ path: p, message: '必须是对象' }); return; }
       if (typeof d.type !== 'string') errors.push({ path: `${p}.type`, message: '缺少必填字段 type' });
+      if (d.number !== undefined && typeof d.number !== 'string') {
+        errors.push({ path: `${p}.number`, message: 'number 必须是字符串' });
+      }
+      if (d.elevation !== undefined && (typeof d.elevation !== 'number' || !Number.isFinite(d.elevation))) {
+        errors.push({ path: `${p}.elevation`, message: 'elevation 必须是数字' });
+      }
       if (d.width !== undefined && (typeof d.width !== 'number' || !Number.isFinite(d.width))) {
         errors.push({ path: `${p}.width`, message: 'width 必须是数字' });
       }
@@ -1319,6 +1443,40 @@ export function validateDrawingFacts(facts) {
       if (g.coordinate !== undefined && (typeof g.coordinate !== 'number' || !Number.isFinite(g.coordinate))) {
         errors.push({ path: `${p}.coordinate`, message: '必须是数字' });
       }
+    });
+  }
+  if (Array.isArray(facts.elevations)) {
+    facts.elevations.forEach((el, i) => {
+      const p = `elevations[${i}]`;
+      if (!isPlainObject(el)) { errors.push({ path: p, message: '必须是对象' }); return; }
+      if (typeof el.value !== 'number' || !Number.isFinite(el.value)) {
+        errors.push({ path: `${p}.value`, message: '缺少必填字段 value（数字）' });
+      }
+      if (el.text !== undefined && typeof el.text !== 'string') errors.push({ path: `${p}.text`, message: '必须是字符串' });
+      checkFactConfidence(errors, p, el);
+    });
+  }
+  if (Array.isArray(facts.layouts)) {
+    facts.layouts.forEach((l, i) => {
+      const p = `layouts[${i}]`;
+      if (!isPlainObject(l)) { errors.push({ path: p, message: '必须是对象' }); return; }
+      if (typeof l.name !== 'string' || l.name === '') errors.push({ path: `${p}.name`, message: '缺少必填字段 name' });
+      if (l.viewport_count !== undefined && (!Number.isInteger(l.viewport_count) || l.viewport_count < 0)) {
+        errors.push({ path: `${p}.viewport_count`, message: 'viewport_count 必须是非负整数' });
+      }
+    });
+  }
+  if (Array.isArray(facts.viewports)) {
+    facts.viewports.forEach((v, i) => {
+      const p = `viewports[${i}]`;
+      if (!isPlainObject(v)) { errors.push({ path: p, message: '必须是对象' }); return; }
+      if (typeof v.layout !== 'string') errors.push({ path: `${p}.layout`, message: '缺少必填字段 layout' });
+      for (const k of ['width', 'height', 'id', 'flags']) {
+        if (v[k] !== undefined && (typeof v[k] !== 'number' || !Number.isFinite(v[k]))) {
+          errors.push({ path: `${p}.${k}`, message: `${k} 必须是数字` });
+        }
+      }
+      if (v.locked !== undefined && typeof v.locked !== 'boolean') errors.push({ path: `${p}.locked`, message: '必须是布尔值' });
     });
   }
   if (Array.isArray(facts.issues)) {
@@ -1376,7 +1534,7 @@ export function normalizeDrawingFacts(facts) {
     if (issue.evidence !== undefined && !isPlainObject(issue.evidence)) issue.evidence = {};
     return issue;
   });
-  for (const key of ['frames', 'rooms', 'doors', 'windows', 'grids']) {
+  for (const key of ['frames', 'rooms', 'doors', 'windows', 'grids', 'elevations']) {
     f[key] = f[key].map((item) => {
       if (!isPlainObject(item)) return item;
       const out = { ...item };

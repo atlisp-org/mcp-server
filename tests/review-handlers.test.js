@@ -321,3 +321,60 @@ describe('review-handlers · drawing_audit_snapshot', () => {
     expect(f.provenance.schema_check).toMatchObject({ valid: true, error_count: 0 });
   });
 });
+
+describe('review-handlers · P1-9 表格/图框/布局与标注语义提取', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockCad.connected = true;
+    mockGetFrames.mockResolvedValue({ connected: true, frameCount: 0, frames: [] });
+  });
+
+  it('快照 LISP 采集 VIEWPORT 并回传布局/视口/标高/门窗编号语义', async () => {
+    const code = buildAuditSnapshotCode();
+    expect(code).toContain('_at:snap-vps');
+    expect(code).toContain('"VIEWPORT"');
+    expect(code).toContain('(cons \'viewportTotal _at:snap-vpcount)');
+    const snapshot = `((dwgName . "p19.dwg") (dwgPath . "C:/p19.dwg") (dwgTitle . 1) (insunits . 4) (currentLayout . "A1")
+      (entityCount . 3) (entityCounts ((INSERT . 2) (TEXT . 1)))
+      (layerCount . 2) (layerNames ("0" "DOOR")) (layouts ("Model" "A1"))
+      (viewportTotal . 2)
+      (viewports (((handle . "V1") (layer . "VPORT") (layout . "A1") (id . 2) (width . 400.0) (height . 280.0) (flags . 16384))
+                  ((handle . "V2") (layer . "VPORT") (layout . "A1") (id . 3) (width . 200.0) (height . 150.0) (flags . 0))))
+      (blockCounts ((DOOR . 1) (C1515 . 1))) (insertTotal . 2)
+      (inserts (((handle . "I1") (name . "DOOR") (layer . "DOOR") (attributes (("编号" . "M0921") ("宽度" . "900") ("标高" . "0.000"))))
+               ((handle . "I2") (name . "C1515") (layer . "WINDOW") (attributes (("编号" . "C1515") ("宽度" . "1500"))))))
+      (insertsTruncated . nil) (textTotal . 2)
+      (texts (((handle . "T1") (layer . "ELEV") (type . "TEXT") (text . "±0.000") (height . 3.5) (x . 10.0) (y . 20.0))
+              ((handle . "T2") (layer . "ELEV") (type . "TEXT") (text . "+3.300") (height . 3.5) (x . 10.0) (y . 4000.0))))
+      (textsTruncated . nil) (tableTotal . 0) (tables nil) (tablesTruncated . nil)
+      (polygonTotal . 0) (polygons nil) (polygonsTruncated . nil)
+      (dimensionTotal . 0) (dimensions nil) (dimensionsTruncated . nil)
+      (geometryTotal . 0) (geometry nil) (geometryTruncated . nil))`;
+    mockSendCommandWithResult.mockResolvedValueOnce(snapshot);
+    const snap = await drawingAuditSnapshot({ includeFrames: false });
+    expect(snap.structuredContent.viewports.total).toBe(2);
+    expect(snap.structuredContent.viewports.items[0]).toMatchObject({ handle: 'V1', layout: 'A1', id: 2, width: 400, height: 280 });
+
+    mockSendCommandWithResult.mockResolvedValueOnce(snapshot);
+    const f = (await drawingExtractFacts({ includeFrames: false })).structuredContent;
+    expect(f.source.units).toBe('mm');
+    expect(f.layouts).toEqual([
+      { name: 'Model', current: false, viewport_count: 0 },
+      { name: 'A1', current: true, viewport_count: 2 },
+    ]);
+    expect(f.viewports).toHaveLength(2);
+    expect(f.viewports[0]).toMatchObject({ layout: 'A1', id: 2, width: 400, height: 280, locked: true });
+    expect(f.viewports[1]).toMatchObject({ layout: 'A1', id: 3, locked: false });
+    expect(f.doors[0]).toMatchObject({ handle: 'I1', number: 'M0921', width: 900 });
+    expect(f.windows[0]).toMatchObject({ handle: 'I2', number: 'C1515', width: 1500 });
+    expect(f.elevations).toEqual([
+      expect.objectContaining({ handle: 'T1', text: '±0.000', value: 0 }),
+      expect.objectContaining({ handle: 'T2', text: '+3.300', value: 3.3 }),
+    ]);
+    expect(f.summary).toMatchObject({
+      elevation_count: 2, layout_count: 2, viewport_count: 2,
+    });
+    expect(f.provenance.schema_check).toMatchObject({ valid: true, error_count: 0 });
+    expect(f.provenance.heuristics.join('\n')).toContain('layouts/viewports');
+  });
+});

@@ -37,6 +37,8 @@ const {
   drawingDiff,
   buildApplyPlan,
   designSpecApply,
+  planDrawingAnnotations,
+  drawingAnnotationPlan,
 } = await import('../src/handlers/drawing-ai-handlers.js');
 
 function buildSnapshot() {
@@ -1018,5 +1020,238 @@ describe('drawing-ai · design_spec_apply', () => {
     expect(res.structuredContent.ok).toBe(false);
     expect(res.structuredContent.error.code).toBe('NOTHING_TO_APPLY');
     expect(mockSendCommandWithResult).not.toHaveBeenCalled();
+  });
+});
+
+describe('drawing-ai · P1-9 标注/表格/图框/布局深化规则与出图计划', () => {
+  function annotationFacts(overrides = {}) {
+    return baseFacts({
+      source: { drawing: 'ann.dwg', units: 'mm', mm_per_unit: 1 },
+      frames: [
+        {
+          name: '首层平面图', handle: 'F1', layout: 'A1', bbox: [0, 0, 42000, 29700],
+          titleblock: { title: '首层平面图', number: 'A-01' },
+        },
+        {
+          name: '二层平面图', handle: 'F2', layout: 'A1', bbox: [0, 0, 42000, 29700],
+          titleblock: { title: '二层平面图', number: 'A-02', scale: '1:100', date: '2026-12-30', designer: '张', checker: '李' },
+        },
+      ],
+      rooms: [
+        { id: 'R1', name: '会议室', handle: 'P1', layer: 'ROOM', area: 50000000, bbox: [0, 0, 10000, 5000] },
+      ],
+      doors: [
+        { handle: 'D1', type: 'DOOR', layer: 'DOOR', number: 'M1', width: 900, bbox: [1000, 0, 1900, 100] },
+        { handle: 'D2', type: 'DOOR', layer: 'DOOR', width: 1000, bbox: [3000, 0, 4000, 100] },
+        { handle: 'D3', type: 'DOOR', layer: 'DOOR', number: 'M1', width: 900, bbox: [5000, 0, 5900, 100] },
+      ],
+      windows: [
+        { handle: 'W1', type: 'WINDOW', layer: 'WINDOW', number: 'C1', width: 1500, bbox: [6000, 0, 7500, 100] },
+      ],
+      grids: [
+        { name: '1', direction: 'vertical', coordinate: 0, handle: 'G1', layer: 'AXIS' },
+        { name: '3', direction: 'vertical', coordinate: 10000, handle: 'G2', layer: 'AXIS' },
+        { name: 'A', direction: 'horizontal', coordinate: 0, handle: 'G3', layer: 'AXIS' },
+        { name: 'C', direction: 'horizontal', coordinate: 5000, handle: 'G4', layer: 'AXIS' },
+      ],
+      elevations: [
+        { text: '±0.000', value: 0, x: 100, y: 100, handle: 'E1', layer: 'ELEV' },
+        { text: '+1.000', value: 1, x: 100.1, y: 100.1, handle: 'E2', layer: 'ELEV' },
+      ],
+      dimensions: [
+        { handle: 'DM1', layer: 'DIM', type: 'DIMENSION', measured: 2000, geometry: { start: [0, 0], end: [2000, 0] } },
+        { handle: 'DM2', layer: 'DIM', type: 'DIMENSION', measured: 2000, geometry: { start: [0, 0], end: [2000, 0] } },
+        { handle: 'DM3', layer: 'DIM', type: 'DIMENSION', measured: 0 },
+      ],
+      tables: [
+        { handle: 'TB1', layer: 'TABLE', row_count: 2, col_count: 2, rows: [['材料表', ''], ['名称', '数量'], ['混凝土', '2']] },
+        { handle: 'TB2', layer: 'TABLE', row_count: 3, col_count: 4, rows: [['门窗表', '', '', ''], ['编号', '宽', '高', '数量'], ['M1', '900', '2100', '1']] },
+        { handle: 'TB3', layer: 'TABLE', row_count: 2, col_count: 1, rows: [['设备表'], ['名称'], ['水泵']] },
+        { handle: 'TB4', layer: 'TABLE', row_count: 3, col_count: 2, rows: [['图纸目录', ''], ['图号', '图名'], ['A-01', '首层平面图']] },
+      ],
+      texts: [
+        { handle: 'T1', layer: 'TEXT', content: '会议室 12㎡', height: 3.5, x: 5000, y: 2500 },
+        { handle: 'T2', layer: 'TEXT', content: '客厅', height: 3.5, x: 100, y: 100 },
+        { handle: 'T3', layer: 'TEXT', content: '卧室', height: 3.5, x: 101, y: 100 },
+        { handle: 'T4', layer: 'ELEV', content: '标高A', height: 3.5, x: 200, y: 200 },
+      ],
+      layouts: [
+        { name: 'Model', current: true, viewport_count: 0 },
+        { name: 'A1', current: false, viewport_count: 1 },
+      ],
+      viewports: [
+        { handle: 'V1', layer: 'VPORT', layout: 'A1', id: 2, width: 400, height: 280, flags: 0, locked: false },
+      ],
+      ...overrides,
+    });
+  }
+
+  it('标注避让/尺寸链/轴号/房间面积/门窗编号/标高/表格/图签/目录/视口规则均输出证据', () => {
+    const facts = annotationFacts();
+    const rules = [
+      'annotation-collision', 'dimension-chain', 'axis-number', 'room-area',
+      'opening-number', 'elevation-annotation', 'schedule-completeness',
+      'titleblock-fields', 'drawing-catalog', 'viewport-layout',
+    ];
+    const r = runBasicRules(facts, { rules });
+    const byRule = (id) => r.issues.filter((i) => i.rule_id === id);
+    for (const id of rules) {
+      expect(byRule(id).length, id).toBeGreaterThan(0);
+      expect(byRule(id)[0].evidence, id).toBeTruthy();
+      expect(byRule(id)[0].suggestion, id).toBeTruthy();
+    }
+    expect(byRule('annotation-collision')[0].evidence.collisions[0]).toMatchObject({
+      a: expect.objectContaining({ handle: 'T2' }), b: expect.objectContaining({ handle: 'T3' }),
+    });
+    expect(byRule('dimension-chain')[0].evidence.problems).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'INVALID_MEASUREMENT', handle: 'DM3' }),
+      expect.objectContaining({ type: 'DUPLICATE_SPAN' }),
+    ]));
+    expect(byRule('axis-number')[0].evidence.problems).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'MISSING_NUMERIC_AXIS', missing: ['2'] }),
+      expect.objectContaining({ type: 'MISSING_LETTER_AXIS', missing: ['B'] }),
+    ]));
+    expect(byRule('room-area')[0].evidence.problems[0]).toMatchObject({
+      type: 'ROOM_AREA_MISMATCH', label_area: 12, polygon_area_m2: 50,
+    });
+    expect(byRule('opening-number')[0].evidence).toMatchObject({
+      missing: [expect.objectContaining({ handle: 'D2' })],
+      duplicates: [expect.objectContaining({ number: 'M1', handles: ['D1', 'D3'] })],
+    });
+    expect(byRule('elevation-annotation')[0].evidence.problems).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'MALFORMED_ELEVATION', handle: 'T4' }),
+      expect.objectContaining({ type: 'CONFLICTING_ELEVATION' }),
+    ]));
+    expect(byRule('schedule-completeness')[0].evidence.problems).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'MISSING_COLUMN', column: 'qty' }),
+      expect.objectContaining({ type: 'OPENING_MISSING_IN_SCHEDULE', numbers: ['C1'] }),
+    ]));
+    expect(byRule('titleblock-fields')[0].evidence.frames[0]).toMatchObject({
+      frame_handle: 'F1', missing: expect.arrayContaining(['scale', 'date', 'designer', 'checker']),
+    });
+    expect(byRule('drawing-catalog')[0].evidence.problems).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'FRAME_MISSING_IN_CATALOG', numbers: ['A-02'] }),
+    ]));
+    expect(byRule('viewport-layout')[0].evidence.problems).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'VIEWPORT_UNLOCKED', handle: 'V1' }),
+    ]));
+  });
+
+  it('布局缺失视口/视口尺寸异常与空专业表被检出', () => {
+    const facts = annotationFacts({
+      layouts: [{ name: 'Model', current: true }, { name: 'A2', viewport_count: 0 }],
+      viewports: [{ handle: 'V2', layout: 'A2', id: 2, width: 0, height: 0, flags: 0, locked: false }],
+      tables: [
+        { handle: 'TB5', layer: 'TABLE', row_count: 2, col_count: 2, rows: [['门窗表', ''], ['编号', '宽']] },
+      ],
+    });
+    const r = runBasicRules(facts, { rules: ['viewport-layout', 'schedule-completeness'] });
+    expect(r.issues.find((i) => i.rule_id === 'viewport-layout').evidence.problems)
+      .toEqual(expect.arrayContaining([
+        expect.objectContaining({ type: 'INVALID_VIEWPORT_SIZE' }),
+      ]));
+    const layoutProblems = runBasicRules(annotationFacts({
+      layouts: [{ name: 'Model', current: true }, { name: 'A3', viewport_count: 0 }],
+      viewports: [],
+    }), { rules: ['viewport-layout'] }).issues[0].evidence.problems;
+    expect(layoutProblems).toEqual(expect.arrayContaining([
+      expect.objectContaining({ layout: 'A3', type: 'LAYOUT_NO_VIEWPORT' }),
+    ]));
+    const sched = r.issues.find((i) => i.rule_id === 'schedule-completeness').evidence.problems;
+    expect(sched).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'MISSING_COLUMN', column: 'height' }),
+      expect.objectContaining({ type: 'MISSING_COLUMN', column: 'qty' }),
+      expect.objectContaining({ type: 'EMPTY_SCHEDULE' }),
+    ]));
+  });
+
+  it('缺少对应数据时新规则结构化 skipped 且不误报', () => {
+    const r = runBasicRules(baseFacts(), { rules: [
+      'annotation-collision', 'dimension-chain', 'axis-number', 'room-area',
+      'opening-number', 'elevation-annotation', 'schedule-completeness',
+      'titleblock-fields', 'drawing-catalog', 'viewport-layout',
+    ] });
+    expect(r.issues).toEqual([]);
+    expect(r.summary.skipped.map((s) => s.rule_id)).toEqual(expect.arrayContaining([
+      'annotation-collision', 'dimension-chain', 'axis-number', 'room-area',
+      'opening-number', 'elevation-annotation', 'schedule-completeness',
+      'titleblock-fields', 'drawing-catalog', 'viewport-layout',
+    ]));
+  });
+
+  it('planDrawingAnnotations 生成避让后标注位置与表格/图签/目录/视口深化结果', () => {
+    const facts = annotationFacts();
+    const plan = planDrawingAnnotations(facts, {
+      schedules: ['material', 'door_window', 'equipment'],
+      elevations: [{ value: -0.45, x: 500, y: 500 }],
+    });
+    expect(plan.dryRun).toBe(true);
+    const kinds = plan.placements.map((p) => p.kind);
+    expect(kinds).toEqual(expect.arrayContaining([
+      'room_label', 'dimension_chain', 'axis_number', 'opening_number', 'elevation_mark',
+    ]));
+    const roomLabel = plan.placements.find((p) => p.kind === 'room_label');
+    expect(roomLabel).toMatchObject({
+      text: '会议室 50.00㎡',
+      target_handle: 'P1',
+      status: 'shifted',
+      collision: true,
+    });
+    expect(roomLabel.avoided_handles).toContain('T1');
+    expect(roomLabel.shift.some((v) => v !== 0)).toBe(true);
+    const autoTag = plan.placements.find((p) => p.kind === 'opening_number' && p.target_handle === 'D2');
+    expect(autoTag).toMatchObject({ auto_generated: true, text: expect.stringMatching(/^M\d+/) });
+    expect(plan.placements.some((p) => p.kind === 'elevation_mark' && p.text === '±0.000')).toBe(true);
+    expect(plan.placements.some((p) => p.kind === 'elevation_mark' && p.text === '-0.450')).toBe(true);
+    expect(plan.schedules.map((s) => s.schedule_type)).toEqual(
+      expect.arrayContaining(['material', 'door_window', 'equipment']),
+    );
+    expect(plan.titleblock.find((t) => t.frame_handle === 'F1').missing_fields.length).toBeGreaterThan(0);
+    expect(plan.catalogs[0].missing_in_catalog).toContain('A-02');
+    expect(plan.layouts.find((l) => l.layout === 'A1')).toMatchObject({ viewport_count: 1, locked_count: 0 });
+    expect(plan.summary.shifted_count).toBeGreaterThan(0);
+    expect(plan.summary.collision_issue_count).toBeGreaterThan(0);
+    expect(plan.completeness.complete).toBe(false);
+    expect(plan.completeness.issues.length).toBeGreaterThan(0);
+  });
+
+  it('drawing_annotation_plan handler 只读使用 facts，不调用 CAD 且可返回完整通过计划', async () => {
+    const res = await drawingAnnotationPlan({ facts: annotationFacts() });
+    expect(res.isError).toBeFalsy();
+    expect(res.structuredContent).toMatchObject({
+      ok: true,
+      facts_source: 'provided',
+      dryRun: true,
+      drawing: 'ann.dwg',
+    });
+    expect(res.structuredContent.disclaimer).toContain('不替代专业审查');
+    expect(mockSendCommandWithResult).not.toHaveBeenCalled();
+
+    const clean = baseFacts({
+      source: { drawing: 'clean.dwg', units: 'mm', mm_per_unit: 1 },
+      frames: [{ name: 'A1', handle: 'F1', bbox: [0, 0, 420, 297], titleblock: { title: '平面', number: 'A-01', scale: '1:100', date: '2026-12-30', designer: '张', checker: '李' } }],
+      layouts: [{ name: 'Model', current: true }],
+      viewports: [],
+      rooms: [{ id: 'R1', name: '办公室', handle: 'P1', layer: 'ROOM', area: 20000000, bbox: [0, 0, 5000, 4000] }],
+      texts: [{ handle: 'T1', layer: 'ROOM-TEXT', content: '办公室 20.00㎡', height: 3.5, x: 2500, y: 2000 }],
+      doors: [{ handle: 'D1', type: 'DOOR', layer: 'DOOR', number: 'M1', width: 900, bbox: [500, 0, 1400, 100] }],
+      windows: [],
+      grids: [{ name: '1', direction: 'vertical', coordinate: 0, layer: 'AXIS' }, { name: '2', direction: 'vertical', coordinate: 5000, layer: 'AXIS' }],
+    });
+    const ok = await drawingAnnotationPlan({ facts: clean });
+    expect(ok.structuredContent.summary.placement_count).toBeGreaterThan(0);
+    expect(ok.structuredContent.completeness).toMatchObject({ complete: true });
+  });
+
+  it('drawing_check_rules 透传新规则选项（titleblockRequiredFields 等）', async () => {
+    const res = await drawingCheckRules({
+      facts: annotationFacts(),
+      rules: ['titleblock-fields', 'room-area'],
+      titleblockRequiredFields: ['title', 'number'],
+      roomAreaTolerance: 1,
+    });
+    const sc = res.structuredContent;
+    expect(sc.summary.basic.rules_executed).toEqual(expect.arrayContaining(['titleblock-fields', 'room-area']));
+    expect(sc.issues.map((i) => i.rule_id)).toEqual(['room-area']);
   });
 });

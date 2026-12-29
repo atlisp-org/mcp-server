@@ -103,6 +103,7 @@ export const TOOL_HANDLERS = {
     drawing_verify:        lazy('drawing_verify'),
     drawing_diff:          lazy('drawing_diff'),
     drawing_check_rules:   lazy('drawing_check_rules'),
+    drawing_annotation_plan: lazy('drawing_annotation_plan'),
     new_document:          lazy('new_document'),
     install_atlisp:        lazy('install_atlisp'),
     init_atlisp:          lazy('init_atlisp'),

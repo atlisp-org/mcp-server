@@ -80,7 +80,7 @@ export const tools = [
   {
     name: 'drawing_check_rules',
     description:
-      '确定性规则审查入口（只读）：优先复用传入的 atlisp.drawing-facts.v1，未传则自动调用 drawing_extract_facts 读取当前图；在 JS 内执行基础规则 text-height-min、text-height-max、allowed-layers、lineweight（有数据时）、closed-polygon，以及专业规则 boundary-closed（闭合缺口）、bbox-overlap（重叠）、out-of-bounds（越界）、opening-owner（洞口归属）、pipe-connectivity（管线连通）、annotation-duplicate/annotation-missing（标注重复/漏标）、table-consistency（图表一致性），缺少对应数据时结构化 skipped；可选调用 CAD 内 at-validate 治理规则（包未加载时结构化降级，不抛异常）。每条 issue 含 rule_id/severity/evidence/suggestion，输出 summary，用于出图前自检/合规初筛；结果标注自检，不替代专业审查。',
+      '确定性规则审查入口（只读）：优先复用传入的 atlisp.drawing-facts.v1，未传则自动调用 drawing_extract_facts 读取当前图；在 JS 内执行基础规则 text-height-min、text-height-max、allowed-layers、lineweight（有数据时）、closed-polygon，以及专业规则 boundary-closed（闭合缺口）、bbox-overlap（重叠）、out-of-bounds（越界）、opening-owner（洞口归属）、pipe-connectivity（管线连通）、annotation-duplicate/annotation-missing（标注重复/漏标）、table-consistency（图表一致性），以及 annotation-collision（文字重叠避让）、dimension-chain（尺寸链）、axis-number（轴号连续性）、room-area（房间名/面积一致性）、opening-number（门窗编号缺失/重复）、elevation-annotation（标高格式/冲突）、schedule-completeness（材料表/门窗表/设备表完整性）、titleblock-fields（图签字段）、drawing-catalog（图纸目录）、viewport-layout（布局视口/锁定），缺少对应数据时结构化 skipped；可选调用 CAD 内 at-validate 治理规则（包未加载时结构化降级，不抛异常）。每条 issue 含 rule_id/severity/evidence/suggestion，输出 summary，用于出图前自检/合规初筛；结果标注自检，不替代专业审查。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -106,8 +106,50 @@ export const tools = [
         boundsTolerance: { type: 'number', description: '越界容差（out-of-bounds，默认 0）' },
         openingTolerance: { type: 'number', description: '洞口归属房间的边界容差（opening-owner，默认 1）' },
         pipeTolerance: { type: 'number', description: '管线端点连通容差（pipe-connectivity，默认 1）' },
-        annotationTolerance: { type: 'number', description: '重复标注位置容差（annotation-duplicate，默认 0.5）' },
+        annotationTolerance: { type: 'number', description: '重复标注/标高等位置容差（annotation-duplicate/elevation-annotation，默认 0.5）' },
+        annotationOverlapRatio: { type: 'number', description: '文字包围盒重叠比例阈值（annotation-collision，默认 0.05）' },
+        roomAreaTolerance: { type: 'number', description: '房间面积标注容差（m²，room-area；默认取 5% 或 0.2 较大值）' },
+        dimensionTolerance: { type: 'number', description: '尺寸链重复线段容差（dimension-chain，默认 0.5）' },
+        axisTolerance: { type: 'number', description: '轴号坐标重叠容差（axis-number，默认 0.5）' },
+        titleblockRequiredFields: {
+          type: 'array',
+          description: '图签必填字段 key 列表（titleblock-fields，默认 number/title/scale/date/designer/checker）',
+          items: { type: 'string', description: '字段 key，如 number/title/scale/date/designer/checker' },
+        },
         includeAtValidate: { type: 'boolean', description: '是否调用 CAD 内 at-validate:ai-governance-json（默认 false，包未加载时结构化降级）' },
+        ...SNAPSHOT_OPTION_PROPS,
+      },
+    },
+  },
+  {
+    name: 'drawing_annotation_plan',
+    description:
+      '生成确定性标注/表格/图框/布局出图深化计划（只读，不修改图纸）：基于 atlisp.drawing-facts.v1 facts（或自动提取当前图），输出尺寸链、轴号、房间名与面积、门窗编号、标高标注的避让排布方案（placements，含避让偏移/碰撞标记），以及材料表/门窗表/设备表/图纸目录完整性、图签字段缺失、布局视口存在与锁定状态；同时执行 annotation-collision 等标注避让与完整性校验。用户说"标注避让/补标注/出图完整性检查/表格图框图布局检查"时调用；仅输出执行计划与问题证据，实际写图请用 create_dimension/create_text/create_viewport 等工具或专业包。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        facts: { type: 'object', description: '可选 atlisp.drawing-facts.v1 对象；省略时自动调用 drawing_extract_facts 读取当前图纸' },
+        textHeight: { type: 'number', description: '规划标注文字高度（默认 3.5，按图纸单位）' },
+        elevations: {
+          type: 'array',
+          description: '可选补充标高列表（数字或 {value,x?,y?}），用于生成标高标注避让计划',
+          items: {},
+        },
+        schedules: {
+          type: 'array',
+          description: '可选需要检查/规划的专业表格类型（material/door_window/equipment），缺失时给出建议列',
+          items: { type: 'string', description: '表格类型 material/door_window/equipment' },
+        },
+        titleblockRequiredFields: {
+          type: 'array',
+          description: '图签必填字段 key 列表（默认 number/title/scale/date/designer/checker）',
+          items: { type: 'string', description: '字段 key' },
+        },
+        annotationTolerance: { type: 'number', description: '重复标注/标高位置容差（默认 0.5）' },
+        annotationOverlapRatio: { type: 'number', description: '文字包围盒重叠比例阈值（默认 0.05）' },
+        roomAreaTolerance: { type: 'number', description: '房间面积标注容差（m²）' },
+        dimensionTolerance: { type: 'number', description: '尺寸链重复线段容差（默认 0.5）' },
+        axisTolerance: { type: 'number', description: '轴号坐标重叠容差（默认 0.5）' },
         ...SNAPSHOT_OPTION_PROPS,
       },
     },

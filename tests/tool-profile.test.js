@@ -52,9 +52,10 @@ describe('toolProfile 档位过滤', () => {
     // 连接池工具归入「系统」类（standard=280）；新增 drawing_audit_snapshot 后 standard=281；
     // AI 辅助设计接入 BIM 类 16 个工具（bim_floor / bim_level_copy / bim_clash / bim_schedule_csv 等）后 standard=299；
     // 2026-12 新增 AI 识图/绘图/审查工具 5 个（design_spec_validate / design_spec_apply / drawing_verify /
-    // drawing_diff / drawing_check_rules，归入「规范标准」）后 standard=304。
+    // drawing_diff / drawing_check_rules，归入「规范标准」）后 standard=304；
+    // 2026-12 新增标注/表格/图框/布局出图深化计划 drawing_annotation_plan 后 standard=305。
     // 预算的意义是防止档位无节制膨胀，不是钉死一个数字——有意新增分类时同步调整。
-    expect(visible.length).toBeLessThanOrEqual(304);
+    expect(visible.length).toBeLessThanOrEqual(305);
     const n = names(visible);
     expect(n.has('create_block')).toBe(true);
     expect(n.has('insert_block')).toBe(true);
