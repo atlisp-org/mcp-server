@@ -68,6 +68,7 @@ export function buildAuditSnapshotCode(options = {}) {
   (setq _at:snap-blks nil _at:snap-dcount 0 _at:snap-tcount 0 _at:snap-gcount 0 _at:snap-icount 0)
   (setq _at:snap-dcut 0 _at:snap-tcut 0 _at:snap-gcut 0 _at:snap-tbcnt 0 _at:snap-tbcut 0)
   (setq _at:snap-inscut 0 _at:snap-pcount 0 _at:snap-pcut 0)
+  (setq _at:snap-layeritems nil _at:snap-lwmap nil)
   (defun _at:snap-inc (key al / p)
     (if (setq p (assoc key al))
       (subst (cons key (1+ (cdr p))) p al)
@@ -94,12 +95,30 @@ export function buildAuditSnapshotCode(options = {}) {
               (setq cells (cons (reverse row) cells))
               (setq r (1+ r)))
             (list (cons 'rows rows) (cons 'cols cols) (cons 'cells (reverse cells))))))))
-  (setq _at:snap-lcount 0 _at:snap-lnames nil)
+  (setq _at:snap-lcount 0 _at:snap-lnames nil _at:snap-layeritems nil _at:snap-lwmap nil)
   (setq _at:snap-le (tblnext "layer" t))
   (while _at:snap-le
-    (setq _at:snap-lcount (1+ _at:snap-lcount))
+    (setq _at:snap-lcount (1+ _at:snap-lcount)
+          _at:snap-ln (cdr (assoc 2 _at:snap-le))
+          _at:snap-lcol (cdr (assoc 62 _at:snap-le))
+          _at:snap-ltyp (cdr (assoc 6 _at:snap-le))
+          _at:snap-lfl (cdr (assoc 70 _at:snap-le))
+          _at:snap-llw (cdr (assoc 370 _at:snap-le)))
     (if (< (length _at:snap-lnames) 200)
-      (setq _at:snap-lnames (cons (cdr (assoc 2 _at:snap-le)) _at:snap-lnames)))
+      (progn
+        (setq _at:snap-lnames (cons _at:snap-ln _at:snap-lnames))
+        (setq _at:snap-layeritems
+          (cons
+            (list
+              (cons 'name _at:snap-ln)
+              (cons 'color (if (numberp _at:snap-lcol) (abs _at:snap-lcol) 7))
+              (cons 'linetype (if (stringp _at:snap-ltyp) _at:snap-ltyp "Continuous"))
+              (cons 'off (if (and (numberp _at:snap-lcol) (< _at:snap-lcol 0)) T nil))
+              (cons 'frozen (if (and (numberp _at:snap-lfl) (= 1 (logand 1 _at:snap-lfl))) T nil))
+              (cons 'lineweight (if (numberp _at:snap-llw) _at:snap-llw -3)))
+            _at:snap-layeritems))
+        (if (numberp _at:snap-llw)
+          (setq _at:snap-lwmap (cons (cons _at:snap-ln _at:snap-llw) _at:snap-lwmap)))))
     (setq _at:snap-le (tblnext "layer" nil)))
   (setq _at:snap-ss (ssget "_X") _at:snap-total 0)
   (if _at:snap-ss
@@ -111,6 +130,11 @@ export function buildAuditSnapshotCode(options = {}) {
               _at:snap-typ (cdr (assoc 0 _at:snap-ed))
               _at:snap-lay (cdr (assoc 8 _at:snap-ed))
               _at:snap-h (cdr (assoc 5 _at:snap-ed)))
+        (setq _at:snap-lw (cdr (assoc 370 _at:snap-ed)))
+        (if (null _at:snap-lw)
+          (progn
+            (setq _at:snap-lwl (cdr (assoc _at:snap-lay _at:snap-lwmap)))
+            (if (numberp _at:snap-lwl) (setq _at:snap-lw _at:snap-lwl))))
         (setq _at:snap-ents (_at:snap-inc _at:snap-typ _at:snap-ents))
         (cond
           ((= _at:snap-typ "DIMENSION")
@@ -129,7 +153,8 @@ export function buildAuditSnapshotCode(options = {}) {
                       (cons 'style (if _at:snap-sty _at:snap-sty ""))
                       (cons 'measurement (if (numberp _at:snap-m) _at:snap-m 0.0))
                       (cons 'text (if _at:snap-txt _at:snap-txt ""))
-                      (cons 'dimtype (if (numberp _at:snap-dt) _at:snap-dt 0)))
+                      (cons 'dimtype (if (numberp _at:snap-dt) _at:snap-dt 0))
+                      (cons 'lineweight (if (numberp _at:snap-lw) _at:snap-lw -3)))
                     _at:snap-dims)))
               (setq _at:snap-dcut 1)))
           ((member _at:snap-typ '("TEXT" "MTEXT" "ATTRIB"))
@@ -150,7 +175,8 @@ export function buildAuditSnapshotCode(options = {}) {
                       (cons 'height (if (numberp _at:snap-hgt) _at:snap-hgt 0.0))
                       (cons 'style (if _at:snap-sty _at:snap-sty ""))
                       (cons 'x (if (and _at:snap-p (numberp (car _at:snap-p))) (car _at:snap-p) 0.0))
-                      (cons 'y (if (and _at:snap-p (numberp (cadr _at:snap-p))) (cadr _at:snap-p) 0.0)))
+                      (cons 'y (if (and _at:snap-p (numberp (cadr _at:snap-p))) (cadr _at:snap-p) 0.0))
+                      (cons 'lineweight (if (numberp _at:snap-lw) _at:snap-lw -3)))
                     _at:snap-texts)))
               (setq _at:snap-tcut 1)))
           ((= _at:snap-typ "ACAD_TABLE")
@@ -164,7 +190,8 @@ export function buildAuditSnapshotCode(options = {}) {
                       (append
                         (list
                           (cons 'handle (if _at:snap-h _at:snap-h ""))
-                          (cons 'layer (if _at:snap-lay _at:snap-lay "0")))
+                          (cons 'layer (if _at:snap-lay _at:snap-lay "0"))
+                          (cons 'lineweight (if (numberp _at:snap-lw) _at:snap-lw -3)))
                         _at:snap-tinfo)
                       _at:snap-tables))
                   nil))
@@ -205,6 +232,7 @@ export function buildAuditSnapshotCode(options = {}) {
                                 (cons 'handle (if _at:snap-h _at:snap-h ""))
                                 (cons 'layer (if _at:snap-lay _at:snap-lay "0"))
                                 (cons 'area _at:snap-area)
+                                (cons 'lineweight (if (numberp _at:snap-lw) _at:snap-lw -3))
                                 (list 'bbox (list _at:snap-x1 _at:snap-y1 _at:snap-x2 _at:snap-y2)))
                               _at:snap-polys))))))
                   (setq _at:snap-pcut 1)))))
@@ -215,6 +243,26 @@ export function buildAuditSnapshotCode(options = {}) {
             (setq _at:snap-blks (_at:snap-inc _at:snap-bn _at:snap-blks))
             (if (< (length _at:snap-inserts) ${maxInserts})
               (progn
+                (setq _at:snap-inspt (cdr (assoc 10 _at:snap-ed))
+                      _at:snap-inrot (cdr (assoc 50 _at:snap-ed))
+                      _at:snap-bbox nil
+                      _at:snap-obj (vl-catch-all-apply 'vlax-ename->vla-object (list _at:snap-e)))
+                (if (not (vl-catch-all-error-p _at:snap-obj))
+                  (progn
+                    (setq _at:snap-mn (vlax-3d-point (list 0.0 0.0 0.0))
+                          _at:snap-mx (vlax-3d-point (list 0.0 0.0 0.0)))
+                    (if (not (vl-catch-all-error-p
+                              (vl-catch-all-apply 'vla-getboundingbox
+                                (list _at:snap-obj '_at:snap-mn '_at:snap-mx))))
+                      (progn
+                        (setq _at:snap-mnl (vl-catch-all-apply 'vlax-safearray->list (list _at:snap-mn))
+                              _at:snap-mxl (vl-catch-all-apply 'vlax-safearray->list (list _at:snap-mx)))
+                        (if (and (not (vl-catch-all-error-p _at:snap-mnl))
+                                 (not (vl-catch-all-error-p _at:snap-mxl))
+                                 (listp _at:snap-mnl) (listp _at:snap-mxl))
+                          (setq _at:snap-bbox
+                            (list (car _at:snap-mnl) (cadr _at:snap-mnl)
+                                  (car _at:snap-mxl) (cadr _at:snap-mxl))))))))
                 (setq _at:snap-att nil _at:snap-sub (entnext _at:snap-e))
                 (while (and _at:snap-sub
                             (setq _at:snap-sed (entget _at:snap-sub))
@@ -227,38 +275,84 @@ export function buildAuditSnapshotCode(options = {}) {
                   (setq _at:snap-sub (entnext _at:snap-sub)))
                 (setq _at:snap-inserts
                   (cons
-                    (list
-                      (cons 'handle (if _at:snap-h _at:snap-h ""))
-                      (cons 'name _at:snap-bn)
-                      (cons 'layer (if _at:snap-lay _at:snap-lay "0"))
-                      (list 'attributes (reverse _at:snap-att)))
+                    (append
+                      (list
+                        (cons 'handle (if _at:snap-h _at:snap-h ""))
+                        (cons 'name _at:snap-bn)
+                        (cons 'layer (if _at:snap-lay _at:snap-lay "0"))
+                        (cons 'lineweight (if (numberp _at:snap-lw) _at:snap-lw -3))
+                        (list 'attributes (reverse _at:snap-att)))
+                      (if (and _at:snap-inspt (numberp (car _at:snap-inspt)) (numberp (cadr _at:snap-inspt)))
+                        (list (cons 'x (car _at:snap-inspt)) (cons 'y (cadr _at:snap-inspt))) nil)
+                      (if (numberp _at:snap-inrot) (list (cons 'rotation _at:snap-inrot)) nil)
+                      (if _at:snap-bbox (list (list 'bbox _at:snap-bbox)) nil))
                     _at:snap-inserts)))
               (setq _at:snap-inscut 1)))
           ((member _at:snap-typ '("LINE" "CIRCLE" "ARC"))
-            (setq _at:snap-gval nil)
+            (setq _at:snap-gval nil _at:snap-gex nil)
             (cond
               ((= _at:snap-typ "LINE")
                 (setq _at:snap-p1 (cdr (assoc 10 _at:snap-ed))
                       _at:snap-p2 (cdr (assoc 11 _at:snap-ed)))
                 (if (and _at:snap-p1 _at:snap-p2)
-                  (setq _at:snap-gval (distance _at:snap-p1 _at:snap-p2))))
+                  (progn
+                    (setq _at:snap-gval (distance _at:snap-p1 _at:snap-p2)
+                          _at:snap-gex
+                          (list
+                            (cons 'x1 (car _at:snap-p1)) (cons 'y1 (cadr _at:snap-p1))
+                            (cons 'x2 (car _at:snap-p2)) (cons 'y2 (cadr _at:snap-p2))
+                            (list 'bbox
+                              (list (min (car _at:snap-p1) (car _at:snap-p2))
+                                    (min (cadr _at:snap-p1) (cadr _at:snap-p2))
+                                    (max (car _at:snap-p1) (car _at:snap-p2))
+                                    (max (cadr _at:snap-p1) (cadr _at:snap-p2)))))))))
               ((= _at:snap-typ "CIRCLE")
-                (setq _at:snap-r (cdr (assoc 40 _at:snap-ed)))
-                (if (numberp _at:snap-r) (setq _at:snap-gval (* 2.0 _at:snap-r))))
+                (setq _at:snap-p1 (cdr (assoc 10 _at:snap-ed))
+                      _at:snap-r (cdr (assoc 40 _at:snap-ed)))
+                (if (and _at:snap-p1 (numberp _at:snap-r))
+                  (setq _at:snap-gval (* 2.0 _at:snap-r)
+                        _at:snap-gex
+                        (list
+                          (cons 'x (car _at:snap-p1)) (cons 'y (cadr _at:snap-p1))
+                          (cons 'radius _at:snap-r)
+                          (list 'bbox
+                            (list (- (car _at:snap-p1) _at:snap-r)
+                                  (- (cadr _at:snap-p1) _at:snap-r)
+                                  (+ (car _at:snap-p1) _at:snap-r)
+                                  (+ (cadr _at:snap-p1) _at:snap-r)))))))
               ((= _at:snap-typ "ARC")
-                (setq _at:snap-r (cdr (assoc 40 _at:snap-ed)))
-                (if (numberp _at:snap-r) (setq _at:snap-gval _at:snap-r))))
+                (setq _at:snap-p1 (cdr (assoc 10 _at:snap-ed))
+                      _at:snap-r (cdr (assoc 40 _at:snap-ed))
+                      _at:snap-a1 (cdr (assoc 50 _at:snap-ed))
+                      _at:snap-a2 (cdr (assoc 51 _at:snap-ed)))
+                (if (and _at:snap-p1 (numberp _at:snap-r))
+                  (setq _at:snap-gval _at:snap-r
+                        _at:snap-gex
+                        (append
+                          (list
+                            (cons 'x (car _at:snap-p1)) (cons 'y (cadr _at:snap-p1))
+                            (cons 'radius _at:snap-r)
+                            (list 'bbox
+                              (list (- (car _at:snap-p1) _at:snap-r)
+                                    (- (cadr _at:snap-p1) _at:snap-r)
+                                    (+ (car _at:snap-p1) _at:snap-r)
+                                    (+ (cadr _at:snap-p1) _at:snap-r))))
+                          (if (numberp _at:snap-a1) (list (cons 'start_angle _at:snap-a1)) nil)
+                          (if (numberp _at:snap-a2) (list (cons 'end_angle _at:snap-a2)) nil))))))
             (if (numberp _at:snap-gval)
               (progn
                 (setq _at:snap-gcount (1+ _at:snap-gcount))
                 (if (< (length _at:snap-geoms) ${maxGeometry})
                   (setq _at:snap-geoms
                     (cons
-                      (list
-                        (cons 'handle (if _at:snap-h _at:snap-h ""))
-                        (cons 'layer (if _at:snap-lay _at:snap-lay "0"))
-                        (cons 'type _at:snap-typ)
-                        (cons 'value _at:snap-gval))
+                      (append
+                        (list
+                          (cons 'handle (if _at:snap-h _at:snap-h ""))
+                          (cons 'layer (if _at:snap-lay _at:snap-lay "0"))
+                          (cons 'type _at:snap-typ)
+                          (cons 'value _at:snap-gval)
+                          (cons 'lineweight (if (numberp _at:snap-lw) _at:snap-lw -3)))
+                        _at:snap-gex)
                       _at:snap-geoms))
                   (setq _at:snap-gcut 1))))))
         (setq _at:snap-i (1+ _at:snap-i)))))
@@ -275,6 +369,7 @@ export function buildAuditSnapshotCode(options = {}) {
       (list 'entityCounts _at:snap-ents)
       (cons 'layerCount _at:snap-lcount)
       (list 'layerNames (reverse _at:snap-lnames))
+      (list 'layerItems (reverse _at:snap-layeritems))
       (list 'layouts _at:snap-layouts)
       (list 'blockCounts _at:snap-blks)
       (cons 'insertTotal _at:snap-icount)
@@ -378,6 +473,7 @@ export async function drawingAuditSnapshot(params = {}) {
       measurement: Number(ciGet(d, 'measurement')) || 0,
       text: String(ciGet(d, 'text') || ''),
       dimtype: Number(ciGet(d, 'dimtype')) || 0,
+      lineweight: Number.isFinite(Number(ciGet(d, 'lineweight'))) ? Number(ciGet(d, 'lineweight')) : null,
     }));
     let frames = { available: false, count: 0, unmatchedCount: 0, frames: [] };
     if (includeFrames) {
@@ -406,24 +502,44 @@ export async function drawingAuditSnapshot(params = {}) {
       layers: {
         count: Number(ciGet(raw, 'layerCount')) || 0,
         names: Array.isArray(rawLayerNames) ? rawLayerNames.map(String) : [],
+        items: alistItems(ciGet(raw, 'layerItems')).map((l) => ({
+          name: String(ciGet(l, 'name') || ''),
+          color: Number.isFinite(Number(ciGet(l, 'color'))) ? Number(ciGet(l, 'color')) : null,
+          linetype: ciGet(l, 'linetype') != null ? String(ciGet(l, 'linetype')) : null,
+          off: Boolean(ciGet(l, 'off')),
+          frozen: Boolean(ciGet(l, 'frozen')),
+          lineweight: Number.isFinite(Number(ciGet(l, 'lineweight'))) ? Number(ciGet(l, 'lineweight')) : null,
+        })),
       },
       layouts: Array.isArray(rawLayouts) ? rawLayouts.map(String) : [],
       inserts: {
         total: Number(ciGet(raw, 'insertTotal')) || 0,
         truncated: Boolean(ciGet(raw, 'insertsTruncated')),
         byBlock: rawBlockCounts ? alistToObject(rawBlockCounts) : {},
-        items: alistItems(rawInserts).map((i) => ({
-          handle: String(ciGet(i, 'handle') || ''),
-          name: String(ciGet(i, 'name') || ''),
-          layer: String(ciGet(i, 'layer') || ''),
-          attributes: ciGet(i, 'attributes')
-            ? Object.fromEntries(
-                Object.entries(alistToObject(ciGet(i, 'attributes')))
-                  .slice(0, 50)
-                  .map(([k, v]) => [String(k).slice(0, 64), String(v ?? '').slice(0, 200)]),
-              )
-            : {},
-        })),
+        items: alistItems(rawInserts).map((i) => {
+          const ib = ciGet(i, 'bbox');
+          const row = {
+            handle: String(ciGet(i, 'handle') || ''),
+            name: String(ciGet(i, 'name') || ''),
+            layer: String(ciGet(i, 'layer') || ''),
+            attributes: ciGet(i, 'attributes')
+              ? Object.fromEntries(
+                  Object.entries(alistToObject(ciGet(i, 'attributes')))
+                    .slice(0, 50)
+                    .map(([k, v]) => [String(k).slice(0, 64), String(v ?? '').slice(0, 200)]),
+                )
+              : {},
+          };
+          const ix = Number(ciGet(i, 'x'));
+          const iy = Number(ciGet(i, 'y'));
+          const irot = Number(ciGet(i, 'rotation'));
+          const ilw = Number(ciGet(i, 'lineweight'));
+          if (Number.isFinite(ix) && Number.isFinite(iy)) { row.x = ix; row.y = iy; }
+          if (Number.isFinite(irot)) row.rotation = irot;
+          if (Number.isFinite(ilw)) row.lineweight = ilw;
+          if (Array.isArray(ib) && ib.length >= 4) row.bbox = ib.slice(0, 4).map((v) => Number(v) || 0);
+          return row;
+        }),
       },
       texts: {
         total: Number(ciGet(raw, 'textTotal')) || 0,
@@ -437,6 +553,7 @@ export async function drawingAuditSnapshot(params = {}) {
           style: String(ciGet(t, 'style') || ''),
           x: Number(ciGet(t, 'x')) || 0,
           y: Number(ciGet(t, 'y')) || 0,
+          lineweight: Number.isFinite(Number(ciGet(t, 'lineweight'))) ? Number(ciGet(t, 'lineweight')) : null,
         })),
       },
       tables: {
@@ -449,6 +566,7 @@ export async function drawingAuditSnapshot(params = {}) {
             layer: String(ciGet(t, 'layer') || ''),
             rows: Number(ciGet(t, 'rows')) || 0,
             cols: Number(ciGet(t, 'cols')) || 0,
+            lineweight: Number.isFinite(Number(ciGet(t, 'lineweight'))) ? Number(ciGet(t, 'lineweight')) : null,
             cells: Array.isArray(cells)
               ? cells.map((row) => (Array.isArray(row) ? row.map((v) => String(v ?? '').slice(0, 120)) : []))
               : [],
@@ -464,6 +582,8 @@ export async function drawingAuditSnapshot(params = {}) {
             handle: String(ciGet(p, 'handle') || ''),
             layer: String(ciGet(p, 'layer') || ''),
             area: Number(ciGet(p, 'area')) || 0,
+            closed: true,
+            lineweight: Number.isFinite(Number(ciGet(p, 'lineweight'))) ? Number(ciGet(p, 'lineweight')) : null,
             bbox: Array.isArray(bbox) && bbox.length >= 4 ? bbox.slice(0, 4).map((v) => Number(v) || 0) : null,
           };
         }),
@@ -476,12 +596,23 @@ export async function drawingAuditSnapshot(params = {}) {
       geometry: {
         total: Number(ciGet(raw, 'geometryTotal')) || 0,
         truncated: Boolean(ciGet(raw, 'geometryTruncated')),
-        items: alistItems(rawGeometry).map((g) => ({
-          handle: String(ciGet(g, 'handle') || ''),
-          layer: String(ciGet(g, 'layer') || ''),
-          type: String(ciGet(g, 'type') || ''),
-          value: Number(ciGet(g, 'value')) || 0,
-        })),
+        items: alistItems(rawGeometry).map((g) => {
+          const row = {
+            handle: String(ciGet(g, 'handle') || ''),
+            layer: String(ciGet(g, 'layer') || ''),
+            type: String(ciGet(g, 'type') || ''),
+            value: Number(ciGet(g, 'value')) || 0,
+          };
+          for (const k of ['x', 'y', 'x1', 'y1', 'x2', 'y2', 'radius', 'start_angle', 'end_angle']) {
+            const v = Number(ciGet(g, k));
+            if (Number.isFinite(v) && ciGet(g, k) !== undefined) row[k] = v;
+          }
+          const lw = Number(ciGet(g, 'lineweight'));
+          if (Number.isFinite(lw)) row.lineweight = lw;
+          const gb = ciGet(g, 'bbox');
+          if (Array.isArray(gb) && gb.length >= 4) row.bbox = gb.slice(0, 4).map((v) => Number(v) || 0);
+          return row;
+        }),
       },
       frames,
       limits: {
@@ -598,19 +729,23 @@ function deriveRooms(polygonItems, textItems) {
   const rooms = [];
   polygonItems.forEach((p, idx) => {
     const layer = safeString(p?.layer);
-    if (!isRoomLayer(layer)) return;
     const bbox = bboxFrom(p?.bbox);
     const area = finiteNumber(p?.area);
     if (!bbox.length || area === null || area <= 0) return;
     const inside = textItems.filter(
       (t) => textInsideBBox(t, bbox) && !isNumericLabel(t?.text),
     );
+    const onRoomLayer = isRoomLayer(layer);
+    // 房间图层可直接推导；墙/边界图层仅在 bbox 内存在非数值名称文字时推导，
+    // 避免把结构/构造闭合线误当房间（保守启发式）。
+    if (!onRoomLayer && inside.length === 0) return;
     const nameText = inside.find((t) => isRoomLayer(t?.layer)) || inside[0];
     const handle = safeString(p?.handle);
     const name = nameText
       ? safeString(nameText.text).trim().slice(0, 120)
       : (handle ? `ROOM-${handle}` : `ROOM-${idx + 1}`);
-    const confidence = nameText ? (isRoomLayer(nameText.layer) ? 0.9 : 0.7) : 0.5;
+    const baseConf = nameText ? (isRoomLayer(nameText.layer) ? 0.9 : 0.7) : 0.5;
+    const confidence = onRoomLayer ? baseConf : Math.max(0.4, baseConf - 0.15);
     rooms.push({
       id: `R${rooms.length + 1}`,
       name,
@@ -618,7 +753,7 @@ function deriveRooms(polygonItems, textItems) {
       layer,
       area,
       bbox,
-      confidence,
+      confidence: Number(confidence.toFixed(2)),
     });
   });
   return rooms;
@@ -650,7 +785,34 @@ function extractWidth(attribs) {
   return null;
 }
 
-function deriveDoorsWindows(insertItems) {
+/** 从门窗块名解析模数尺寸（如 M1021 → 1000，C1515 → 1500）作为属性缺失时的回退。 */
+function widthFromBlockName(name) {
+  const t = safeString(name).toUpperCase().replace(/\s+/g, '');
+  if (!t) return null;
+  let m = t.match(/^(?:FM|JLM|TLM|PM|M)(\d{2})(\d{2})(?:\D|$)/);
+  if (m) return Number(m[1]) * 100;
+  m = t.match(/^(?:TC|BC|LC|GC|C)(\d{2})(\d{2})(?:\D|$)/);
+  if (m) return Number(m[1]) * 100;
+  return null;
+}
+
+function roomForInsert(ins, rooms) {
+  const bbox = bboxFrom(ins?.bbox);
+  let px = finiteNumber(ins?.x);
+  let py = finiteNumber(ins?.y);
+  if (bbox.length) {
+    px = (bbox[0] + bbox[2]) / 2;
+    py = (bbox[1] + bbox[3]) / 2;
+  }
+  if (px === null || py === null) return null;
+  const hits = rooms.filter((r) => bboxFrom(r?.bbox).length === 4
+    && px >= r.bbox[0] && px <= r.bbox[2] && py >= r.bbox[1] && py <= r.bbox[3]);
+  if (!hits.length) return null;
+  hits.sort((a, b) => (finiteNumber(a.area) || Infinity) - (finiteNumber(b.area) || Infinity));
+  return safeString(hits[0].name) || null;
+}
+
+function deriveDoorsWindows(insertItems, rooms = []) {
   const doors = [];
   const windows = [];
   for (const ins of insertItems) {
@@ -663,11 +825,18 @@ function deriveDoorsWindows(insertItems) {
       handle,
       type,
       layer,
-      room: null,
+      room: roomForInsert(ins, rooms),
       confidence: hit.confidence,
     };
-    const width = extractWidth(ins?.attributes);
+    let width = extractWidth(ins?.attributes);
+    if (width !== null) item.width_source = 'attribute';
+    if (width === null) {
+      width = widthFromBlockName(type);
+      if (width !== null) item.width_source = 'block_name';
+    }
     if (width !== null) item.width = width;
+    const ib = bboxFrom(ins?.bbox);
+    if (ib.length) item.bbox = ib;
     if (hit.kind === 'door') doors.push(item);
     else windows.push(item);
   }
@@ -700,6 +869,17 @@ function deriveGrids(textItems) {
   return grids;
 }
 
+function validTitleDate(value) {
+  const t = safeString(value).trim();
+  if (!t) return true;
+  const m = t.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/) || t.match(/^(\d{4})(\d{2})(\d{2})$/);
+  if (!m) return false;
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
+}
+
 function deriveIssues(frames, entities) {
   const issues = [];
   for (const frame of frames) {
@@ -725,6 +905,31 @@ function deriveIssues(frames, entities) {
       suggestion: '补齐图签字段或确认图签属性映射',
       category: 'titleblock',
     });
+  }
+  // 图签日期格式/真实日期校验（参考治理规则 GOV-TITLE-DATE）
+  for (const frame of frames) {
+    const tb = frame.titleblock;
+    if (!tb || typeof tb !== 'object' || Array.isArray(tb)) continue;
+    const dateEntry = Object.entries(tb).find(([k, v]) => TITLEBLOCK_FIELD_GROUPS[3].re.test(k)
+      && safeString(v).trim() !== '');
+    if (!dateEntry) continue;
+    if (!validTitleDate(dateEntry[1])) {
+      issues.push({
+        rule_id: 'GOV-TITLE-DATE',
+        severity: 'warning',
+        message: `图签日期 ${safeString(dateEntry[1])} 格式或日期非法（需 YYYY-MM-DD/YYYYMMDD）`,
+        evidence: {
+          handles: [safeString(frame.handle)].filter(Boolean),
+          frame_handle: safeString(frame.handle),
+          frame_name: safeString(frame.name),
+          value: safeString(dateEntry[1]),
+        },
+        source: 'mcp-server:drawing_extract_facts',
+        confidence: 0.9,
+        suggestion: '修正图签日期为合法格式',
+        category: 'titleblock',
+      });
+    }
   }
   const zeroLayer = entities.filter((e) => e.layer === '0' && e.type !== 'INSERT');
   if (zeroLayer.length > 0) {
@@ -766,10 +971,26 @@ export function factsFromSnapshot(snapshot = {}) {
     };
   });
 
-  const layerNames = asArray(asObject(s.layers).names)
+  const layerItemsRaw = asArray(asObject(s.layers).items).map(asObject);
+  const layerInfo = new Map();
+  for (const li of layerItemsRaw) {
+    const nm = safeString(li.name);
+    if (nm) layerInfo.set(nm, li);
+  }
+  let layerNames = asArray(asObject(s.layers).names)
     .map((name) => safeString(name))
     .filter(Boolean);
-  const layers = layerNames.map((name) => ({ name, count: 0 }));
+  if (!layerNames.length) layerNames = Array.from(layerInfo.keys());
+  const layers = layerNames.map((name) => {
+    const info = layerInfo.get(name) || {};
+    const row = { name, count: 0 };
+    if (info.color !== undefined && info.color !== null && Number.isFinite(Number(info.color))) row.color = Number(info.color);
+    if (info.linetype) row.linetype = safeString(info.linetype);
+    if (info.frozen !== undefined) row.frozen = Boolean(info.frozen);
+    if (info.off !== undefined) row.off = Boolean(info.off);
+    if (info.lineweight !== undefined && info.lineweight !== null && Number.isFinite(Number(info.lineweight))) row.lineweight = Number(info.lineweight);
+    return row;
+  });
 
   const insertItems = asArray(asObject(s.inserts).items).map(asObject);
   const textItems = asArray(asObject(s.texts).items).map(asObject);
@@ -779,43 +1000,75 @@ export function factsFromSnapshot(snapshot = {}) {
   const geometryItems = asArray(asObject(s.geometry).items).map(asObject);
 
   const entities = [];
+  const pushLineweight = (row, src) => {
+    const lw = finiteNumber(src?.lineweight);
+    if (lw !== null && lw !== -3) row.lineweight = lw;
+  };
   for (const i of insertItems) {
-    entities.push({
+    const row = {
       type: 'INSERT',
       handle: safeString(i.handle),
       layer: safeString(i.layer),
       block: safeString(i.name),
       attribs: asObject(i.attributes),
-    });
+    };
+    const ib = bboxFrom(i.bbox);
+    if (ib.length) row.bbox = ib;
+    const ix = finiteNumber(i.x), iy = finiteNumber(i.y);
+    if (ix !== null && iy !== null) row.geometry = { ...(row.geometry || {}), x: ix, y: iy };
+    const rot = finiteNumber(i.rotation);
+    if (rot !== null) row.geometry = { ...(row.geometry || {}), rotation: rot };
+    pushLineweight(row, i);
+    entities.push(row);
   }
   for (const t of textItems) {
-    entities.push({
+    const row = {
       type: safeString(t.type, 'TEXT'),
       handle: safeString(t.handle),
       layer: safeString(t.layer),
       text: safeString(t.text),
-    });
+    };
+    pushLineweight(row, t);
+    entities.push(row);
   }
   for (const t of tableItems) {
-    entities.push({ type: 'ACAD_TABLE', handle: safeString(t.handle), layer: safeString(t.layer) });
+    const row = { type: 'ACAD_TABLE', handle: safeString(t.handle), layer: safeString(t.layer) };
+    pushLineweight(row, t);
+    entities.push(row);
   }
   for (const d of dimItems) {
-    entities.push({ type: 'DIMENSION', handle: safeString(d.handle), layer: safeString(d.layer) });
+    const row = { type: 'DIMENSION', handle: safeString(d.handle), layer: safeString(d.layer) };
+    pushLineweight(row, d);
+    entities.push(row);
   }
   for (const p of polygonItems) {
-    entities.push({
+    const row = {
       type: 'LWPOLYLINE',
       handle: safeString(p.handle),
       layer: safeString(p.layer),
       bbox: bboxFrom(p.bbox),
-    });
+      geometry: { closed: p.closed === undefined ? true : Boolean(p.closed) },
+    };
+    if (finiteNumber(p.area) !== null) row.geometry.area = finiteNumber(p.area);
+    pushLineweight(row, p);
+    entities.push(row);
   }
   for (const g of geometryItems) {
-    entities.push({
+    const row = {
       type: safeString(g.type, 'GEOMETRY'),
       handle: safeString(g.handle),
       layer: safeString(g.layer),
-    });
+    };
+    const gb = bboxFrom(g.bbox);
+    if (gb.length) row.bbox = gb;
+    const geom = {};
+    for (const k of ['x', 'y', 'x1', 'y1', 'x2', 'y2', 'radius', 'start_angle', 'end_angle']) {
+      const n = finiteNumber(g[k]);
+      if (n !== null) geom[k] = n;
+    }
+    if (Object.keys(geom).length) row.geometry = geom;
+    pushLineweight(row, g);
+    entities.push(row);
   }
 
   const layerCounts = {};
@@ -887,7 +1140,7 @@ export function factsFromSnapshot(snapshot = {}) {
 
   // 语义对象（rooms/doors/windows/grids）与带证据问题（issues）：保守启发式
   const rooms = deriveRooms(polygonItems, textItems);
-  const { doors, windows } = deriveDoorsWindows(insertItems);
+  const { doors, windows } = deriveDoorsWindows(insertItems, rooms);
   const grids = deriveGrids(textItems);
   const issues = deriveIssues(frames, entities);
 
@@ -939,10 +1192,11 @@ export function factsFromSnapshot(snapshot = {}) {
       extractor_version: 'mcp-server',
       note: '确定性实体事实 + 保守启发式语义推导（rooms/doors/windows/grids/issues）；无法确定时留空，不臆造；自检不替代专业审查',
       heuristics: [
-        'rooms: 图层含 room/space/zone/area/房间/空间 的闭合多段线；名称取 bbox 内非数值文字，无则用 handle 派生',
-        'doors/windows: 块名/图层（及属性文本）匹配 door/门/M#### 或 window/窗/C####；宽度取属性 width/宽',
+        'rooms: 房间图层（room/space/zone/area/房间/空间）的闭合多段线，或墙/边界图层上 bbox 内含非数值房名的闭合多段线；名称取 bbox 内文字，无则用 handle 派生',
+        'doors/windows: 块名/图层（及属性文本）匹配 door/门/M#### 或 window/窗/C####；宽度优先属性 width/宽，缺失时按块名模数（如 M1021→1000、C1515→1500）回退；按中心点落入房间 bbox 关联 room',
         'grids: 轴网图层（axis/grid/轴）上的短编号文字；数字→vertical，字母→horizontal',
-        'issues: 图签缺字段（TITLEBLOCK-MISSING-FIELD）、图层 0 上的非块图元（LAYER-ZERO-ENTITY）',
+        'issues: 图签缺字段（TITLEBLOCK-MISSING-FIELD）、图签日期非法（GOV-TITLE-DATE）、图层 0 上的非块图元（LAYER-ZERO-ENTITY）',
+        'geometry: LINE/CIRCLE/ARC/INSERT/LWPOLYLINE 带 bbox/端点/圆心半径/闭合标记；线宽按图元 370 组码并回退 ByLayer 图层线宽',
         'layers[].count 来自抽样实体明细，超过快照上限时可能小于真实值',
       ],
       disclaimer: '自检结果，不替代专业审查',

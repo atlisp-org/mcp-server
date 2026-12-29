@@ -235,6 +235,53 @@ describe('review-handlers · factsFromSnapshot 语义推导与自检', () => {
     expect(facts.rooms[0].confidence).toBe(0.5);
   });
 
+  it('增强识图：图层明细、几何/线宽、块名模数、房间归属与图签日期校验', () => {
+    const snap = buildSnapshot();
+    snap.layers = {
+      count: 5,
+      names: ['0', 'WALL', 'ROOM', 'DOOR', 'WINDOW'],
+      items: [
+        { name: 'WALL', color: 7, linetype: 'Continuous', off: false, frozen: false, lineweight: 25 },
+        { name: 'ROOM', color: 3, linetype: 'Continuous', off: false, frozen: false, lineweight: 18 },
+      ],
+    };
+    snap.polygons.items = [{ handle: 'P1', layer: 'WALL', area: 24, bbox: [0, 0, 6000, 4000] }];
+    snap.texts.items = [
+      { handle: 'T1', layer: 'TEXT', type: 'TEXT', text: '办公室', height: 3.5, x: 2000, y: 1500 },
+      { handle: 'T2', layer: 'AXIS', type: 'TEXT', text: '1', height: 4, x: 0, y: 0 },
+    ];
+    snap.inserts.items = [
+      { handle: 'D1', name: 'M1021', layer: 'DOOR', attributes: {}, bbox: [1000, 0, 2000, 200] },
+      { handle: 'W1', name: 'C1515', layer: 'WINDOW', attributes: {}, bbox: [3500, 0, 5000, 0] },
+    ];
+    snap.geometry = {
+      total: 2,
+      items: [
+        { handle: 'L1', layer: 'WALL', type: 'LINE', value: 6000, x1: 0, y1: 0, x2: 6000, y2: 0, bbox: [0, 0, 6000, 0], lineweight: 25 },
+        { handle: 'C1', layer: 'WALL', type: 'CIRCLE', value: 400, x: 100, y: 100, radius: 200, bbox: [-100, -100, 300, 300], lineweight: 25 },
+      ],
+    };
+    snap.frames.frames[0].fields = { title: '首层平面图', number: 'A-01', scale: '1:100', date: '2026-13-40' };
+    const facts = factsFromSnapshot(snap);
+    expect(facts.layers.find((l) => l.name === 'WALL')).toMatchObject({ color: 7, lineweight: 25 });
+    expect(facts.rooms).toHaveLength(1);
+    expect(facts.rooms[0]).toMatchObject({ name: '办公室', layer: 'WALL' });
+    expect(facts.rooms[0].confidence).toBeLessThan(0.9);
+    expect(facts.doors).toEqual([
+      expect.objectContaining({ handle: 'D1', width: 1000, width_source: 'block_name', room: '办公室', bbox: [1000, 0, 2000, 200] }),
+    ]);
+    expect(facts.windows[0]).toMatchObject({ width: 1500, width_source: 'block_name', room: '办公室' });
+    const line = facts.entities.find((e) => e.handle === 'L1');
+    expect(line).toMatchObject({ bbox: [0, 0, 6000, 0], lineweight: 25, geometry: { x1: 0, y1: 0, x2: 6000, y2: 0 } });
+    const circle = facts.entities.find((e) => e.handle === 'C1');
+    expect(circle.geometry).toMatchObject({ x: 100, y: 100, radius: 200 });
+    expect(facts.issues.find((i) => i.rule_id === 'GOV-TITLE-DATE')).toMatchObject({
+      severity: 'warning',
+      evidence: expect.objectContaining({ value: '2026-13-40' }),
+    });
+    expect(validateDrawingFacts(facts).valid).toBe(true);
+  });
+
   it('空/异常 snapshot 安全处理且输出契约合规', () => {
     for (const input of [{}, null, undefined, 'bad', [], { layers: 'x', texts: { items: 'x' }, polygons: { items: [null, 'x'] } }]) {
       const facts = factsFromSnapshot(input);

@@ -62,6 +62,10 @@ describe('review-handlers · drawing_audit_snapshot', () => {
     expect(code).toContain('LWPOLYLINE');
     expect(code).toContain('polygonsTruncated');
     expect(code).toContain('(length _at:snap-tables) 10');
+    expect(code).toContain('layerItems');
+    expect(code).toContain('vla-getboundingbox');
+    expect(code).toContain('lineweight');
+    expect(code).toContain('start_angle');
     expect(code).not.toContain('entmod');
     expect(code).not.toContain('entdel');
   });
@@ -129,6 +133,38 @@ describe('review-handlers · drawing_audit_snapshot', () => {
     expect(p.frames.frames[0].bbox).toEqual([0, 0, 841000, 594000]);
     expect(p.frames.frames[0].fields.title).toBe('首层平面图');
     expect(JSON.parse(r.content[0].text)).toEqual(p);
+  });
+
+  it('解析增强识图字段：图层明细/门窗块框与线宽/几何坐标/线宽', async () => {
+    mockSendCommandWithResult.mockResolvedValueOnce(
+      '((DWGNAME . "rich.dwg") (DWGPATH . "C:/rich.dwg") (INSUNITS . 4) (CURRENTLAYOUT . "Model") ' +
+        '(ENTITYCOUNT . 3) (ENTITIESNIL) (LAYERCOUNT . 2) (LAYERNAMES ("0" "WALL")) ' +
+        '(LAYERITEMS (((NAME . "0") (COLOR . 7) (LINETYPE . "Continuous") (OFF . nil) (FROZEN . nil) (LINEWEIGHT . -3)) ' +
+        '((NAME . "WALL") (COLOR . 3) (LINETYPE . "Continuous") (OFF . T) (FROZEN . T) (LINEWEIGHT . 25)))) ' +
+        '(LAYOUTS ("Model")) (BLOCKCOUNTS ((M1021 . 1))) (INSERTTOTAL . 1) ' +
+        '(INSERTS (((HANDLE . "D1") (NAME . "M1021") (LAYER . "DOOR") (LINEWEIGHT . 25) (X . 1500.0) (Y . 100.0) (ROTATION . 0.5) (BBOX (1000.0 0.0 2000.0 200.0)) (ATTRIBUTES nil)))) ' +
+        '(INSERTSTRUNCATED . nil) (TEXTTOTAL . 0) (TEXTS nil) (TEXTSTRUNCATED . nil) ' +
+        '(TABLETOTAL . 0) (TABLES nil) (TABLESTRUNCATED . nil) ' +
+        '(POLYGONTOTAL . 0) (POLYGONS nil) (POLYGONSTRUNCATED . nil) ' +
+        '(DIMENSIONTOTAL . 0) (DIMENSIONS nil) (DIMENSIONSTRUNCATED . nil) ' +
+        '(GEOMETRYTOTAL . 1) (GEOMETRY (((HANDLE . "L1") (LAYER . "WALL") (TYPE . "LINE") (VALUE . 6000.0) (LINEWEIGHT . 25) (X1 . 0.0) (Y1 . 0.0) (X2 . 6000.0) (Y2 . 0.0) (BBOX (0.0 0.0 6000.0 0.0))))) ' +
+        '(GEOMETRYTRUNCATED . nil))',
+    );
+    const r = await drawingAuditSnapshot({ includeFrames: false });
+    expect(r.isError).toBeFalsy();
+    const p = r.structuredContent;
+    expect(p.layers.items).toEqual([
+      expect.objectContaining({ name: '0', color: 7, lineweight: -3, off: false, frozen: false }),
+      expect.objectContaining({ name: 'WALL', color: 3, lineweight: 25, off: true, frozen: true }),
+    ]);
+    expect(p.inserts.items[0]).toMatchObject({
+      handle: 'D1', name: 'M1021', layer: 'DOOR', lineweight: 25,
+      x: 1500, y: 100, rotation: 0.5, bbox: [1000, 0, 2000, 200],
+    });
+    expect(p.geometry.items[0]).toMatchObject({
+      handle: 'L1', type: 'LINE', value: 6000, lineweight: 25,
+      x1: 0, y1: 0, x2: 6000, y2: 0, bbox: [0, 0, 6000, 0],
+    });
   });
 
   it('includeFrames=false 时不调用图框识别', async () => {
