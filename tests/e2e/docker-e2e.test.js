@@ -1,14 +1,23 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import {
+  isDockerE2eEnabled,
   checkDockerAvailable,
   checkDockerComposeAvailable,
   buildImage,
   McpContainer
 } from './setup.js';
 
-const SKIP_REASON = 'Docker not available or docker compose not found';
+const E2E_ENABLED = isDockerE2eEnabled();
+const DOCKER_READY = E2E_ENABLED && checkDockerAvailable() && checkDockerComposeAvailable();
+const SKIP_REASON = E2E_ENABLED
+  ? 'Docker not available or docker compose not found'
+  : 'Docker E2E disabled (set RUN_DOCKER_E2E=1 or run npm run test:e2e:docker)';
 
-describe.sequential('MCP Server Docker E2E Tests', () => {
+if (!DOCKER_READY) {
+  console.warn(`Skipping Docker E2E tests: ${SKIP_REASON}`);
+}
+
+describe.skipIf(!DOCKER_READY).sequential('MCP Server Docker E2E Tests', () => {
   let container;
 
   /** tools/list 每页 100 条，跨页收集全部工具名 */
@@ -24,10 +33,6 @@ describe.sequential('MCP Server Docker E2E Tests', () => {
   }
 
   beforeAll(async () => {
-    if (!checkDockerAvailable() || !checkDockerComposeAvailable()) {
-      console.warn(`Skipping Docker E2E tests: ${SKIP_REASON}`);
-      return;
-    }
     buildImage();
     container = new McpContainer();
     await container.start();
@@ -302,14 +307,7 @@ describe.sequential('MCP Server Docker E2E Tests', () => {
     it('handles invalid JSON-RPC message gracefully', async () => {
       if (!container) return;
       // Write raw invalid JSON to stdin
-      const id = 9999;
       const badMsg = 'not-valid-json\n';
-      const message = JSON.stringify({
-        jsonrpc: '2.0',
-        id,
-        method: 'invalid/format/test',
-        params: {}
-      }) + '\n';
 
       // Send valid request after to confirm server still alive
       container.child.stdin.write(badMsg);

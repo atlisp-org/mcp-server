@@ -5,6 +5,11 @@ import { fileURLToPath } from 'url';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = resolve(__dirname, '..', '..');
 
+/** Docker E2E 必须显式启用（RUN_DOCKER_E2E=1 或 npm run test:e2e:docker） */
+export function isDockerE2eEnabled(env = process.env) {
+  return env.RUN_DOCKER_E2E === '1';
+}
+
 export function checkDockerAvailable() {
   try {
     execSync('docker info', { stdio: 'ignore' });

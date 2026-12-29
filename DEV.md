@@ -266,17 +266,25 @@ docker run -e TRANSPORT=stdio atlisp-mcp
 ## 测试
 
 ```bash
-# 运行所有测试
+# 运行单元/集成测试（默认排除 tests/e2e/）
 npm test
+npm run test:unit
 
 # 监视模式
 npm run test:watch
 
 # 覆盖率报告（coverage/ 目录，含 text/html/lcov）
 npm run test:coverage
+
+# E2E（tests/e2e/，显式触发）
+npm run test:e2e
+
+# Docker E2E（构建测试镜像并以 RUN_DOCKER_E2E=1 运行）
+npm run test:e2e:docker
 ```
 
-测试文件位于 `tests/` 目录，使用 vitest（配置见 `vitest.config.js`）。
+测试文件位于 `tests/` 目录，使用 vitest（配置见 `vitest.config.js`；E2E 使用 `vitest.e2e.config.js`）。
+默认 `npm test` 不包含 `tests/e2e/` 下的 Docker/HTTP E2E，Docker 用例还需 `RUN_DOCKER_E2E=1` 才会执行。
 
 ## Lint
 
