@@ -57,6 +57,7 @@ export const tools = [
           items: { type: 'object', description: '检查项对象 {id?, kind, params?, required?}' },
         },
         facts: { type: 'object', description: '可选 atlisp.drawing-facts.v1 对象；省略时自动调用 drawing_extract_facts 读取当前图纸' },
+        visualProvider: { type: 'object', description: '可选视觉提供方（函数或 {name?, inspect/analyze/check} 对象），用于 screenshot 检查；缺省时截图检查降级 unsupported' },
         ...SNAPSHOT_OPTION_PROPS,
       },
       required: ['checks'],
@@ -79,7 +80,7 @@ export const tools = [
   {
     name: 'drawing_check_rules',
     description:
-      '确定性规则审查入口（只读）：优先复用传入的 atlisp.drawing-facts.v1，未传则自动调用 drawing_extract_facts 读取当前图；在 JS 内执行基础规则 text-height-min、text-height-max、allowed-layers、lineweight（有数据时）、closed-polygon，并可选调用 CAD 内 at-validate 治理规则（包未加载时结构化降级，不抛异常）。输出 issues[]（rule_id/severity/evidence/source/message）与 summary，用于出图前自检/合规初筛；结果标注自检，不替代专业审查。',
+      '确定性规则审查入口（只读）：优先复用传入的 atlisp.drawing-facts.v1，未传则自动调用 drawing_extract_facts 读取当前图；在 JS 内执行基础规则 text-height-min、text-height-max、allowed-layers、lineweight（有数据时）、closed-polygon，以及专业规则 boundary-closed（闭合缺口）、bbox-overlap（重叠）、out-of-bounds（越界）、opening-owner（洞口归属）、pipe-connectivity（管线连通）、annotation-duplicate/annotation-missing（标注重复/漏标）、table-consistency（图表一致性），缺少对应数据时结构化 skipped；可选调用 CAD 内 at-validate 治理规则（包未加载时结构化降级，不抛异常）。每条 issue 含 rule_id/severity/evidence/suggestion，输出 summary，用于出图前自检/合规初筛；结果标注自检，不替代专业审查。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -87,7 +88,7 @@ export const tools = [
         profile: { type: 'string', description: '专业/规则包标识（如 arch），用于标注与透传 at-validate' },
         rules: {
           type: 'array',
-          description: '只执行指定的基础规则 id 列表（如 ["text-height-min","allowed-layers"]）；省略则执行全部内置规则',
+          description: '只执行指定的规则 id 列表（如 ["text-height-min","boundary-closed","bbox-overlap","out-of-bounds","opening-owner","pipe-connectivity","annotation-duplicate","annotation-missing","table-consistency"]）；省略则执行全部内置规则',
           items: { type: 'string', description: '基础规则 id' },
         },
         minTextHeight: { type: 'number', description: '文字高度下限（text-height-min）；mm 单位默认 2.5，其它单位不设则跳过' },
@@ -99,6 +100,13 @@ export const tools = [
         },
         minLineweight: { type: 'number', description: '最小线宽（lineweight 规则）；需 facts.entities 含 lineweight 数据' },
         maxLineweight: { type: 'number', description: '最大线宽（lineweight 规则）；需 facts.entities 含 lineweight 数据' },
+        closureTolerance: { type: 'number', description: '闭合边界首尾缺口容差（boundary-closed，默认 0.001）' },
+        minOverlapRatio: { type: 'number', description: '重叠面积占较小对象比例阈值（bbox-overlap，默认 0.01）' },
+        bounds: { type: 'array', description: '越界检查边界 [x1,y1,x2,y2]（out-of-bounds；省略时取首个图框 bbox）', items: { type: 'number' } },
+        boundsTolerance: { type: 'number', description: '越界容差（out-of-bounds，默认 0）' },
+        openingTolerance: { type: 'number', description: '洞口归属房间的边界容差（opening-owner，默认 1）' },
+        pipeTolerance: { type: 'number', description: '管线端点连通容差（pipe-connectivity，默认 1）' },
+        annotationTolerance: { type: 'number', description: '重复标注位置容差（annotation-duplicate，默认 0.5）' },
         includeAtValidate: { type: 'boolean', description: '是否调用 CAD 内 at-validate:ai-governance-json（默认 false，包未加载时结构化降级）' },
         ...SNAPSHOT_OPTION_PROPS,
       },

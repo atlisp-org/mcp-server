@@ -428,7 +428,87 @@ export async function designSpecValidate(params = {}) {
 const RULE_IDS = [
   'text-height-min', 'text-height-max', 'allowed-layers',
   'lineweight', 'closed-polygon',
+  // 专业几何/语义/标注/图表规则（P1-8）
+  'boundary-closed', 'bbox-overlap', 'out-of-bounds',
+  'opening-owner', 'pipe-connectivity',
+  'annotation-duplicate', 'annotation-missing', 'table-consistency',
 ];
+
+function rectOfBBox(raw) {
+  if (!Array.isArray(raw) || raw.length < 4) return null;
+  const nums = raw.slice(0, 4).map((v) => Number(v));
+  if (!nums.every(Number.isFinite)) return null;
+  const [x1, y1, x2, y2] = nums;
+  return [Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2)];
+}
+
+function pointsOfEntity(e) {
+  const g = asObject(e?.geometry);
+  const raw = Array.isArray(g.points) ? g.points
+    : (Array.isArray(e?.points) ? e.points : null);
+  const pts = [];
+  if (raw) {
+    for (const p of raw) {
+      if (Array.isArray(p) && p.length >= 2) {
+        const x = Number(p[0]);
+        const y = Number(p[1]);
+        if (Number.isFinite(x) && Number.isFinite(y)) pts.push([x, y]);
+      } else if (isPlainObject(p)) {
+        const x = finiteNumber(p.x);
+        const y = finiteNumber(p.y);
+        if (x !== null && y !== null) pts.push([x, y]);
+      }
+    }
+  }
+  const start = Array.isArray(g.start) ? g.start : (Array.isArray(e?.start) ? e.start : null);
+  const end = Array.isArray(g.end) ? g.end : (Array.isArray(e?.end) ? e.end : null);
+  if (pts.length === 0 && start && end) {
+    const s = [Number(start[0]), Number(start[1])];
+    const en = [Number(end[0]), Number(end[1])];
+    if (s.every(Number.isFinite) && en.every(Number.isFinite)) {
+      pts.push(s, en);
+    }
+  }
+  return pts;
+}
+
+function bboxOfEntity(e) {
+  const direct = rectOfBBox(e?.bbox) || rectOfBBox(e?.geometry?.bbox);
+  if (direct) return direct;
+  const pts = pointsOfEntity(e);
+  if (pts.length >= 2) {
+    const xs = pts.map((p) => p[0]);
+    const ys = pts.map((p) => p[1]);
+    return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+  }
+  return null;
+}
+
+function pointOfItem(item) {
+  const bbox = rectOfBBox(item?.bbox);
+  if (bbox) return { x: (bbox[0] + bbox[2]) / 2, y: (bbox[1] + bbox[3]) / 2, bbox };
+  const x = finiteNumber(item?.x);
+  const y = finiteNumber(item?.y);
+  if (x !== null && y !== null) return { x, y, bbox: null };
+  return null;
+}
+
+function overlapArea(a, b) {
+  const ix = Math.min(a[2], b[2]) - Math.max(a[0], b[0]);
+  const iy = Math.min(a[3], b[3]) - Math.max(a[1], b[1]);
+  if (ix <= 0 || iy <= 0) return 0;
+  return ix * iy;
+}
+
+function bboxArea(b) {
+  return Math.max(0, b[2] - b[0]) * Math.max(0, b[3] - b[1]);
+}
+
+function pointInBBox(x, y, b, tol = 0) {
+  return x >= b[0] - tol && x <= b[2] + tol && y >= b[1] - tol && y <= b[3] + tol;
+}
+
+const PIPE_LAYER_RE = /(^|[-_ ])(pipe|piping|plumbing|drain|supply|duct|hvac|mep|pipe_?run|管线|管道|给水|排水|暖通|风管)([-_ ]|$)/i;
 
 /**
  * 在 JS 内对 atlisp.drawing-facts.v1 执行确定性基础规则。
@@ -453,7 +533,7 @@ export function runBasicRules(facts, options = {}) {
 
   if (selected) {
     for (const id of selected) {
-      if (!RULE_IDS.includes(id)) skipped.push({ rule_id: id, reason: '未知基础规则（可选: text-height-min/text-height-max/allowed-layers/lineweight/closed-polygon）' });
+      if (!RULE_IDS.includes(id)) skipped.push({ rule_id: id, reason: `未知规则（可选: ${RULE_IDS.join('/')}）` });
     }
   }
 
@@ -614,6 +694,485 @@ export function runBasicRules(facts, options = {}) {
     }
   }
 
+  // ---- 专业规则：闭合（边界环首尾缺口 / 房间缺少有效边界） ----
+  if (wants('boundary-closed')) {
+    const tol = finiteNumber(options.closureTolerance) ?? 0.001;
+    const polygons = entities.filter((e) => {
+      const pts = pointsOfEntity(e);
+      const closed = isPlainObject(e.geometry) ? e.geometry.closed : undefined;
+      return pts.length >= 3 && closed !== true;
+    });
+    const rooms = asArray(f.rooms).filter(isPlainObject);
+    const badRooms = rooms.filter((r) => {
+      const bbox = rectOfBBox(r.bbox);
+      const area = finiteNumber(r.area);
+      return !bbox || area === null || area <= 0 || bboxArea(bbox) <= 0;
+    });
+    if (polygons.length === 0 && rooms.length === 0) {
+      skipped.push({ rule_id: 'boundary-closed', reason: 'facts 未提供边界点集（geometry.points/closed）或房间边界，跳过' });
+    } else {
+      executed.push('boundary-closed');
+      const gaps = [];
+      for (const e of polygons) {
+        const pts = pointsOfEntity(e);
+        const first = pts[0];
+        const last = pts[pts.length - 1];
+        const gap = Math.hypot(first[0] - last[0], first[1] - last[1]);
+        if (gap > tol) {
+          gaps.push({
+            handle: safeString(e.handle),
+            layer: safeString(e.layer),
+            type: safeString(e.type),
+            gap: Number(gap.toFixed(6)),
+            start: first,
+            end: last,
+          });
+        }
+      }
+      if (gaps.length > 0) {
+        pushIssue({
+          rule_id: 'boundary-closed',
+          severity: 'warning',
+          message: `${gaps.length} 个闭合边界首尾存在缺口（未显式闭合）`,
+          evidence: { count: gaps.length, tolerance: tol, boundaries: gaps.slice(0, 20) },
+          suggestion: '将多段线/边界首尾坐标对齐并设置闭合标记，或补齐缺失顶点',
+          category: 'geometry',
+        });
+      }
+      if (badRooms.length > 0) {
+        pushIssue({
+          rule_id: 'boundary-closed',
+          severity: 'warning',
+          message: `${badRooms.length} 个房间缺少有效闭合边界（bbox/面积无效）`,
+          evidence: {
+            count: badRooms.length,
+            rooms: badRooms.slice(0, 20).map((r) => ({
+              id: safeString(r.id),
+              name: safeString(r.name),
+              handle: safeString(r.handle),
+              bbox: rectOfBBox(r.bbox),
+              area: finiteNumber(r.area),
+            })),
+          },
+          suggestion: '检查房间边界是否闭合/图层是否正确，并补齐有效面积',
+          category: 'geometry',
+        });
+      }
+    }
+  }
+
+  // ---- 专业规则：重叠（房间/同层实体 bbox 重叠） ----
+  if (wants('bbox-overlap')) {
+    const minRatio = finiteNumber(options.minOverlapRatio) ?? 0.01;
+    const rooms = asArray(f.rooms).filter(isPlainObject);
+    const pairs = [];
+    const scanPairs = (items, kind) => {
+      for (let i = 0; i < items.length; i += 1) {
+        const a = items[i];
+        const ab = rectOfBBox(a.bbox);
+        if (!ab) continue;
+        for (let j = i + 1; j < items.length; j += 1) {
+          const b = items[j];
+          if (kind === 'entities' && safeString(a.layer) !== safeString(b.layer)) continue;
+          const bb = rectOfBBox(b.bbox);
+          if (!bb) continue;
+          const inter = overlapArea(ab, bb);
+          if (inter <= 0) continue;
+          const minArea = Math.min(bboxArea(ab), bboxArea(bb));
+          const ratio = minArea > 0 ? inter / minArea : 0;
+          if (ratio < minRatio) continue;
+          pairs.push({
+            kind,
+            a: { handle: safeString(a.handle), layer: safeString(a.layer), name: safeString(a.name || a.id) },
+            b: { handle: safeString(b.handle), layer: safeString(b.layer), name: safeString(b.name || b.id) },
+            overlap_area: Number(inter.toFixed(6)),
+            ratio: Number(ratio.toFixed(4)),
+            bbox_a: ab,
+            bbox_b: bb,
+          });
+        }
+      }
+    };
+    if (rooms.length > 0) scanPairs(rooms, 'rooms');
+    const withBbox = entities.filter((e) => {
+      const t = safeString(e.type).toUpperCase();
+      return t !== 'TEXT' && t !== 'MTEXT' && rectOfBBox(e.bbox) !== null;
+    });
+    if (rooms.length === 0 && withBbox.length < 2) {
+      skipped.push({ rule_id: 'bbox-overlap', reason: 'facts 缺少可比较的多个房间/实体 bbox，跳过' });
+    } else {
+      executed.push('bbox-overlap');
+      if (withBbox.length >= 2) scanPairs(withBbox, 'entities');
+      if (pairs.length > 0) {
+        pushIssue({
+          rule_id: 'bbox-overlap',
+          severity: 'warning',
+          message: `${pairs.length} 对房间/同层图元边界范围重叠`,
+          evidence: { count: pairs.length, min_overlap_ratio: minRatio, pairs: pairs.slice(0, 20) },
+          suggestion: '核对重叠对象是否为重复绘制或空间冲突，必要时调整位置/边界或合并',
+          category: 'geometry',
+        });
+      }
+    }
+  }
+
+  // ---- 专业规则：越界（图元/房间/文字超出图框或指定范围） ----
+  if (wants('out-of-bounds')) {
+    let container = rectOfBBox(options.bounds) || rectOfBBox(options.container);
+    let frameHandle = null;
+    if (!container) {
+      const frame = asArray(f.frames).filter(isPlainObject).find((fr) => rectOfBBox(fr.bbox));
+      if (frame) {
+        container = rectOfBBox(frame.bbox);
+        frameHandle = safeString(frame.handle) || null;
+      }
+    }
+    if (!container) {
+      skipped.push({ rule_id: 'out-of-bounds', reason: 'facts 缺少图框 bbox 且未指定 bounds/container，跳过' });
+    } else {
+      executed.push('out-of-bounds');
+      const tol = finiteNumber(options.boundsTolerance) ?? 0;
+      const outside = [];
+      const insideCheck = (label, id, bbox) => {
+        const b = rectOfBBox(bbox);
+        if (!b) return;
+        if (b[0] < container[0] - tol || b[1] < container[1] - tol
+          || b[2] > container[2] + tol || b[3] > container[3] + tol) {
+          outside.push({ kind: label, handle: id, bbox: b });
+        }
+      };
+      entities.forEach((e) => insideCheck('entity', safeString(e.handle), bboxOfEntity(e)));
+      asArray(f.rooms).filter(isPlainObject).forEach((r) => insideCheck('room', safeString(r.handle || r.id), r.bbox));
+      texts.forEach((t) => {
+        const x = finiteNumber(t.x);
+        const y = finiteNumber(t.y);
+        if (x !== null && y !== null && !pointInBBox(x, y, container, tol)) {
+          outside.push({ kind: 'text', handle: safeString(t.handle), x, y });
+        }
+      });
+      if (outside.length > 0) {
+        pushIssue({
+          rule_id: 'out-of-bounds',
+          severity: 'warning',
+          message: `${outside.length} 个对象超图框/边界范围`,
+          evidence: {
+            count: outside.length,
+            frame_handle: frameHandle,
+            container,
+            tolerance: tol,
+            items: outside.slice(0, 20),
+          },
+          suggestion: '移动越界对象到图框范围内，或确认其是否属于其它布局/图纸',
+          category: 'geometry',
+        });
+      }
+    }
+  }
+
+  // ---- 专业规则：洞口归属（门窗归属房间/是否落在有效房间边界内） ----
+  if (wants('opening-owner')) {
+    const rooms = asArray(f.rooms).filter(isPlainObject).filter((r) => rectOfBBox(r.bbox));
+    const openings = [
+      ...asArray(f.doors).filter(isPlainObject).map((d) => ({ ...d, kind: 'door' })),
+      ...asArray(f.windows).filter(isPlainObject).map((w) => ({ ...w, kind: 'window' })),
+    ];
+    if (rooms.length === 0 || openings.length === 0) {
+      skipped.push({ rule_id: 'opening-owner', reason: 'facts 缺少房间或门窗洞口数据，跳过' });
+    } else {
+      executed.push('opening-owner');
+      const tol = finiteNumber(options.openingTolerance) ?? 1;
+      const located = openings.filter((o) => o.room != null || pointOfItem(o));
+      if (located.length === 0) {
+        skipped.push({ rule_id: 'opening-owner', reason: '门窗洞口缺少定位信息（bbox/x/y）且未指定 room，跳过归属判定' });
+      } else {
+        const roomIdSet = new Set();
+        for (const r of rooms) {
+          for (const key of [r.id, r.name, r.handle]) {
+            if (safeString(key)) roomIdSet.add(safeString(key).toLowerCase());
+          }
+        }
+        const orphan = [];
+        for (const o of located) {
+          const explicit = o.room != null && safeString(o.room) !== '';
+          if (explicit && !roomIdSet.has(safeString(o.room).toLowerCase())) {
+            orphan.push({
+              handle: safeString(o.handle), type: safeString(o.type), kind: o.kind,
+              reason: 'ROOM_NOT_FOUND', room: safeString(o.room),
+            });
+            continue;
+          }
+          if (explicit && roomIdSet.has(safeString(o.room).toLowerCase())) continue;
+          const pos = pointOfItem(o);
+          if (!pos) continue;
+          const hit = rooms.find((r) => {
+            const rb = rectOfBBox(r.bbox);
+            if (pos.bbox) {
+              return overlapArea(pos.bbox, rb) > 0
+                || pointInBBox(pos.x, pos.y, rb, tol);
+            }
+            return pointInBBox(pos.x, pos.y, rb, tol);
+          });
+          if (!hit) {
+            orphan.push({
+              handle: safeString(o.handle), type: safeString(o.type), kind: o.kind,
+              reason: 'NO_ROOM_MATCH', x: pos.x, y: pos.y,
+            });
+          }
+        }
+        if (orphan.length > 0) {
+          pushIssue({
+            rule_id: 'opening-owner',
+            severity: 'warning',
+            message: `${orphan.length} 个门窗洞口未归属到有效房间`,
+            evidence: {
+              count: orphan.length,
+              tolerance: tol,
+              room_count: rooms.length,
+              openings: orphan.slice(0, 20),
+            },
+            suggestion: '将门窗移动到对应房间边界/内部，或补充/修正其房间归属标识',
+            category: 'architecture',
+          });
+        }
+      }
+    }
+  }
+
+  // ---- 专业规则：管线连通（同系统管线应形成连通网络，识别孤立段与断口） ----
+  if (wants('pipe-connectivity')) {
+    const tol = finiteNumber(options.pipeTolerance) ?? 1;
+    const sources = [
+      ...asArray(f.pipes).filter(isPlainObject),
+      ...entities.filter((e) => PIPE_LAYER_RE.test(safeString(e.layer))
+        && /^(PIPE|3DPOLYLINE|LWPOLYLINE|LINE|SPLINE|POLYLINE)$/i.test(safeString(e.type))),
+    ];
+    const pipes = sources.filter((p, i, arr) => arr.indexOf(p) === i)
+      .map((p) => {
+        const bbox = bboxOfEntity(p);
+        return { handle: safeString(p.handle), layer: safeString(p.layer), bbox };
+      })
+      .filter((p) => p.bbox);
+    if (pipes.length === 0) {
+      skipped.push({ rule_id: 'pipe-connectivity', reason: 'facts 缺少管线（pipes 或管线图层带 bbox/端点）数据，跳过' });
+    } else {
+      executed.push('pipe-connectivity');
+      const parent = pipes.map((_, i) => i);
+      const find = (i) => {
+        while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; }
+        return i;
+      };
+      const union = (a, b) => {
+        const ra = find(a);
+        const rb = find(b);
+        if (ra !== rb) parent[ra] = rb;
+      };
+      const boxesClose = (a, b) => {
+        const dx = Math.max(0, Math.max(a[0], b[0]) - Math.min(a[2], b[2]));
+        const dy = Math.max(0, Math.max(a[1], b[1]) - Math.min(a[3], b[3]));
+        return Math.hypot(dx, dy) <= tol;
+      };
+      for (let i = 0; i < pipes.length; i += 1) {
+        for (let j = i + 1; j < pipes.length; j += 1) {
+          if (pipes[i].layer && pipes[j].layer
+            && safeString(pipes[i].layer).toLowerCase() !== safeString(pipes[j].layer).toLowerCase()) continue;
+          if (boxesClose(pipes[i].bbox, pipes[j].bbox)) union(i, j);
+        }
+      }
+      const comps = new Map();
+      pipes.forEach((p, i) => {
+        const root = find(i);
+        if (!comps.has(root)) comps.set(root, []);
+        comps.get(root).push(p);
+      });
+      if (comps.size > 1) {
+        const components = Array.from(comps.values()).map((list) => ({
+          handles: list.map((p) => p.handle).filter(Boolean),
+          layers: Array.from(new Set(list.map((p) => p.layer))).slice(0, 5),
+          count: list.length,
+        })).sort((a, b) => b.count - a.count);
+        pushIssue({
+          rule_id: 'pipe-connectivity',
+          severity: 'warning',
+          message: `管线网络存在 ${comps.size} 个不连通分量`,
+          evidence: {
+            pipeline_count: pipes.length,
+            component_count: comps.size,
+            tolerance: tol,
+            components: components.slice(0, 20),
+          },
+          suggestion: '检查管线断口/未连接端点，调整端点或补充连接段使其连通',
+          category: 'mep',
+        });
+      }
+    }
+  }
+
+  // ---- 专业规则：标注重复（同内容标注在重叠位置重复） ----
+  if (wants('annotation-duplicate')) {
+    const located = texts.filter((t) => finiteNumber(t.x) !== null && finiteNumber(t.y) !== null);
+    if (located.length < 2) {
+      skipped.push({ rule_id: 'annotation-duplicate', reason: 'facts 缺少足够带坐标文字，跳过重复标注判定' });
+    } else {
+      executed.push('annotation-duplicate');
+      const tol = finiteNumber(options.annotationTolerance) ?? 0.5;
+      const dupes = [];
+      for (let i = 0; i < located.length; i += 1) {
+        const a = located[i];
+        const ca = safeString(a.content).trim().toLowerCase();
+        if (!ca) continue;
+        for (let j = i + 1; j < located.length; j += 1) {
+          const b = located[j];
+          if (safeString(b.content).trim().toLowerCase() !== ca) continue;
+          const dx = Math.abs(finiteNumber(a.x) - finiteNumber(b.x));
+          const dy = Math.abs(finiteNumber(a.y) - finiteNumber(b.y));
+          if (dx <= tol && dy <= tol) {
+            dupes.push({
+              content: safeString(a.content).slice(0, 60),
+              a: { handle: safeString(a.handle), x: finiteNumber(a.x), y: finiteNumber(a.y), layer: safeString(a.layer) },
+              b: { handle: safeString(b.handle), x: finiteNumber(b.x), y: finiteNumber(b.y), layer: safeString(b.layer) },
+            });
+          }
+        }
+      }
+      if (dupes.length > 0) {
+        pushIssue({
+          rule_id: 'annotation-duplicate',
+          severity: 'warning',
+          message: `${dupes.length} 处重复标注（内容相同且位置重叠）`,
+          evidence: { count: dupes.length, tolerance: tol, duplicates: dupes.slice(0, 20) },
+          suggestion: '删除重叠的重复标注，或合并为一条清晰标注',
+          category: 'annotation',
+        });
+      }
+    }
+  }
+
+  // ---- 专业规则：标注漏标（房间缺少名称/面积等标注） ----
+  if (wants('annotation-missing')) {
+    const rooms = asArray(f.rooms).filter(isPlainObject);
+    if (rooms.length === 0) {
+      skipped.push({ rule_id: 'annotation-missing', reason: 'facts 缺少房间数据，跳过漏标检查' });
+    } else {
+      executed.push('annotation-missing');
+      const missing = [];
+      for (const r of rooms) {
+        const name = safeString(r.name).trim();
+        const placeholder = !name || /^ROOM-/i.test(name);
+        const bbox = rectOfBBox(r.bbox);
+        const hasAreaLabel = texts.some((t) => {
+          if (!/㎡|m2|m²|area|面积/i.test(safeString(t.content))) return false;
+          const x = finiteNumber(t.x);
+          const y = finiteNumber(t.y);
+          return bbox && x !== null && y !== null && pointInBBox(x, y, bbox);
+        });
+        if (placeholder || !hasAreaLabel) {
+          missing.push({
+            id: safeString(r.id),
+            handle: safeString(r.handle),
+            name,
+            missing: [
+              ...(placeholder ? ['name'] : []),
+              ...(!hasAreaLabel ? ['area'] : []),
+            ],
+            bbox,
+          });
+        }
+      }
+      if (missing.length > 0) {
+        pushIssue({
+          rule_id: 'annotation-missing',
+          severity: 'warning',
+          message: `${missing.length} 个房间缺少名称或面积标注`,
+          evidence: { count: missing.length, rooms: missing.slice(0, 20) },
+          suggestion: '为房间补充房间名称与面积标注，并确保文字位于房间范围内',
+          category: 'annotation',
+        });
+      }
+    }
+  }
+
+  // ---- 专业规则：图表一致性（表格行数与明细/重复行/房间清单一致性） ----
+  if (wants('table-consistency')) {
+    const tables = asArray(f.tables).filter(isPlainObject);
+    if (tables.length === 0) {
+      skipped.push({ rule_id: 'table-consistency', reason: 'facts 不含表格数据，跳过图表一致性检查' });
+    } else {
+      executed.push('table-consistency');
+      const problems = [];
+      const rooms = asArray(f.rooms).filter(isPlainObject);
+      const roomNames = new Set(rooms.map((r) => safeString(r.name).trim().toLowerCase()).filter(Boolean));
+      for (const t of tables) {
+        const handle = safeString(t.handle);
+        const rows = asArray(t.rows).filter(Array.isArray);
+        const rowCount = finiteNumber(t.row_count);
+        const colCount = finiteNumber(t.col_count);
+        if (rowCount !== null && rows.length > 0 && rows.length !== rowCount) {
+          problems.push({
+            handle, type: 'ROW_COUNT_MISMATCH', row_count: rowCount, rows_length: rows.length,
+          });
+        }
+        if (rows.length > 0 && colCount !== null && colCount > 0) {
+          const badCols = rows
+            .map((row, idx) => ({ idx, len: row.length }))
+            .filter((r) => r.len !== colCount);
+          if (badCols.length > 0) {
+            problems.push({
+              handle, type: 'COLUMN_COUNT_MISMATCH', col_count: colCount, rows: badCols.slice(0, 10),
+            });
+          }
+        }
+        const seen = new Map();
+        const duplicates = [];
+        rows.forEach((row, idx) => {
+          const cells = row.map((c) => safeString(c).trim().toLowerCase());
+          if (cells.every((c) => !c)) return;
+          const key = JSON.stringify(cells);
+          if (seen.has(key)) duplicates.push({ first_row: seen.get(key), duplicate_row: idx, cells: row });
+          else seen.set(key, idx);
+        });
+        if (duplicates.length > 0) {
+          problems.push({ handle, type: 'DUPLICATE_ROW', rows: duplicates.slice(0, 10) });
+        }
+        if (rooms.length > 0 && rows.length > 0) {
+          const flat = rows.map((row) => row.map((c) => safeString(c).trim().toLowerCase()));
+          const isRoomTable = flat.some((row) => row.some((c) => /房间|room|空间|space/.test(c)))
+            || flat.some((row) => row.some((c) => roomNames.has(c)));
+          if (isRoomTable) {
+            const listed = new Set();
+            const refsMissing = [];
+            for (let idx = 0; idx < flat.length; idx += 1) {
+              for (const cell of flat[idx]) {
+                if (roomNames.has(cell)) listed.add(cell);
+                else if (/^room[-_]/i.test(cell) && !roomNames.has(cell)) {
+                  refsMissing.push({ row: idx, value: cell });
+                }
+              }
+            }
+            const missingRooms = rooms
+              .map((r) => safeString(r.name).trim())
+              .filter((n) => n && !listed.has(n.toLowerCase()));
+            if (refsMissing.length > 0) {
+              problems.push({ handle, type: 'TABLE_ROOM_NOT_FOUND', rows: refsMissing.slice(0, 10) });
+            }
+            if (listed.size > 0 && missingRooms.length > 0) {
+              problems.push({ handle, type: 'ROOM_MISSING_IN_TABLE', rooms: missingRooms.slice(0, 20) });
+            }
+          }
+        }
+      }
+      if (problems.length > 0) {
+        pushIssue({
+          rule_id: 'table-consistency',
+          severity: 'warning',
+          message: `表格存在 ${problems.length} 处与明细/房间清单不一致`,
+          evidence: { count: problems.length, problems: problems.slice(0, 20) },
+          suggestion: '更新表格行/列数据并补齐或删除与当前图纸不一致的条目',
+          category: 'schedule',
+        });
+      }
+    }
+  }
+
   return {
     issues,
     summary: { ...summarizeIssues(issues), rules_executed: executed, skipped },
@@ -721,6 +1280,14 @@ export async function drawingCheckRules(params = {}) {
     allowedLayers: params.allowedLayers,
     minLineweight: params.minLineweight,
     maxLineweight: params.maxLineweight,
+    closureTolerance: params.closureTolerance,
+    minOverlapRatio: params.minOverlapRatio,
+    bounds: params.bounds,
+    container: params.container,
+    boundsTolerance: params.boundsTolerance,
+    openingTolerance: params.openingTolerance,
+    pipeTolerance: params.pipeTolerance,
+    annotationTolerance: params.annotationTolerance,
   });
   const issues = [...basic.issues];
   let atValidate = { available: false, reason: '未请求（includeAtValidate=false）' };
@@ -988,6 +1555,14 @@ function verifyRuleSet(f, params) {
     allowedLayers: params.allowedLayers,
     minLineweight: params.minLineweight,
     maxLineweight: params.maxLineweight,
+    closureTolerance: params.closureTolerance,
+    minOverlapRatio: params.minOverlapRatio,
+    bounds: params.bounds,
+    container: params.container,
+    boundsTolerance: params.boundsTolerance,
+    openingTolerance: params.openingTolerance,
+    pipeTolerance: params.pipeTolerance,
+    annotationTolerance: params.annotationTolerance,
   });
   const errors = result.issues.filter((i) => i.severity === 'error' || i.severity === 'critical');
   const pass = errors.length === 0;

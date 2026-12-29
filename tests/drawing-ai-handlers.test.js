@@ -740,6 +740,149 @@ describe('drawing-ai · drawing_check_rules', () => {
   });
 });
 
+describe('drawing-ai · 专业规则（闭合/重叠/越界/洞口归属/管线连通/标注/图表）', () => {
+  function professionalFacts() {
+    return baseFacts({
+      frames: [{ name: 'A1', handle: 'F1', bbox: [0, 0, 100, 100] }],
+      entities: [
+        // 首尾未闭合的边界
+        { type: 'LWPOLYLINE', handle: 'B1', layer: 'WALL', geometry: { points: [[0, 0], [10, 0], [10, 10], [0, 0.5]] } },
+        // 同层重叠 bbox
+        { type: 'LWPOLYLINE', handle: 'O1', layer: 'WALL', bbox: [20, 20, 50, 50] },
+        { type: 'LWPOLYLINE', handle: 'O2', layer: 'WALL', bbox: [30, 30, 60, 60] },
+        // 越界图元
+        { type: 'LINE', handle: 'X1', layer: 'WALL', bbox: [200, 10, 220, 20] },
+        // 管线：P1-P2 连通，P3 孤立
+        { type: 'LINE', handle: 'L1', layer: 'PIPE', geometry: { start: [0, 0], end: [10, 0] } },
+        { type: 'LINE', handle: 'L2', layer: 'PIPE', geometry: { start: [10, 0], end: [10, 20] } },
+        { type: 'LINE', handle: 'L3', layer: 'PIPE', geometry: { start: [80, 80], end: [90, 80] } },
+      ],
+      rooms: [
+        { id: 'R1', name: 'ROOM-P1', handle: 'P1', layer: 'ROOM', area: 100, bbox: [0, 0, 20, 20] },
+        { id: 'R2', name: '会议室', handle: 'P2', layer: 'ROOM', area: 100, bbox: [10, 10, 30, 30] },
+        { id: 'R3', name: '走廊', handle: 'P3', layer: 'ROOM', area: 0, bbox: [0, 0, 0, 0] },
+      ],
+      doors: [
+        { handle: 'D1', type: 'DOOR', layer: 'DOOR', room: null, x: 5, y: 5 },
+        { handle: 'D2', type: 'DOOR', layer: 'DOOR', room: 'R9', x: 5, y: 5 },
+        { handle: 'D3', type: 'DOOR', layer: 'DOOR', room: null, x: 500, y: 500 },
+      ],
+      windows: [],
+      texts: [
+        { handle: 'T1', layer: 'TEXT', content: '客厅', x: 10, y: 10 },
+        { handle: 'T2', layer: 'TEXT', content: '客厅', x: 10.1, y: 10.1 },
+        { handle: 'T3', layer: 'TEXT', content: '客厅 12㎡', x: 2, y: 2 },
+      ],
+      tables: [
+        {
+          handle: 'TB1', row_count: 4, col_count: 2,
+          rows: [
+            ['房间', '面积'],
+            ['ROOM-P1', '20'],
+            ['ROOM-P1', '20'],
+          ],
+        },
+      ],
+    });
+  }
+
+  it('每项专业规则输出证据与修复建议', () => {
+    const facts = professionalFacts();
+    const r = runBasicRules(facts, {
+      rules: [
+        'boundary-closed', 'bbox-overlap', 'out-of-bounds',
+        'opening-owner', 'pipe-connectivity',
+        'annotation-duplicate', 'annotation-missing', 'table-consistency',
+      ],
+    });
+    const byRule = (id) => r.issues.filter((i) => i.rule_id === id);
+    for (const id of [
+      'boundary-closed', 'bbox-overlap', 'out-of-bounds',
+      'opening-owner', 'pipe-connectivity',
+      'annotation-duplicate', 'annotation-missing', 'table-consistency',
+    ]) {
+      expect(byRule(id).length, id).toBeGreaterThan(0);
+      expect(byRule(id)[0].evidence).toBeTruthy();
+      expect(byRule(id)[0].suggestion).toBeTruthy();
+      expect(byRule(id)[0].message).toBeTruthy();
+      expect(r.summary.rules_executed).toContain(id);
+    }
+    expect(byRule('boundary-closed')[0].evidence.boundaries).toEqual(
+      expect.arrayContaining([expect.objectContaining({ handle: 'B1', gap: expect.any(Number) })]),
+    );
+    const badBoundary = byRule('boundary-closed').find((i) => Array.isArray(i.evidence.rooms));
+    expect(badBoundary.evidence.rooms).toEqual(
+      expect.arrayContaining([expect.objectContaining({ handle: 'P3' })]),
+    );
+    const overlapPairs = byRule('bbox-overlap')[0].evidence.pairs;
+    expect(overlapPairs).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: 'rooms', a: expect.objectContaining({ handle: 'P1' }), b: expect.objectContaining({ handle: 'P2' }) }),
+      expect.objectContaining({ kind: 'entities', a: expect.objectContaining({ handle: 'O1' }), b: expect.objectContaining({ handle: 'O2' }) }),
+    ]));
+    expect(byRule('out-of-bounds')[0].evidence).toMatchObject({
+      frame_handle: 'F1', container: [0, 0, 100, 100], count: 1,
+    });
+    expect(byRule('out-of-bounds')[0].evidence.items).toEqual(expect.arrayContaining([expect.objectContaining({ handle: 'X1' })]));
+    const orphanHandles = byRule('opening-owner')[0].evidence.openings.map((o) => o.handle);
+    expect(orphanHandles).toEqual(expect.arrayContaining(['D2', 'D3']));
+    expect(orphanHandles).not.toContain('D1');
+    expect(byRule('opening-owner')[0].evidence.openings.find((o) => o.handle === 'D2').reason).toBe('ROOM_NOT_FOUND');
+    expect(byRule('opening-owner')[0].evidence.openings.find((o) => o.handle === 'D3').reason).toBe('NO_ROOM_MATCH');
+    expect(byRule('pipe-connectivity')[0].evidence.component_count).toBe(2);
+    expect(byRule('pipe-connectivity')[0].evidence.components[0].count).toBe(2);
+    expect(byRule('annotation-duplicate')[0].evidence.duplicates[0]).toMatchObject({
+      content: '客厅', a: expect.objectContaining({ handle: 'T1' }), b: expect.objectContaining({ handle: 'T2' }),
+    });
+    const missingRooms = byRule('annotation-missing')[0].evidence.rooms;
+    expect(missingRooms).toEqual(expect.arrayContaining([
+      expect.objectContaining({ handle: 'P1', missing: ['name'] }),
+      expect.objectContaining({ handle: 'P2', missing: ['area'] }),
+      expect.objectContaining({ handle: 'P3', missing: ['area'] }),
+    ]));
+    const tableProblems = byRule('table-consistency')[0].evidence.problems;
+    expect(tableProblems).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'ROW_COUNT_MISMATCH' }),
+      expect.objectContaining({ type: 'DUPLICATE_ROW' }),
+      expect.objectContaining({ type: 'ROOM_MISSING_IN_TABLE' }),
+    ]));
+  });
+
+  it('缺少专业数据时结构化 skipped 且不误报', () => {
+    const r = runBasicRules(baseFacts(), {
+      rules: [
+        'boundary-closed', 'bbox-overlap', 'opening-owner', 'pipe-connectivity',
+        'annotation-duplicate', 'annotation-missing', 'table-consistency',
+      ],
+    });
+    expect(r.issues).toEqual([]);
+    expect(r.summary.skipped.map((s) => s.rule_id)).toEqual(expect.arrayContaining([
+      'boundary-closed', 'opening-owner', 'pipe-connectivity',
+      'annotation-duplicate', 'annotation-missing', 'table-consistency',
+    ]));
+  });
+
+  it('drawing_check_rules / drawing_verify rule_set 透传规则与参数', async () => {
+    const res = await drawingCheckRules({
+      facts: professionalFacts(),
+      rules: ['out-of-bounds', 'pipe-connectivity'],
+      bounds: [0, 0, 100, 100],
+      pipeTolerance: 0.5,
+    });
+    const sc = res.structuredContent;
+    expect(sc.ok).toBe(true);
+    expect(sc.issues.map((i) => i.rule_id)).toEqual(expect.arrayContaining(['out-of-bounds', 'pipe-connectivity']));
+    expect(sc.summary.basic.rules_executed).toEqual(['out-of-bounds', 'pipe-connectivity']);
+
+    const verified = await drawingVerify({
+      facts: professionalFacts(),
+      checks: [{ id: 'r1', kind: 'rule_set', params: { rules: ['out-of-bounds', 'bbox-overlap'] } }],
+    });
+    const vs = verified.structuredContent.checks[0];
+    expect(vs.evidence.rules_executed).toEqual(expect.arrayContaining(['out-of-bounds', 'bbox-overlap']));
+    expect(vs.evidence.issue_count).toBe(2);
+  });
+});
+
 describe('drawing-ai · design_spec_apply', () => {
   beforeEach(() => {
     vi.clearAllMocks();
