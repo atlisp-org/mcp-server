@@ -28,7 +28,7 @@ import { log, error as logError } from './logger.js';
 
 import { cad } from './cad.js';
 import { setClientRoots } from './client-roots.js';
-import { getVisibleTools, toolsByName } from './tools/index.js';
+import { getVisibleToolsAsync, toolsByName } from './tools/index.js';
 import { confirmDestructive } from './elicitation.js';
 import { MCPError, ERROR_CODES, mcpErrorResponse } from './errors.js';
 
@@ -88,7 +88,7 @@ export function createMcpServer(handlers = {}) {
         const params = request.params || {};
         const cursor = decodeCursor(params.cursor);
         const PAGE_SIZE = 100;
-        const visible = getVisibleTools();
+        const visible = await getVisibleToolsAsync();
         const page = visible.slice(cursor, cursor + PAGE_SIZE);
         const nextCursor = (cursor + PAGE_SIZE < visible.length) ? encodeCursor(cursor + PAGE_SIZE) : undefined;
         return { tools: page, nextCursor };
@@ -436,9 +436,10 @@ export function createMcpServer(handlers = {}) {
             const hatchPatterns = ['ANSI31','ANSI32','ANSI33','ANSI34','ANSI35','ANSI36','ANSI37','ANSI38','AR-B816','AR-B816C','AR-B88','AR-BRELM','AR-BRSTD','AR-CONC','AR-HBONE','AR-PARQ1','AR-RROOF','AR-RSHKE','AR-SAND','BOX','BRASS','BRICK','BRSTONE','CLAY','CORK','CROSS','DASH','DOLMIT','DOTS','EARTH','ESCHER','FLEX','GRASS','GRATE','HEX','HONEY','HOUND','INSUL','LINE','MUDST','NET','NET3','PLAST','PLASTI','SACNCR','SQUARE','STARS','STEEL','SWAMP','TRANS','TRIANG','ZIGZAG'];
             for (const p of hatchPatterns) { if (p.toLowerCase().startsWith(prefix)) values.push(p); }
         } else if (ref?.type === 'tool') {
-            for (const t of getVisibleTools()) { if (t.name.toLowerCase().startsWith(prefix)) values.push(t.name); }
+            const visibleTools = await getVisibleToolsAsync();
+            for (const t of visibleTools) { if (t.name.toLowerCase().startsWith(prefix)) values.push(t.name); }
         } else if (ref?.type === 'ref/parameter') {
-            const toolDef = getVisibleTools().find(t => t.name === ref.name);
+            const toolDef = (await getVisibleToolsAsync()).find(t => t.name === ref.name);
             if (toolDef?.inputSchema?.properties) {
                 const paramName = argument.name;
                 const paramDef = toolDef.inputSchema.properties[paramName];

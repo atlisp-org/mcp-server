@@ -26,6 +26,7 @@ function copyFiles(dirName) {
   console.log(`[copy-assets] ${path.relative(root, from)} -> ${path.relative(root, to)}`);
 }
 
+copyFiles(['tools']);
 copyFiles(['html']);
 copyFiles(['handlers']);
 copyFiles(['prompts', 'definitions']);

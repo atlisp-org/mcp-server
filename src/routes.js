@@ -18,7 +18,7 @@ import { SseSession, parseLastEventId } from './sse-session.js';
 import { subscribeEvents, unsubscribeEvents } from './cad-event-bus.js';
 import { metrics, trackRequest, trackMcpMethod } from './metrics.js';
 import { createRateLimitMiddleware, getRateLimitStatus, resetRateLimit } from './rate-limiter.js';
-import { getVisibleTools, READ_ONLY_TOOLS } from './tools/index.js';
+import { getVisibleToolsAsync, READ_ONLY_TOOLS } from './tools/index.js';
 import { getApiKeyRole, canAccess, resolveApiKeyRole } from './auth.js';
 import { SERVER_VERSION } from './constants.js';
 import { pairRelay, unpairRelay, getRelayStatus } from './relay-client.js';
@@ -56,9 +56,9 @@ function loadHtml(name, replacements = {}) {
 const htmlCache = {};
 
 let cachedToolsJson = null; let cachedToolsJsonAt = 0;
-function getToolsJson() {
+async function getToolsJson() {
     if (cachedToolsJson && Date.now() - cachedToolsJsonAt < 30000) return cachedToolsJson;
-    cachedToolsJson = JSON.stringify(getVisibleTools().map(t => ({
+    cachedToolsJson = JSON.stringify((await getVisibleToolsAsync()).map(t => ({
         name: t.name, description: t.description, inputSchema: t.inputSchema
     })));
     cachedToolsJsonAt = Date.now();
@@ -350,7 +350,7 @@ export function setupRoutes(app, { registerMcpRoutes = true } = {}) {
             },
             mcp: {
                 sessions: sessionServers.size,
-                tools: getVisibleTools().length,
+                tools: (await getVisibleToolsAsync()).length,
                 sseSessions: sseCount
             },
             pool: {
@@ -392,7 +392,7 @@ export function setupRoutes(app, { registerMcpRoutes = true } = {}) {
                 },
                 cpu: process.cpuUsage(),
             },
-            mcp: { sessions: sessionServers.size, tools: getVisibleTools().length, sseSessions: sseCount },
+            mcp: { sessions: sessionServers.size, tools: (await getVisibleToolsAsync()).length, sseSessions: sseCount },
             pool: poolStats,
         });
     });
@@ -430,10 +430,10 @@ export function setupRoutes(app, { registerMcpRoutes = true } = {}) {
         res.json({ status: 'ok', message: 'Rate limit reset' });
     });
 
-    app.get('/api/docs', (req, res) => {
+    app.get('/api/docs', async (req, res) => {
         const html = loadHtml('api-docs', {
             VERSION: SERVER_VERSION,
-            TOOLS_COUNT: getVisibleTools().length,
+            TOOLS_COUNT: (await getVisibleToolsAsync()).length,
         });
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         res.send(html);
@@ -455,7 +455,7 @@ export function setupRoutes(app, { registerMcpRoutes = true } = {}) {
             SESSIONS_COUNT: sessionServers.size,
             CAD_STATUS_CLASS: cadConnected ? 'status-ok' : 'status-error',
             CAD_STATUS_TEXT: cadStatusText,
-            TOOLS_COUNT: getVisibleTools().length,
+            TOOLS_COUNT: (await getVisibleToolsAsync()).length,
         });
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         res.send(html);
@@ -463,7 +463,7 @@ export function setupRoutes(app, { registerMcpRoutes = true } = {}) {
 
     app.get('/playground', async (req, res) => {
         const html = loadHtml('playground', {
-            TOOLS_JSON: getToolsJson(),
+            TOOLS_JSON: await getToolsJson(),
         });
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         res.send(html);
