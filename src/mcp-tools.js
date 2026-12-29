@@ -585,15 +585,21 @@ export const TOOL_HANDLERS = {
 
     // === Streaming ===
     stream_entities: async (a) => {
-        const result = await streamEntitiesByType({ type: a.type, layer: a.layer, chunk: a.chunk, offset: a.offset });
+        const opts = { type: a.type, layer: a.layer, chunk: a.chunk, offset: a.offset };
+        if (a.timeoutMs !== undefined) opts.timeoutMs = a.timeoutMs;
+        const result = await streamEntitiesByType(opts);
         return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     },
     stream_text: async (a) => {
-        const result = await streamTextContent({ layer: a.layer, offset: a.offset, limit: a.limit });
+        const opts = { layer: a.layer, offset: a.offset, limit: a.limit };
+        if (a.timeoutMs !== undefined) opts.timeoutMs = a.timeoutMs;
+        const result = await streamTextContent(opts);
         return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     },
     stream_block_refs: async (a) => {
-        const result = await streamBlockRefs({ blockName: a.blockName, offset: a.offset, limit: a.limit });
+        const opts = { blockName: a.blockName, offset: a.offset, limit: a.limit };
+        if (a.timeoutMs !== undefined) opts.timeoutMs = a.timeoutMs;
+        const result = await streamBlockRefs(opts);
         return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     },
 

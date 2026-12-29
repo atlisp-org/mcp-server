@@ -9,6 +9,7 @@ vi.mock('../../src/cad.js', () => ({
 }));
 
 import { streamEntitiesByType, streamTextContent, streamBlockRefs } from '../../src/streaming.js';
+import { runWithTaskSignal } from '../../src/task-control.js';
 
 describe('streaming', () => {
     beforeEach(() => {
@@ -103,6 +104,65 @@ describe('streaming', () => {
             );
             const result = await streamEntitiesByType({ offset: 0, chunk: 100 });
             expect(result.hasMore).toBe(false);
+        });
+
+        it('大图纸分页循环不重不漏（多页收集到 total）', async () => {
+            const all = Array.from({ length: 23 }, (_, i) => ['LINE', `H${i}`, '0']);
+            mocks.sendCommandWithResult.mockImplementation(async (lisp) => {
+                const offset = Number((lisp.match(/\(setq i (\d+)\)/) || [])[1] || 0);
+                const limit = Number((lisp.match(/\(< count (\d+)\)/) || [])[1] || 100);
+                return JSON.stringify([all.length, ...all.slice(offset, offset + limit)]);
+            });
+
+            const handles = [];
+            let offset = 0;
+            let total;
+            let pages = 0;
+            for (;;) {
+                const page = await streamEntitiesByType({ offset, chunk: 5 });
+                total = page.total;
+                handles.push(...page.entities.map(e => e.handle));
+                pages += 1;
+                if (!page.hasMore) break;
+                offset += page.count;
+                if (pages > 20) throw new Error('分页未收敛');
+            }
+
+            expect(total).toBe(23);
+            expect(pages).toBe(5);
+            expect(handles).toHaveLength(23);
+            expect(new Set(handles).size).toBe(23);
+        });
+
+        it('分页参数归一化：非法 offset 归零、chunk 限制在 1..5000', async () => {
+            mocks.sendCommandWithResult.mockResolvedValue(JSON.stringify([0]));
+            await streamEntitiesByType({ offset: -5, chunk: 999999 });
+            let lisp = mocks.sendCommandWithResult.mock.calls[0][0];
+            expect(lisp).toContain('(setq i 0)');
+            expect(lisp).toContain('(< count 5000)');
+            expect(lisp).toContain('(if (>= 0 total)');
+
+            mocks.sendCommandWithResult.mockResolvedValue(JSON.stringify([0]));
+            await streamEntitiesByType({ offset: 2, chunk: 0 });
+            lisp = mocks.sendCommandWithResult.mock.calls[1][0];
+            expect(lisp).toContain('(setq i 2)');
+            expect(lisp).toContain('(< count 100)');
+        });
+
+        it('单页超时参数透传给 CAD 命令（大图纸慢扫描可调大）', async () => {
+            mocks.sendCommandWithResult.mockResolvedValue(JSON.stringify([0]));
+            await streamEntitiesByType({ timeoutMs: 120000 });
+            expect(mocks.sendCommandWithResult).toHaveBeenCalledWith(
+                expect.any(String), null, false, 120000
+            );
+        });
+
+        it('任务已取消时快速失败，不再向 CAD 发送扫描命令', async () => {
+            const controller = new AbortController();
+            controller.abort(new Error('任务被取消'));
+            await expect(runWithTaskSignal(controller.signal, () => streamEntitiesByType({})))
+                .rejects.toMatchObject({ code: 'TASK_CANCELLED' });
+            expect(mocks.sendCommandWithResult).not.toHaveBeenCalled();
         });
     });
 

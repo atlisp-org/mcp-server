@@ -1,7 +1,11 @@
 import { cad } from './cad.js';
 import config from './config.js';
+import { MCPError, ERROR_CODES } from './errors.js';
+import { isTaskCancelled } from './task-control.js';
 
 const STREAM_CHUNK_SIZE = 100;
+const MAX_PAGE_SIZE = 5000;
+const MAX_QUERY_TIMEOUT_MS = 600000;
 const MAX_ENTITY_LIMIT = config.maxEntityLimit;
 const UNFILTERED_WARN_THRESHOLD = 5000;
 
@@ -10,7 +14,31 @@ function escapeLispStr(str) {
   return str.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
-async function streamEntities({ filterExpr, extractFields, itemMapper, offset, limit, hasFilter, warnThreshold, overLimitMsg, resultProp }) {
+function normalizeOffset(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.floor(n);
+}
+
+function normalizeLimit(value, fallback = STREAM_CHUNK_SIZE) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 1) return fallback;
+  return Math.min(Math.floor(n), MAX_PAGE_SIZE);
+}
+
+function normalizeTimeout(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return Math.min(Math.floor(n), MAX_QUERY_TIMEOUT_MS);
+}
+
+async function streamEntities({ filterExpr, extractFields, itemMapper, offset, limit, timeoutMs, hasFilter, warnThreshold, overLimitMsg, resultProp }) {
+  if (isTaskCancelled()) {
+    throw new MCPError(ERROR_CODES.TASK_CANCELLED, '任务已取消，停止读取分页');
+  }
+  offset = normalizeOffset(offset);
+  limit = normalizeLimit(limit);
+  timeoutMs = normalizeTimeout(timeoutMs);
   const ssgetExpr = filterExpr
     ? `(ssget "_X" ${filterExpr})`
     : `(ssget "_X")`;
@@ -41,12 +69,14 @@ async function streamEntities({ filterExpr, extractFields, itemMapper, offset, l
             (reverse result)))))
     (setq ss nil result nil elist nil e nil count nil i nil))`;
 
-  const raw = await cad.sendCommandWithResult(lisp);
+  const raw = timeoutMs === null
+    ? await cad.sendCommandWithResult(lisp)
+    : await cad.sendCommandWithResult(lisp, null, false, timeoutMs);
   try {
     const parsed = JSON.parse(raw);
     const total = parsed[0] || 0;
     if (total === -1) {
-      return { total: parsed[1] || 0, offset: 0, count: 0, hasMore: false,
+      return { total: parsed[1] || 0, offset, count: 0, hasMore: false,
         [resultProp]: [],
         error: `实体数量 (${parsed[1]}) 超过最大限制 (${MAX_ENTITY_LIMIT})，${overLimitMsg}` };
     }
@@ -61,7 +91,7 @@ async function streamEntities({ filterExpr, extractFields, itemMapper, offset, l
   }
 }
 
-export async function streamEntitiesByType({ type = null, layer = null, chunk = STREAM_CHUNK_SIZE, offset = 0 }) {
+export async function streamEntitiesByType({ type = null, layer = null, chunk = STREAM_CHUNK_SIZE, offset = 0, timeoutMs = null }) {
   const filters = [];
   if (type) filters.push(`(cons 0 "${escapeLispStr(type)}")`);
   if (layer) filters.push(`(cons 8 "${escapeLispStr(layer)}")`);
@@ -71,7 +101,7 @@ export async function streamEntitiesByType({ type = null, layer = null, chunk = 
     filterExpr,
     extractFields: ['(list (cdr (assoc 0 elist)) (cdr (assoc 5 elist)) (cdr (assoc 8 elist)))'],
     itemMapper: (item) => ({ type: item[0], handle: item[1], layer: item[2] }),
-    offset, limit: chunk,
+    offset, limit: chunk, timeoutMs,
     hasFilter: !!(type || layer),
     warnThreshold: UNFILTERED_WARN_THRESHOLD,
     overLimitMsg: '请使用 type/layer 过滤',
@@ -79,7 +109,7 @@ export async function streamEntitiesByType({ type = null, layer = null, chunk = 
   });
 }
 
-export async function streamTextContent({ layer = null, bbox: _bbox = null, offset = 0, limit = 100 }) {
+export async function streamTextContent({ layer = null, bbox: _bbox = null, offset = 0, limit = 100, timeoutMs = null }) {
   const textFilters = [`(cons 0 "TEXT")`, `(cons 0 "MTEXT")`];
   if (layer) textFilters.push(`(cons 8 "${escapeLispStr(layer)}")`);
   const filterExpr = `(list '(-4 . "<OR") ${textFilters.join(' ')} '(-4 . "OR>"))`;
@@ -88,7 +118,7 @@ export async function streamTextContent({ layer = null, bbox: _bbox = null, offs
     filterExpr,
     extractFields: ['(list (cdr (assoc 5 elist)) (cdr (assoc 1 elist)) (cdr (assoc 10 elist)))'],
     itemMapper: (item) => ({ handle: item[0], text: item[1], point: item[2] }),
-    offset, limit,
+    offset, limit, timeoutMs,
     hasFilter: !!layer,
     warnThreshold: UNFILTERED_WARN_THRESHOLD,
     overLimitMsg: '请使用 layer 过滤',
@@ -96,7 +126,7 @@ export async function streamTextContent({ layer = null, bbox: _bbox = null, offs
   });
 }
 
-export async function streamBlockRefs({ blockName = null, offset = 0, limit = 100 }) {
+export async function streamBlockRefs({ blockName = null, offset = 0, limit = 100, timeoutMs = null }) {
   const filters = [`(cons 0 "INSERT")`];
   if (blockName) filters.push(`(cons 2 "${escapeLispStr(blockName)}")`);
   const filterExpr = filters.length > 0 ? `(list ${filters.join(' ')})` : null;
@@ -105,7 +135,7 @@ export async function streamBlockRefs({ blockName = null, offset = 0, limit = 10
     filterExpr,
     extractFields: ['(list (cdr (assoc 2 elist)) (cdr (assoc 5 elist)) (cdr (assoc 10 elist)))'],
     itemMapper: (item) => ({ blockName: item[0], handle: item[1], insertionPoint: item[2] }),
-    offset, limit,
+    offset, limit, timeoutMs,
     hasFilter: !!blockName,
     warnThreshold: UNFILTERED_WARN_THRESHOLD,
     overLimitMsg: '请使用 blockName 过滤',

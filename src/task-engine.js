@@ -217,9 +217,14 @@ export class TaskEngine {
     task.startedAt = now();
     this._emitProgress(task, 0, 1, `开始执行 ${task.tool}`);
 
+    const controller = new AbortController();
+    Object.defineProperty(task, '_abortController', {
+      value: controller, writable: true, enumerable: false, configurable: true,
+    });
     const execOptions = {
       sessionId: task.sessionId,
       correlationId: task.id,
+      signal: controller.signal,
       notifyProgress: (current, total, message) => this._emitProgress(task, current, total, message),
     };
 
@@ -230,10 +235,13 @@ export class TaskEngine {
         ? Promise.race([
           work,
           new Promise((_, reject) => {
-            timer = setTimeout(() => reject(new MCPError(
-              ERROR_CODES.TIMEOUT,
-              `任务超过 ${task.timeoutMs}ms 未完成`,
-            )), task.timeoutMs);
+            timer = setTimeout(() => {
+              controller.abort(new Error('任务超时'));
+              reject(new MCPError(
+                ERROR_CODES.TIMEOUT,
+                `任务超过 ${task.timeoutMs}ms 未完成`,
+              ));
+            }, task.timeoutMs);
             timer.unref?.();
           }),
         ])
@@ -266,6 +274,7 @@ export class TaskEngine {
       task.finishedAt = now();
       task.executor = null;
       task.notifyProgress = null;
+      task._abortController = null;
       this.running -= 1;
       this._save();
       this._pump();
@@ -308,6 +317,7 @@ export class TaskEngine {
       this.queue = this.queue.filter((id) => id !== taskId);
       this._emitProgress(task, 0, 1, '已取消（尚未开始）');
     } else {
+      task._abortController?.abort(new Error('任务被取消'));
       this._emitProgress(task, task.progress.current, task.progress.total, '取消请求已记录，等待当前步骤结束');
     }
     this._save();

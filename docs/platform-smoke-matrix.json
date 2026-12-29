@@ -1,0 +1,39 @@
+{
+  "updatedAt": "2026-12-30",
+  "scope": "MCP 实机最小冒烟：连接信息 → 新建临时文档 → 写入示例直线 → stream_entities 分页收集 → batch_transaction 提交与失败回滚 → 关闭临时文档不保存",
+  "tool": "scripts/platform-smoke.mjs",
+  "platforms": {
+    "AutoCAD": {
+      "status": "unverified",
+      "version": "24.1s (LMS Tech)",
+      "attemptedAt": "2026-12-30",
+      "reason": "实机端点可达且 get_cad_info 正常，但当前 AutoCAD 处于无打开文档且 busy=true 状态，new_document 返回 RPC_E_SERVERCALL_RETRYLATER（消息筛选器显示应用程序正在使用中），未能在不干扰用户当前会话的前提下完成动态冒烟",
+      "unverified": [
+        "新建临时文档后的绘图/分页/批量事务动态检查（脚本已就绪，可在 CAD 空闲时执行）",
+        "超时/取消在真实 CAD 长阻塞下的行为（由离线单测覆盖，实机未制造阻塞）",
+        "大图纸（数万实体）耗时基线未在本机实机测量"
+      ]
+    },
+    "ZWCAD": {
+      "status": "unverified",
+      "reason": "当前任务环境无 ZWCAD 实机端点",
+      "unverified": ["连接/绘图/分页/批量事务全部实机项"]
+    },
+    "GStarCAD": {
+      "status": "unverified",
+      "reason": "当前任务环境无 GStarCAD 实机端点",
+      "unverified": ["连接/绘图/分页/批量事务全部实机项"]
+    },
+    "BricsCAD": {
+      "status": "unverified",
+      "reason": "当前任务环境无 BricsCAD 实机端点",
+      "unverified": ["连接/绘图/分页/批量事务全部实机项"]
+    }
+  },
+  "offlineVerified": [
+    "大图纸分页循环（多页不重不漏）与参数归一化",
+    "单页扫描超时参数透传、任务取消中止信号",
+    "batch_transaction 成功/失败/异常/取消回滚",
+    "实机冒烟脚本流程（离线 RPC mock：分页/批量提交/回滚/临时文档清理）"
+  ]
+}

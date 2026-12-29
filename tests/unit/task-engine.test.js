@@ -125,6 +125,37 @@ describe('TaskEngine', () => {
     expect(done.status).toBe('cancelled');
   });
 
+  it('取消运行中任务会中止 AbortSignal，供处理器在步骤间回滚/停止', async () => {
+    const gate = deferred();
+    let seenSignal = null;
+    const view = engine.submit({ tool: 'cancel-signal' }, async (_tool, _args, options) => {
+      seenSignal = options.signal;
+      expect(seenSignal.aborted).toBe(false);
+      await gate.promise;
+      return ok();
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(seenSignal).toBeTruthy();
+    engine.cancel(view.taskId);
+    expect(seenSignal.aborted).toBe(true);
+    gate.resolve();
+    await engine.wait(view.taskId, 2000);
+  });
+
+  it('超时任务也会中止 AbortSignal', async () => {
+    const gate = deferred();
+    let seenSignal = null;
+    const view = engine.submit({ tool: 'timeout-signal', timeoutMs: 20 }, async (_tool, _args, options) => {
+      seenSignal = options.signal;
+      await gate.promise;
+      return ok();
+    });
+    const done = await engine.wait(view.taskId, 2000);
+    expect(done.status).toBe('failed');
+    expect(seenSignal.aborted).toBe(true);
+    gate.resolve();
+  });
+
   it('拒绝提交 task_ 工具，防止递归', () => {
     expect(() => engine.submit({ tool: 'task_status' }, async () => ok())).toThrow(/禁止递归/);
   });
