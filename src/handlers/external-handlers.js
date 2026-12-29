@@ -13,7 +13,7 @@ function ensureDataDir() {
 }
 
 function validateSourcePath(source) {
-  const sanitized = source.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const sanitized = source.replace(/[^a-zA-Z0-9_.-]/g, '_');
   if (sanitized !== source) {
     logError(`external-handlers: sanitized source "${source}" -> "${sanitized}"`);
   }
@@ -93,8 +93,12 @@ export function externalDbQuery(args) {
           const rows = queryCSV(altPath, filters || {});
           return { content: [{ type: 'text', text: JSON.stringify({ source, rows, count: rows.length }) }] };
         } else if (ext2 === '.json') {
-          const data = JSON.parse(fs.readFileSync(altPath, 'utf-8'));
-          return { content: [{ type: 'text', text: JSON.stringify({ source, data }) }] };
+          try {
+            const data = JSON.parse(fs.readFileSync(altPath, 'utf-8'));
+            return { content: [{ type: 'text', text: JSON.stringify({ source, data }) }] };
+          } catch (e) {
+            return { content: [{ type: 'text', text: `JSON 解析失败: ${e.message}` }], isError: true };
+          }
         }
       }
     }
@@ -108,8 +112,12 @@ export function externalDbQuery(args) {
     return { content: [{ type: 'text', text: JSON.stringify({ source, rows, count: rows.length }) }] };
   } else if (ext === '.json') {
     checkFileSize(filePath);
-    const data = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
-    return { content: [{ type: 'text', text: JSON.stringify({ source, data }) }] };
+    try {
+      const data = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+      return { content: [{ type: 'text', text: JSON.stringify({ source, data }) }] };
+    } catch (e) {
+      return { content: [{ type: 'text', text: `JSON 解析失败: ${e.message}` }], isError: true };
+    }
   }
 
   return { content: [{ type: 'text', text: `不支持的数据源类型: ${ext}` }], isError: true };
@@ -138,8 +146,12 @@ export function importExternalData(args) {
   if (ext === '.csv') {
     rows = queryCSV(filePath);
   } else if (ext === '.json') {
-    const data = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
-    rows = Array.isArray(data) ? data : (data.rows || data.data || []);
+    try {
+      const data = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+      rows = Array.isArray(data) ? data : (data.rows || data.data || []);
+    } catch (e) {
+      return { content: [{ type: 'text', text: `JSON 解析失败: ${e.message}` }], isError: true };
+    }
   }
 
   if (rows.length === 0) {

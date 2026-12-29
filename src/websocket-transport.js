@@ -131,7 +131,7 @@ function cleanupClient(ws, clientId) {
 // Used by the connection handler below; can be reused elsewhere.
 export async function handleWebSocketMessage(ws, clientId, message) {
     if (!message || !message.method) {
-        if (message.id) {
+        if (message?.id) {
             ws.send(JSON.stringify({
                 jsonrpc: '2.0',
                 id: message.id,
