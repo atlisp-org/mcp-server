@@ -321,7 +321,9 @@ describe('applyStandardsTemplate', () => {
     const createdStyles = res.results.filter(r => r.type === 'created_text_style');
     expect(createdLayers).toHaveLength(archLayerRules.length);
     expect(createdStyles).toHaveLength(archTextRules.length);
-    expect(res.appliedCount).toBe(createdLayers.length + createdStyles.length);
+    const createdDims = res.results.filter(r => r.type === 'created_dim_style');
+    expect(createdDims).toHaveLength(archDimRules.length);
+    expect(res.appliedCount).toBe(createdLayers.length + createdStyles.length + createdDims.length);
     expect(res.skippedCount).toBe(0);
     // 创建命令带颜色与线型
     const createCall = cadMock.sendCommandWithResult.mock.calls.find(c => c[0].includes('_.LAYER'));
@@ -338,7 +340,7 @@ describe('applyStandardsTemplate', () => {
     const res = await sh.applyStandardsTemplate({ industry: '建筑' });
     expect(res.ok).toBe(true);
     expect(res.appliedCount).toBe(0);
-    expect(res.skippedCount).toBe(archLayerRules.length + archTextRules.length);
+    expect(res.skippedCount).toBe(archLayerRules.length + archTextRules.length + archDimRules.length);
     expect(res.results.every(r => r.type === 'skipped')).toBe(true);
   });
 
@@ -350,8 +352,9 @@ describe('applyStandardsTemplate', () => {
     const res = await sh.applyStandardsTemplate({ industry: '建筑', overwrite: true });
     expect(res.ok).toBe(true);
     expect(res.results.filter(r => r.type === 'updated_layer')).toHaveLength(archLayerRules.length);
+    expect(res.results.filter(r => r.type === 'updated_dim_style')).toHaveLength(archDimRules.length);
     expect(res.results.filter(r => r.type === 'skipped')).toHaveLength(archTextRules.length);
-    expect(res.appliedCount).toBe(archLayerRules.length);
+    expect(res.appliedCount).toBe(archLayerRules.length + archDimRules.length);
     expect(res.skippedCount).toBe(archTextRules.length);
     const updateCall = cadMock.sendCommandWithResult.mock.calls.find(c => c[0].includes('"_C"') && !c[0].includes('tblsearch'));
     expect(updateCall).toBeDefined();
@@ -362,6 +365,85 @@ describe('applyStandardsTemplate', () => {
     const res = await sh.applyStandardsTemplate({ industry: '建筑' });
     expect(res).toEqual({ ok: false, error: 'cad broken' });
     expect(log).toHaveBeenCalledWith('applyStandardsTemplate error: cad broken');
+  });
+});
+
+describe('platform profile 适配与标准来源', () => {
+  it('checkDrawingStandards 输出平台 profile、标准来源与适配结果，缺类别不臆造规则', async () => {
+    cadMock.getPlatform = () => 'ZWCAD';
+    const res = await sh.checkDrawingStandards({ industry: '建筑', categories: ['layers', 'lineweights'], strict: false });
+    expect(res.ok).toBe(false); // 缺少必需图层
+    expect(res.platform).toBe('ZWCAD');
+    expect(res.platform_profile).toMatchObject({ canonical: 'ZWCAD', known: true, source: 'CAD:getPlatform' });
+    expect(res.platform_profile.capabilities.trustedPaths).toBe('absent');
+    expect(res.standards_source).toMatchObject({ name: '建筑行业制图规范', version: '1.0' });
+    expect(res.issues.some((i) => i.type === 'standard_rule_missing' && i.category === 'lineweights')).toBe(true);
+    expect(res.standards_adaptation.standards.missing_categories).toContain('lineweights');
+    expect(res.standards_adaptation.missing.some((m) => m.aspect === 'standards' && m.category === 'lineweights')).toBe(true);
+  });
+
+  it('checkDrawingStandards 的线宽检查只校验明确给出的线宽，不补默认值', async () => {
+    cadMock.getPlatform = () => 'GStarCAD';
+    const baseImpl = (layers) => async (code) => {
+      if (code.includes('(getvar "dwgname")')) return '"Drawing1.dwg"';
+      if (code.includes('(assoc 370 le)')) return layerLisp(layers);
+      if (code.includes('(tblnext "layer" t)')) return layerLisp(layers);
+      return 'nil';
+    };
+    cadMock.sendCommandWithResult.mockImplementation(baseImpl([
+      { name: '0', color: 7, linetype: 'Continuous' },
+      { name: 'PUB-AXIS', color: 7, linetype: 'Continuous' },
+      { name: 'PUB-GRID', color: 9, linetype: 'Continuous', lineweight: 33 },
+    ]));
+    const res = await sh.checkDrawingStandards({ industry: '通用', categories: ['lineweights'], strict: false });
+    expect(res.issues).toHaveLength(1);
+    expect(res.issues[0]).toMatchObject({ type: 'non_standard_lineweight', layer: 'PUB-GRID', lineweight: 0.33 });
+    expect(res.issues[0].message).toContain('0.33mm');
+  });
+
+  it('图层规则带 lineweight 时 LAYER 命令使用毫米值（不是百分之一毫米）', async () => {
+    // 临时复制规范并给图层加入 lineweight 字段
+    const tmpArch = path.join(T.dir, 'architectural.json');
+    const original = fs.readFileSync(tmpArch, 'utf-8');
+    const parsed = JSON.parse(original);
+    parsed.categories.layers.rules[0].lineweight = 0.5;
+    fs.writeFileSync(tmpArch, JSON.stringify(parsed), 'utf-8');
+    try {
+      cadMock.sendCommandWithResult.mockImplementation(async (code) => {
+        if (code.includes('(tblsearch')) return 'nil';
+        return 'nil';
+      });
+      const res = await sh.applyStandardsTemplate({ industry: '建筑' });
+      expect(res.ok).toBe(true);
+      const layerCall = cadMock.sendCommandWithResult.mock.calls.find((c) => c[0].includes('_.LAYER'));
+      expect(layerCall[0]).toContain('"_LW" "0.5"');
+      expect(layerCall[0]).not.toContain('"_LW" "50"');
+      const created = res.results.find((r) => r.type === 'created_layer' && r.name === 'A-WALL');
+      expect(created.lineweight).toBe(0.5);
+    } finally {
+      fs.writeFileSync(tmpArch, original, 'utf-8');
+    }
+  });
+
+  it('applyStandardsTemplate 按平台 profile 创建图层/文字/标注样式，未映射属性不臆造', async () => {
+    cadMock.getPlatform = () => 'BricsCAD';
+    cadMock.sendCommandWithResult.mockImplementation(async (code) => {
+      if (code.includes('(tblsearch')) return 'nil';
+      return 'nil';
+    });
+    const res = await sh.applyStandardsTemplate({ industry: '建筑' });
+    expect(res.ok).toBe(true);
+    expect(res.platform_profile).toMatchObject({ canonical: 'BricsCAD', known: true });
+    expect(res.platform_profile.capabilities.trustedPaths).toBe('readonly');
+    expect(res.standards_source).toMatchObject({ version: '1.0' });
+    const dimRows = res.results.filter((r) => r.type === 'created_dim_style');
+    expect(dimRows).toHaveLength(archDimRules.length);
+    const archRow = dimRows.find((r) => r.name === 'DIM-ARCH');
+    expect(archRow.applied_properties).toEqual(['text_height', 'precision']);
+    expect(archRow.omitted_properties).toEqual(expect.arrayContaining(['arrow', 'unit']));
+    const dimCall = cadMock.sendCommandWithResult.mock.calls.find((c) => c[0].includes('_.-DIMSTYLE'));
+    expect(dimCall[0]).toContain('"DIMTXT" 2.5');
+    expect(dimCall[0]).toContain('"DIMDEC" 0');
   });
 });
 

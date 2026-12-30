@@ -1,7 +1,25 @@
 import { STANDARDS_DIR } from './resource-defs.js';
 import { log } from '../logger.js';
+import { resolvePlatformProfile, listPlatformProfiles, PLATFORM_PROFILES } from './platform-profiles.js';
 import fs from 'fs';
 import path from 'path';
+
+// 平台 profile 与规范读取同源导出，供 review/standards 处理器与调用方复用
+export { resolvePlatformProfile, listPlatformProfiles, PLATFORM_PROFILES };
+
+/**
+ * 规范来源（文件/版本/名称）。规范缺失时 source=null，不臆造版本。
+ * @param {object|null} data getStandardsByKey 等返回的规范对象
+ */
+export function standardsProvenance(data) {
+  if (!data || typeof data !== 'object' || data.error) return null;
+  const src = data._source && typeof data._source === 'object' ? data._source : null;
+  return {
+    file: src?.file || null,
+    version: src?.version ?? (typeof data.version === 'string' ? data.version : null),
+    name: typeof data.name === 'string' ? data.name : null,
+  };
+}
 
 const standardsCache = new Map();
 
@@ -83,15 +101,15 @@ export function getIndustryStandards(industry) {
 export function getStandardsByKey(key) {
   const available = listAvailableStandards().map(s => s.key);
   const normalized = String(key ?? '').trim().toLowerCase();
-  if (!normalized) return { error: '缺少规范 key', available };
-  if (!available.includes(normalized)) return { error: `未知规范: ${key}`, available };
+  if (!normalized) return { error: '缺少规范 key', source: null, available };
+  if (!available.includes(normalized)) return { error: `未知规范: ${key}`, source: null, available };
 
   const cacheKey = `key:${normalized}`;
   const cached = getCachedStandards(cacheKey);
   if (cached) return cached;
   const data = loadStandardsFile(`${normalized}.json`);
   if (data) setCachedStandards(cacheKey, data);
-  return data || { error: `规范文件加载失败: ${normalized}`, available };
+  return data || { error: `规范文件加载失败: ${normalized}`, source: { file: `${normalized}.json`, version: null }, available };
 }
 
 export function listAvailableStandards() {

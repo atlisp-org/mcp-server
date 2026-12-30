@@ -7,6 +7,8 @@ import { ensureCad } from './resource-utils.js';
 import { parseLispRecursive } from '../handler-utils.js';
 import { getFrames } from './resource-snapshot.js';
 import { insunitsInfo, insunitsName, normalizeScale } from './drafting-conventions.js';
+import { buildPlatformAdaptation, resolvePlatformProfile } from './platform-profiles.js';
+import { getDraftingStandards, standardsProvenance } from './standards-readers.js';
 
 export { insunitsName };
 
@@ -457,9 +459,20 @@ export async function drawingAuditSnapshot(params = {}) {
         };
       }
     }
+    const platformRaw = typeof params.platform === 'string' && params.platform.trim() !== ''
+      ? params.platform.trim()
+      : (cad.getPlatform ? cad.getPlatform() : null);
+    const platformProfile = resolvePlatformProfile(
+      platformRaw,
+      typeof params.platform === 'string' && params.platform.trim() !== '' ? 'input:platform' : 'CAD:getPlatform',
+    );
+    const draftingStandards = getDraftingStandards();
+    const standardsForAdaptation = draftingStandards && !draftingStandards.error
+      ? draftingStandards
+      : (draftingStandards?.error ? { error: draftingStandards.error } : null);
     const payload = {
       connected: true,
-      platform: cad.getPlatform ? cad.getPlatform() : null,
+      platform: platformRaw,
       dwgName: raw.dwgName || '',
       dwgPath: raw.dwgPath || '',
       dwgTitle: Number(raw.dwgTitle) || 0,
@@ -607,6 +620,13 @@ export async function drawingAuditSnapshot(params = {}) {
       },
       scannedAt: new Date().toISOString(),
     };
+    payload.platform_profile = platformProfile;
+    payload.standards_adaptation = buildPlatformAdaptation({
+      platform: platformProfile,
+      snapshot: payload,
+      standards: standardsForAdaptation,
+      standardsSource: standardsProvenance(standardsForAdaptation),
+    });
     return {
       content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
       structuredContent: payload,
@@ -1161,6 +1181,30 @@ export function factsFromSnapshot(snapshot = {}) {
     source: rawUcs.source || 'CAD:UCS*',
   };
 
+  const platformRaw = typeof s.platform === 'string' && s.platform !== '' ? s.platform : null;
+  const platformProfile = resolvePlatformProfile(
+    platformRaw,
+    platformRaw ? 'CAD:getPlatform' : 'unknown',
+  );
+  const draftingStandards = getDraftingStandards();
+  const standardsForAdaptation = draftingStandards && !draftingStandards.error
+    ? draftingStandards
+    : (draftingStandards?.error ? { error: draftingStandards.error } : null);
+  const standardsAdaptation = buildPlatformAdaptation({
+    platform: platformProfile,
+    snapshot: {
+      insunits: s.insunits,
+      frames: { frames: asArray(asObject(s.frames).frames) },
+      ucs: s.ucs,
+      layers: s.layers,
+      textStyles: s.textStyles,
+      dimStyles: s.dimStyles,
+      inserts: s.inserts,
+    },
+    standards: standardsForAdaptation,
+    standardsSource: standardsProvenance(standardsForAdaptation),
+  });
+
   return {
     schema: 'atlisp.drawing-facts.v1',
     generated: new Date().toISOString(),
@@ -1186,6 +1230,7 @@ export function factsFromSnapshot(snapshot = {}) {
         dimtxt: finiteNumber(ds.dimtxt),
       })),
       cad_platform: s.platform ? safeString(s.platform) : null,
+      cad_platform_profile: platformProfile,
       cad_version: null,
       extractor: 'mcp-server:drawing_audit_snapshot',
       extractor_version: 'mcp-server',
@@ -1207,6 +1252,7 @@ export function factsFromSnapshot(snapshot = {}) {
     layouts: layoutObjects,
     viewports,
     issues,
+    standards_adaptation: standardsAdaptation,
     provenance: {
       pipeline: 'mcp:drawing_audit_snapshot->atlisp.drawing-facts.v1',
       vision_used: false,
@@ -1296,6 +1342,12 @@ export function validateDrawingFacts(facts) {
     if (facts.source.coordinate_system !== undefined && !isPlainObject(facts.source.coordinate_system)) {
       errors.push({ path: 'source.coordinate_system', message: '必须是对象' });
     }
+    if (facts.source.cad_platform_profile !== undefined && !isPlainObject(facts.source.cad_platform_profile)) {
+      errors.push({ path: 'source.cad_platform_profile', message: '必须是对象' });
+    }
+  }
+  if (facts.standards_adaptation !== undefined && !isPlainObject(facts.standards_adaptation)) {
+    errors.push({ path: 'standards_adaptation', message: '必须是对象' });
   }
 
   for (const key of FACT_REQUIRED_ARRAYS) {

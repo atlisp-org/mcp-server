@@ -15,7 +15,8 @@ export const tools = [
       properties: {
         industry: { type: 'string', description: '行业规范: "通用"(默认)/"建筑"/"结构"/"机械"/"电气"/"暖通给排水"/"土木道桥"/"测绘"/"室内装饰"/"景观园林"。不同行业有不同的规范要求。' },
         categories: { type: 'array', items: { type: 'string', enum: ['layers', 'colors', 'linetypes', 'lineweights', 'textstyles', 'dimstyles', 'file_naming'] }, description: '要检查的类别，默认全部检查。可指定子集如 ["layers","colors"]。' },
-        strict: { type: 'boolean', description: '严格模式：true=所有警告都视为错误，false=仅检查必需项（默认）' }
+        strict: { type: 'boolean', description: '严格模式：true=所有警告都视为错误，false=仅检查必需项（默认）' },
+        platform: { type: 'string', description: '可选：覆盖 CAD 平台 profile（AutoCAD/ZWCAD/GStarCAD/BricsCAD）；省略时取当前连接的 CAD 平台' }
       }
     }
   },
@@ -26,7 +27,8 @@ export const tools = [
       type: 'object',
       properties: {
         industry: { type: 'string', enum: INDUSTRY_VALUES, description: '要应用的行业模板，必填。可选：' + INDUSTRY_VALUES.join(' / ') + '。会按该行业规范创建必需图层与样式。' },
-        overwrite: { type: 'boolean', description: '是否覆盖已有同名图层/样式，默认false（跳过已存在的）' }
+        overwrite: { type: 'boolean', description: '是否覆盖已有同名图层/样式，默认false（跳过已存在的）' },
+        platform: { type: 'string', description: '可选：覆盖 CAD 平台 profile（AutoCAD/ZWCAD/GStarCAD/BricsCAD）；省略时取当前连接的 CAD 平台' }
       },
       required: ['industry']
     }
@@ -153,7 +155,8 @@ export const tools = [
       properties: {
         industry: { type: 'string', enum: INDUSTRY_VALUES, description: INDUSTRY_DESC },
         format: { type: 'string', enum: ['json', 'html', 'text'], description: '报告输出格式，默认 json；html 便于人工阅读，text 便于贴进邮件' },
-        outputFile: { type: 'string', description: '输出文件路径（可选，不指定则返回内容）' }
+        outputFile: { type: 'string', description: '输出文件路径（可选，不指定则返回内容）' },
+        platform: { type: 'string', description: '可选：覆盖 CAD 平台 profile（AutoCAD/ZWCAD/GStarCAD/BricsCAD）；省略时取当前连接的 CAD 平台' }
       }
     }
   }
