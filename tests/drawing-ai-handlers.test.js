@@ -900,8 +900,8 @@ describe('drawing-ai · design_spec_apply', () => {
     expect(sc.dryRun).toBe(true);
     expect(sc.summary).toMatchObject({
       layer_steps: 3,
-      element_steps: 4,
-      unsupported_elements: 1,
+      element_steps: 5,
+      unsupported_elements: 0,
       check_steps: 2,
     });
     const line = sc.plan.elements.find((e) => e.id === 'line-1');
@@ -916,9 +916,10 @@ describe('drawing-ai · design_spec_apply', () => {
     expect(text.lisp).toContain('(cons 40 3.5)');
     expect(text.lisp).toContain('办公室');
     const wall = sc.plan.elements.find((e) => e.id === 'wall-1');
-    expect(wall).toMatchObject({ action: 'unsupported' });
-    expect(wall.reason).toContain('不在基础图元执行范围');
-    expect(sc.plan.unsupported).toEqual([expect.objectContaining({ id: 'wall-1' })]);
+    expect(wall).toMatchObject({ action: 'create', executor: 'entmake:LWPOLYLINE' });
+    expect(wall.lisp).toContain('LWPOLYLINE');
+    expect(wall.bbox).toEqual([0, 0, 6000, 4000]);
+    expect(sc.plan.unsupported).toEqual([]);
     expect(sc.plan.steps.some((s) => s.kind === 'layer' && s.id === 'layer:WALL')).toBe(true);
     expect(sc.plan.steps.some((s) => s.kind === 'check' && s.action === 'verify:layer_present')).toBe(true);
     expect(mockSendCommandWithResult).not.toHaveBeenCalled();
@@ -979,10 +980,16 @@ describe('drawing-ai · design_spec_apply', () => {
   });
 
   it('dryRun=false 通过 CAD 执行并解析结果；存在 unsupported 时 partial=true', async () => {
+    const spec = sampleSpec({
+      elements: [
+        ...sampleSpec().elements,
+        { id: 'tbl-1', type: 'table', layer: 'WALL', params: { name: '门窗表' } },
+      ],
+    });
     mockSendCommandWithResult.mockResolvedValueOnce(
-      '(("layer:WALL" 1) ("layer:DOOR" 1) ("layer:TEXT" 1) ("element:line-1" 1) ("element:circle-1" 1) ("element:poly-1" 1) ("element:text-1" 1))',
+      '(("layer:WALL" 1) ("layer:DOOR" 1) ("layer:TEXT" 1) ("element:line-1" 1) ("element:wall-1" 1) ("element:circle-1" 1) ("element:poly-1" 1) ("element:text-1" 1))',
     );
-    const res = await designSpecApply({ spec: sampleSpec(), dryRun: false });
+    const res = await designSpecApply({ spec, dryRun: false });
     expect(mockSendCommandWithResult).toHaveBeenCalledTimes(1);
     const sc = res.structuredContent;
     expect(sc.dryRun).toBe(false);
@@ -1014,12 +1021,125 @@ describe('drawing-ai · design_spec_apply', () => {
     expect(sc.execution.error.message).toContain('CAD busy');
   });
 
-  it('没有可执行基础图元时返回 NOTHING_TO_APPLY', async () => {
-    const spec = sampleSpec({ layers: [], elements: [sampleSpec().elements[1]], constraints: [] });
+  it('没有可执行元素时返回 NOTHING_TO_APPLY', async () => {
+    const spec = sampleSpec({
+      layers: [],
+      elements: [{ id: 'tbl-1', type: 'table', layer: '0', params: { name: '门窗表' } }],
+      constraints: [],
+    });
     const res = await designSpecApply({ spec, dryRun: false });
     expect(res.structuredContent.ok).toBe(false);
     expect(res.structuredContent.error.code).toBe('NOTHING_TO_APPLY');
     expect(mockSendCommandWithResult).not.toHaveBeenCalled();
+  });
+
+  function professionalSpec() {
+    return sampleSpec({
+      sheet: { size: 'A3', orientation: 'landscape', titleblock: { 图名: '测试平面' } },
+      layers: [
+        { name: 'AXIS' }, { name: 'WALL' }, { name: 'DOOR' }, { name: 'WINDOW' },
+        { name: 'ROOM' }, { name: 'COLUMN' }, { name: 'BEAM' }, { name: 'SLAB' },
+        { name: 'TITLE' }, { name: 'TEXT' },
+      ],
+      elements: [
+        { id: 'gx1', type: 'grid', layer: 'AXIS', params: { name: '1', direction: 'vertical', coordinate: 0 } },
+        { id: 'wall-1', type: 'wall', layer: 'WALL', geometry: { closed: true, points: [[0, 0], [6000, 0], [6000, 4000], [0, 4000]] }, params: { thickness: 200 } },
+        { id: 'door-1', type: 'door', layer: 'DOOR', geometry: { position: [1000, 0], rotation: 0 }, params: { width: 1000, block: 'M1021' } },
+        { id: 'window-1', type: 'window', layer: 'WINDOW', geometry: { position: [3500, 0], rotation: 0 }, params: { width: 1500, block: 'C1515' } },
+        { id: 'room-1', type: 'room', layer: 'ROOM', params: { name: '办公室', area: 24 } },
+        { id: 'col-1', type: 'column', layer: 'COLUMN', geometry: { position: [0, 0] }, params: { block: 'COLUMN', 截面: '500x500' } },
+        { id: 'beam-1', type: 'beam', layer: 'BEAM', geometry: { points: [[0, 0], [6000, 0]] }, params: { 截面: '300x600' } },
+        { id: 'slab-1', type: 'slab', layer: 'SLAB', geometry: { points: [[0, 0], [6000, 0], [6000, 4000], [0, 4000]] }, params: { thickness: 120 } },
+        { id: 'frame-1', type: 'frame', layer: 'TITLE', geometry: { position: [0, 0] }, params: { name: 'A3-01', bbox: [0, 0, 420, 297] } },
+      ],
+      constraints: [],
+      checks: [],
+    });
+  }
+
+  it('专业对象适配器：墙/轴网/门窗洞口/房间/柱梁板/图框均生成可执行计划与预期 bbox', () => {
+    const { validation, plan } = buildApplyPlan(professionalSpec());
+    expect(validation.valid).toBe(true);
+    expect(plan.unsupported).toEqual([]);
+    const byId = Object.fromEntries(plan.elements.map((e) => [e.id, e]));
+    for (const id of ['gx1', 'wall-1', 'door-1', 'window-1', 'room-1', 'col-1', 'beam-1', 'slab-1', 'frame-1']) {
+      expect(byId[id].action, id).toBe('create');
+      expect(byId[id].executor, id).toBeTruthy();
+      expect(Array.isArray(byId[id].bbox), id).toBe(true);
+      expect(byId[id].bbox, id).toHaveLength(4);
+    }
+    expect(byId['gx1'].executor).toBe('entmake:LINE');
+    expect(byId['wall-1'].lisp).toContain('(cons 43 200)');
+    expect(byId['door-1'].lisp).toContain('INSERT');
+    expect(byId['door-1'].lisp).toContain('M1021');
+    expect(byId['room-1'].lisp).toContain('办公室');
+    expect(byId['col-1'].lisp).toContain('COLUMN');
+    expect(byId['beam-1'].lisp).toContain('(cons 43 300)');
+    expect(byId['frame-1'].bbox).toEqual([0, 0, 420, 297]);
+  });
+
+  it('dryRun=false 专业对象执行证据含 handle/bbox，并可在脚本中回滚失败步骤', async () => {
+    const spec = professionalSpec();
+    const { plan } = buildApplyPlan(spec);
+    const rows = [];
+    for (const l of plan.layers) rows.push(`("layer:${l.name}" "ok" "L${l.name}" nil "")`);
+    plan.elements.forEach((el, i) => {
+      rows.push(`("element:${el.id}" "ok" "H${i + 1}" (${el.bbox.map((n) => Number(n)).join(' ')}) "")`);
+    });
+    rows.push('("__rollback__" nil)');
+    mockSendCommandWithResult.mockResolvedValueOnce(`(${rows.join(' ')})`);
+    const res = await designSpecApply({ spec, dryRun: false });
+    const sc = res.structuredContent;
+    expect(sc.ok).toBe(true);
+    expect(sc.execution.ok).toBe(true);
+    expect(sc.execution.rolled_back).toBe(false);
+    const line = sc.execution.results.find((r) => r.id === 'element:wall-1');
+    expect(line).toMatchObject({ ok: true, handle: 'H2', bbox: [0, 0, 6000, 4000] });
+    expect(sc.execution.evidence).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: 'element:frame-1', handle: 'H9', bbox: [0, 0, 420, 297] }),
+      expect.objectContaining({ id: 'element:wall-1', handle: 'H2', bbox: [0, 0, 6000, 4000] }),
+    ]));
+    const code = mockSendCommandWithResult.mock.calls[0][0];
+    expect(code).toContain('vla-getboundingbox');
+    expect(code).toContain('@ds:created');
+    expect(code).toContain('entdel');
+  });
+
+  it('执行任一步失败时自动回滚已创建实体/图层并上报 rollback', async () => {
+    const spec = professionalSpec();
+    mockSendCommandWithResult.mockResolvedValueOnce(
+      '(("layer:AXIS" "ok" "LA" nil "") ("element:gx1" "ok" "H1" (0 0 0 4000) "") ("element:wall-1" "error" "" nil "模拟失败") ("__rollback__" (1 1 1 1 1)))',
+    );
+    const res = await designSpecApply({ spec, dryRun: false });
+    const sc = res.structuredContent;
+    expect(sc.ok).toBe(false);
+    expect(sc.execution.ok).toBe(false);
+    expect(sc.execution.failed_count).toBe(1);
+    expect(sc.execution.rolled_back).toBe(true);
+    expect(sc.execution.rollback).toMatchObject({ ok: true, removed_entities: 1, removed_layers: 1 });
+    expect(sc.execution.results.find((r) => r.id === 'element:gx1')).toMatchObject({ ok: true, rolled_back: true });
+    expect(sc.execution.results.find((r) => r.id === 'element:wall-1')).toMatchObject({ ok: false, error: '模拟失败' });
+    expect(sc.note).toContain('回滚');
+  });
+
+  it('不支持的专业类型返回可解释降级（原因 + 建议），不影响其他元素', () => {
+    const spec = sampleSpec({
+      elements: [
+        { id: 'wall-1', type: 'wall', layer: 'WALL', geometry: { points: [[0, 0], [1000, 0]] } },
+        { id: 'tbl-1', type: 'table', layer: 'WALL', params: { name: '门窗表' } },
+      ],
+      constraints: [],
+    });
+    const { validation, plan } = buildApplyPlan(spec);
+    expect(validation.valid).toBe(true);
+    expect(plan.unsupported).toHaveLength(1);
+    expect(plan.unsupported[0]).toMatchObject({
+      id: 'tbl-1',
+      type: 'table',
+      reason: expect.stringContaining('不在可执行范围'),
+    });
+    expect(plan.unsupported[0].suggested).toContain('表格');
+    expect(plan.elements.find((e) => e.id === 'wall-1')).toMatchObject({ action: 'create' });
   });
 });
 

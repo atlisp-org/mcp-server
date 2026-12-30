@@ -4,7 +4,7 @@
 // 契约：atlisp.design-spec.v1 / atlisp.drawing-facts.v1（packages/docs/schemas）。
 // 工具分工：
 //   design_spec_validate  纯 JS 校验 Spec（不连 CAD）
-//   design_spec_apply     Spec → 确定性执行计划（默认 dryRun，仅基础图元可 entmake 执行）
+//   design_spec_apply     Spec → 确定性执行计划（默认 dryRun；基础图元与墙/轴网/门窗/房间/柱梁板/图框适配器可执行）
 //   drawing_verify        对 facts 做确定性验收 checks（只读）
 //   drawing_diff          两个 facts 的差异对比（纯 JS）
 //   drawing_check_rules   确定性基础规则 + 可选 CAD 内 at-validate（只读）
@@ -34,7 +34,7 @@ export const tools = [
   {
     name: 'design_spec_apply',
     description:
-      '按 atlisp.design-spec.v1 生成确定性执行计划并可选执行：默认 dryRun=true，只校验 Spec 并输出每个元素/图层的 LISP 片段、执行器、建议包函数与检查步骤，不修改图纸；仅当显式传 dryRun=false 时才通过 entmake 执行安全可确定的基础图元（line/circle/lwpolyline/text/point），墙/门窗/轴网/房间等专业对象返回 unsupported 并建议 at-bim/at-arch/at-library 模板；不会自由生成或执行 LLM 代码，失败返回结构化错误。',
+      '按 atlisp.design-spec.v1 生成确定性执行计划并可选执行：默认 dryRun=true，只校验 Spec 并输出每个元素/图层的 LISP 片段、执行器、建议包函数与检查步骤，不修改图纸；仅当显式传 dryRun=false 时才通过 entmake 执行基础图元（line/circle/lwpolyline/text/point）及墙/轴网/门窗洞口/房间/柱梁板/图框专业对象适配器（优先块插入、缺失回退几何），执行结果含 handle/bbox 证据，任一步失败自动回滚本次新建实体与图层；不支持的类型仍返回带原因/建议的 unsupported；不会自由生成或执行 LLM 代码，失败返回结构化错误。',
     inputSchema: {
       type: 'object',
       properties: {

@@ -10,7 +10,7 @@
 //   - drawing_verify       : 确定性验收 checks（只读）
 //   - drawing_diff         : 两个 facts 的差异（纯 JS）
 //   - drawing_check_rules  : 确定性基础规则 + 可选 CAD 内 at-validate（只读）
-//   - design_spec_apply    : 默认 dryRun 生成执行计划；仅基础图元可 entmake 执行
+//   - design_spec_apply    : 默认 dryRun 生成执行计划；基础图元与专业对象适配器可 entmake 执行并含 handle/bbox 证据与失败回滚
 // =============================================================================
 import { cad } from '../cad.js';
 import { log } from '../logger.js';
@@ -3212,26 +3212,462 @@ function layerSnippetDetailed(layer) {
   };
 }
 
+function normalizeType(type) {
+  const t = safeString(type).toLowerCase();
+  if (t === 'sheet') return 'frame';
+  if (t === 'titleblock') return 'frame';
+  return t;
+}
+
 function suggestPackage(type, el) {
   const map = {
-    wall: 'at-bim/at-arch 墙体模板（或 create_line/偏移）',
-    column: 'at-bim 柱模板（或 insert_block）',
-    door: 'at-bim 门窗模板或 insert_block',
-    window: 'at-bim 门窗模板或 insert_block',
-    grid: 'at-bim 轴网模板',
-    room: 'at-bim 房间/边界模板',
+    table: 'at-pm 表格模板（table:make）',
     insert: 'insert_block',
     block: 'insert_block',
     dimension: 'create_dimension',
     dim: 'create_dimension',
     hatch: 'create_hatch',
+    mep_pipe: 'at-wsad/at-hvac 管线模板',
   };
   if (map[type]) return map[type];
   if (el && safeString(el.ref)) return `library_insert(ref=${safeString(el.ref)})`;
   return null;
 }
 
-function buildElementSnippet(el, type, layer) {
+function bboxOfPoints(pts) {
+  if (!Array.isArray(pts) || pts.length === 0) return null;
+  let x1 = Infinity; let y1 = Infinity; let x2 = -Infinity; let y2 = -Infinity;
+  for (const p of pts) {
+    if (!p) continue;
+    if (p[0] < x1) x1 = p[0];
+    if (p[1] < y1) y1 = p[1];
+    if (p[0] > x2) x2 = p[0];
+    if (p[1] > y2) y2 = p[1];
+  }
+  if (![x1, y1, x2, y2].every(Number.isFinite)) return null;
+  return [x1, y1, x2, y2];
+}
+
+function expandBBox(bb, pad) {
+  if (!isBBox4(bb)) return null;
+  const d = Math.abs(Number(pad) || 0);
+  return [bb[0] - d, bb[1] - d, bb[2] + d, bb[3] + d];
+}
+
+function rectPoints(center, width, height, rotationDeg = 0) {
+  const hw = width / 2; const hh = height / 2;
+  const rad = (Number(rotationDeg) || 0) * Math.PI / 180;
+  const cos = Math.cos(rad); const sin = Math.sin(rad);
+  const corners = [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]];
+  return corners.map(([dx, dy]) => [
+    center[0] + dx * cos - dy * sin,
+    center[1] + dx * sin + dy * cos,
+  ]);
+}
+
+function bboxPoints(bb) {
+  if (!isBBox4(bb)) return null;
+  return [[bb[0], bb[1]], [bb[2], bb[1]], [bb[2], bb[3]], [bb[0], bb[3]]];
+}
+
+function pointsFromGeometry(el, keys = ['points', 'boundary']) {
+  const g = asObject(el.geometry);
+  const p = asObject(el.params);
+  for (const k of keys) {
+    const pts = asArray(g[k]).map(pt2).filter(Boolean);
+    if (pts.length >= 2) return pts;
+    const ppts = asArray(p[k]).map(pt2).filter(Boolean);
+    if (ppts.length >= 2) return ppts;
+  }
+  return [];
+}
+
+function parseSectionSize(el) {
+  const p = asObject(el.params);
+  const g = asObject(el.geometry);
+  const directW = finiteNumber(p.width) ?? finiteNumber(g.width);
+  const directH = finiteNumber(p.height) ?? finiteNumber(g.height);
+  if (directW !== null && directW > 0 && directH !== null && directH > 0) {
+    return { width: directW, height: directH };
+  }
+  const rawSize = p.size ?? g.size ?? p['截面'] ?? p.section;
+  if (Array.isArray(rawSize) && rawSize.length >= 2) {
+    const w = finiteNumber(rawSize[0]); const h = finiteNumber(rawSize[1]);
+    if (w !== null && w > 0 && h !== null && h > 0) return { width: w, height: h };
+  }
+  if (typeof rawSize === 'string') {
+    const m = rawSize.trim().match(/^(\d+(?:\.\d+)?)\s*[xX×*]\s*(\d+(?:\.\d+)?)$/);
+    if (m) {
+      const w = Number(m[1]); const h = Number(m[2]);
+      if (w > 0 && h > 0) return { width: w, height: h };
+    }
+  }
+  return null;
+}
+
+function closedPolylineLisp(layer, pts, { width = null } = {}) {
+  const pairs = pts.map((p) => `(cons 10 '(${fmtNum(p[0])} ${fmtNum(p[1])}))`).join(' ');
+  const widthPart = width !== null && width > 0 ? ` (cons 43 ${fmtNum(width)})` : '';
+  return `(entmake (list '(0 . "LWPOLYLINE") '(100 . "AcDbEntity") (cons 8 ${lispStr(layer)}) '(100 . "AcDbPolyline") (cons 90 ${pts.length}) (cons 70 1)${widthPart} ${pairs}))`;
+}
+
+function openPolylineLisp(layer, pts, { width = null } = {}) {
+  const pairs = pts.map((p) => `(cons 10 '(${fmtNum(p[0])} ${fmtNum(p[1])}))`).join(' ');
+  const widthPart = width !== null && width > 0 ? ` (cons 43 ${fmtNum(width)})` : '';
+  return `(entmake (list '(0 . "LWPOLYLINE") '(100 . "AcDbEntity") (cons 8 ${lispStr(layer)}) '(100 . "AcDbPolyline") (cons 90 ${pts.length}) (cons 70 0)${widthPart} ${pairs}))`;
+}
+
+function insertOrFallbackLisp(blockName, layer, pos, rotationDeg, fallbackLisp) {
+  const blk = safeString(blockName).trim();
+  const rad = (Number(rotationDeg) || 0) * Math.PI / 180;
+  const call = `(if (entmake (list '(0 . "INSERT") (cons 2 ${lispStr(blk)}) (cons 8 ${lispStr(layer)}) (cons 10 ${lispPoint(pos)}) (cons 41 1.0) (cons 42 1.0) (cons 43 1.0) (cons 50 ${fmtNum(rad)}))) (entlast))`;
+  if (!blk) return fallbackLisp;
+  return `(if (tblsearch "BLOCK" ${lispStr(blk)}) ${call} ${fallbackLisp})`;
+}
+
+function sheetFrameBBox(sheet, params, geometry) {
+  if (isBBox4(params.bbox)) return params.bbox;
+  if (isBBox4(geometry.bbox)) return geometry.bbox;
+  if (isBBox4(params.frame)) return params.frame;
+  const sizeRaw = safeString(params.size) || safeString(sheet.size);
+  let w = null; let h = null;
+  const m = sizeRaw.trim().match(/^(\d+(?:\.\d+)?)\s*[xX×*]\s*(\d+(?:\.\d+)?)$/);
+  if (m) {
+    w = Number(m[1]); h = Number(m[2]);
+  } else {
+    const paper = {
+      A0: [1189, 841], A1: [841, 594], A2: [594, 420], A3: [420, 297], A4: [297, 210],
+    };
+    const found = paper[sizeRaw.trim().toUpperCase()];
+    if (found) [w, h] = found;
+  }
+  if (w === null || h === null || w <= 0 || h <= 0) return null;
+  if (safeString(sheet.orientation) === 'portrait' && w > h) [w, h] = [h, w];
+  const pos = pt2(geometry.position) || pt2(asObject(geometry).position) || pt2(params.position) || [0, 0];
+  return [pos[0], pos[1], pos[0] + w, pos[1] + h];
+}
+
+function unitsToMm(units) {
+  const u = safeString(units).toLowerCase();
+  if (u === 'm' || u === 'meter' || u === 'metre') return 1000;
+  if (u === 'cm') return 10;
+  return 1;
+}
+
+function computePlanContext(spec, elements) {
+  const pts = [];
+  for (const el of elements) {
+    const type = normalizeType(el.type);
+    if (type === 'grid') continue;
+    const g = asObject(el.geometry);
+    const p = asObject(el.params);
+    for (const k of ['start', 'end', 'position', 'center']) {
+      const q = pt2(g[k]); if (q) pts.push(q);
+      const pq = pt2(p[k]); if (pq) pts.push(pq);
+    }
+    for (const k of ['points', 'boundary']) {
+      for (const q of asArray(g[k]).map(pt2)) if (q) pts.push(q);
+      for (const q of asArray(p[k]).map(pt2)) if (q) pts.push(q);
+    }
+    for (const bb of [g.bbox, p.bbox]) {
+      if (isBBox4(bb)) pts.push([bb[0], bb[1]], [bb[2], bb[3]]);
+    }
+  }
+  const drawingBounds = bboxOfPoints(pts);
+  let roomBounds = null;
+  for (const el of elements) {
+    if (normalizeType(el.type) !== 'wall') continue;
+    const g = asObject(el.geometry);
+    const p = asObject(el.params);
+    if (!(g.closed === true || p.closed === true)) continue;
+    const ptsWall = pointsFromGeometry(el);
+    if (ptsWall.length >= 3) { roomBounds = bboxOfPoints(ptsWall); break; }
+  }
+  return {
+    drawing_bounds: drawingBounds,
+    room_bounds: roomBounds || drawingBounds,
+    units: safeString(spec.units),
+  };
+}
+
+function buildProfessionalSnippet(el, type, layer, options = {}) {
+  const geometry = asObject(el.geometry);
+  const params = asObject(el.params);
+  const lyr = lispStr(layer);
+  const notes = [];
+  const ctx = options.context || {};
+
+  switch (type) {
+    case 'wall': {
+      const pts = pointsFromGeometry(el);
+      let drawPts = pts;
+      if (drawPts.length < 2) {
+        const p1 = pt2(geometry.start) || pt2(geometry.p1);
+        const p2 = pt2(geometry.end) || pt2(geometry.p2);
+        if (p1 && p2) drawPts = [p1, p2];
+      }
+      if (drawPts.length < 2) {
+        return { ok: false, reason: 'wall 需要 geometry.points（至少 2 点）或 geometry.start/end', suggested: 'create_line/at-bim 墙体模板' };
+      }
+      const closed = geometry.closed === true || params.closed === true || drawPts.length >= 3;
+      const thickness = finiteNumber(params.thickness) ?? finiteNumber(geometry.thickness);
+      if (thickness !== null && thickness > 0) notes.push(`墙厚 ${thickness} 以多段线全局宽度表达`);
+      if (drawPts.length === 2 && !closed) {
+        const lisp = `(if (entmake (list '(0 . "LINE") (cons 8 ${lyr}) (cons 10 ${lispPoint(drawPts[0])}) (cons 11 ${lispPoint(drawPts[1])}))) (entlast))`;
+        return { ok: true, dxfType: 'LINE', executor: 'entmake:LINE', lisp, notes, bbox: bboxOfPoints(drawPts) };
+      }
+      const usePts = closed && drawPts.length < 3 ? [...drawPts, drawPts[0]] : drawPts;
+      const width = thickness !== null && thickness > 0 ? thickness : null;
+      const lisp = `(progn ${closed ? closedPolylineLisp(layer, usePts, { width }) : openPolylineLisp(layer, usePts, { width })} (entlast))`;
+      return {
+        ok: true,
+        dxfType: 'LWPOLYLINE',
+        executor: 'entmake:LWPOLYLINE',
+        lisp,
+        notes,
+        bbox: bboxOfPoints(usePts),
+      };
+    }
+    case 'grid': {
+      const directionRaw = (safeString(params.direction) || safeString(geometry.direction) || 'vertical').toLowerCase();
+      const vertical = !['horizontal', 'h', 'y'].includes(directionRaw);
+      const coord = finiteNumber(params.coordinate) ?? finiteNumber(geometry.coordinate)
+        ?? (vertical ? finiteNumber(geometry.x) : finiteNumber(geometry.y));
+      if (coord === null) {
+        return { ok: false, reason: 'grid 需要 params.coordinate（或 geometry.coordinate）', suggested: 'at-bim 轴网模板' };
+      }
+      let p1 = pt2(geometry.start) || pt2(params.start);
+      let p2 = pt2(geometry.end) || pt2(params.end);
+      if (!p1 || !p2) {
+        const bounds = ctx.drawing_bounds;
+        const length = finiteNumber(params.length) ?? finiteNumber(geometry.length) ?? 10000;
+        if (bounds) {
+          if (vertical) { p1 = [coord, bounds[1]]; p2 = [coord, bounds[3]]; }
+          else { p1 = [bounds[0], coord]; p2 = [bounds[2], coord]; }
+        } else if (vertical) {
+          p1 = [coord, 0]; p2 = [coord, length];
+        } else {
+          p1 = [0, coord]; p2 = [length, coord];
+        }
+        notes.push('轴网范围取图纸几何包围盒（缺失时默认 0~10000 或 params.length）');
+      }
+      const lisp = `(if (entmake (list '(0 . "LINE") (cons 8 ${lyr}) (cons 10 ${lispPoint(p1)}) (cons 11 ${lispPoint(p2)}))) (entlast))`;
+      const label = safeString(params.name) || safeString(geometry.name);
+      if (label) notes.push(`轴号 ${label} 未附加文字，仅绘制轴线`);
+      return {
+        ok: true,
+        dxfType: 'LINE',
+        executor: 'entmake:LINE',
+        lisp,
+        notes,
+        bbox: bboxOfPoints([p1, p2]),
+      };
+    }
+    case 'door':
+    case 'window': {
+      const pos = pt2(geometry.position) || pt2(params.position) || pt2(geometry.insert);
+      const rotation = finiteNumber(geometry.rotation) ?? finiteNumber(params.rotation) ?? 0;
+      const widthRaw = finiteNumber(params.width) ?? finiteNumber(geometry.width);
+      const width = widthRaw !== null && widthRaw > 0 ? widthRaw : (type === 'door' ? 900 : 1500);
+      if (widthRaw === null) notes.push(`未提供 width，按默认 ${width} 绘制`);
+      if (!pos) notes.push('未提供 position，使用默认原点 [0,0]');
+      const center = pos || [0, 0];
+      const depth = finiteNumber(params.depth) ?? finiteNumber(params.thickness) ?? 200;
+      const pts = rectPoints(center, width, depth, rotation);
+      const fallback = `(progn ${closedPolylineLisp(layer, pts)} (entlast))`;
+      const block = safeString(params.block);
+      const expr = insertOrFallbackLisp(block, layer, center, rotation, fallback);
+      const lisp = `(progn ${expr})`;
+      if (block) notes.push(`优先插入块 ${block}，块不存在时回退为洞口矩形`);
+      return {
+        ok: true,
+        dxfType: block ? 'INSERT' : 'LWPOLYLINE',
+        executor: block ? 'entmake:INSERT|LWPOLYLINE' : 'entmake:LWPOLYLINE',
+        lisp,
+        notes,
+        bbox: bboxOfPoints(pts),
+      };
+    }
+    case 'room': {
+      let pts = pointsFromGeometry(el);
+      if (pts.length < 3) {
+        const bb = isBBox4(params.bbox) ? params.bbox : (isBBox4(geometry.bbox) ? geometry.bbox : null);
+        if (bb) pts = bboxPoints(bb);
+      }
+      if (pts.length < 3 && isBBox4(ctx.room_bounds)) {
+        pts = bboxPoints(ctx.room_bounds);
+        notes.push('房间未提供边界，取闭合墙体/图纸包围盒');
+      }
+      if (pts.length < 3 && finiteNumber(params.area) !== null && finiteNumber(params.area) > 0) {
+        const side = Math.sqrt(finiteNumber(params.area)) * unitsToMm(ctx.units);
+        const pos = pt2(geometry.position) || pt2(params.position) || [0, 0];
+        pts = rectPoints(pos, side, side);
+        notes.push(`房间未提供边界，按面积 ${params.area} 推算方形边界`);
+      }
+      const name = safeString(params.name);
+      const area = finiteNumber(params.area);
+      if (pts.length >= 3) {
+        const closedPts = pts;
+        const polyLisp = closedPolylineLisp(layer, closedPts);
+        const bbox = bboxOfPoints(closedPts);
+        const center = [(bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2];
+        const textContent = name ? `${name}${area !== null ? ` ${area}㎡` : ''}` : '';
+        const textHeightRaw = finiteNumber(params.textHeight) ?? finiteNumber(params.text_height)
+          ?? finiteNumber(params.height) ?? 300;
+        const textHeight = textHeightRaw > 0 ? textHeightRaw : 300;
+        const textLisp = textContent
+          ? `(entmake (list '(0 . "TEXT") (cons 8 ${lyr}) (cons 10 ${lispPoint(center)}) (cons 40 ${fmtNum(textHeight)}) (cons 1 ${lispStr(textContent)}) (cons 72 1) (cons 73 2) (cons 11 ${lispPoint(center)})))`
+          : null;
+        const lisp = `(if ${polyLisp} (progn (setq @ds:poly (entlast))${textLisp ? ` ${textLisp}` : ''} @ds:poly))`;
+        if (textLisp) notes.push(`房间标注 ${textContent}`);
+        return {
+          ok: true,
+          dxfType: 'LWPOLYLINE',
+          executor: textLisp ? 'entmake:LWPOLYLINE+TEXT' : 'entmake:LWPOLYLINE',
+          lisp,
+          notes,
+          bbox,
+        };
+      }
+      if (name) {
+        const pos = pt2(geometry.position) || pt2(params.position) || [0, 0];
+        const heightRaw = finiteNumber(params.textHeight) ?? finiteNumber(params.text_height)
+          ?? finiteNumber(params.height) ?? 300;
+        const height = heightRaw > 0 ? heightRaw : 300;
+        const content = `${name}${area !== null ? ` ${area}㎡` : ''}`;
+        const lisp = `(if (entmake (list '(0 . "TEXT") (cons 8 ${lyr}) (cons 10 ${lispPoint(pos)}) (cons 40 ${fmtNum(height)}) (cons 1 ${lispStr(content)}))) (entlast))`;
+        notes.push('房间无边界几何，仅绘制房间名标注');
+        return {
+          ok: true,
+          dxfType: 'TEXT',
+          executor: 'entmake:TEXT',
+          lisp,
+          notes,
+          bbox: [pos[0], pos[1], pos[0] + content.length * height * 0.6, pos[1] + height],
+        };
+      }
+      return { ok: false, reason: 'room 需要边界 points/bbox、params.area 或 params.name', suggested: 'at-bim 房间/边界模板' };
+    }
+    case 'column': {
+      const pos = pt2(geometry.position) || pt2(geometry.center) || pt2(params.position) || pt2(params.center) || [0, 0];
+      const rotation = finiteNumber(geometry.rotation) ?? finiteNumber(params.rotation) ?? 0;
+      const size = parseSectionSize(el);
+      const width = size?.width ?? 400;
+      const height = size?.height ?? 400;
+      if (!size) notes.push('未提供截面尺寸，按默认 400x400 绘制');
+      const radius = finiteNumber(params.radius) ?? finiteNumber(geometry.radius);
+      const isCircle = (radius !== null && radius > 0)
+        || String(params.shape || geometry.shape || '').toLowerCase() === 'circle';
+      const block = safeString(params.block);
+      let fallback; let bbox;
+      if (isCircle) {
+        const r = radius !== null && radius > 0 ? radius : Math.max(width, height) / 2;
+        fallback = `(if (entmake (list '(0 . "CIRCLE") (cons 8 ${lyr}) (cons 10 ${lispPoint(pos)}) (cons 40 ${fmtNum(r)}))) (entlast))`;
+        bbox = [pos[0] - r, pos[1] - r, pos[0] + r, pos[1] + r];
+      } else {
+        const pts = rectPoints(pos, width, height, rotation);
+        fallback = `(progn ${closedPolylineLisp(layer, pts)} (entlast))`;
+        bbox = bboxOfPoints(pts);
+      }
+      const expr = insertOrFallbackLisp(block, layer, pos, rotation, fallback);
+      const lisp = `(progn ${expr})`;
+      if (block) notes.push(`优先插入柱块 ${block}，块不存在时回退为截面图形`);
+      return {
+        ok: true,
+        dxfType: block ? 'INSERT' : (isCircle ? 'CIRCLE' : 'LWPOLYLINE'),
+        executor: block ? 'entmake:INSERT|ENTMAKE-FALLBACK' : (isCircle ? 'entmake:CIRCLE' : 'entmake:LWPOLYLINE'),
+        lisp,
+        notes,
+        bbox,
+      };
+    }
+    case 'beam': {
+      let pts = pointsFromGeometry(el, ['points']);
+      if (pts.length < 2) {
+        const p1 = pt2(geometry.start) || pt2(params.start) || pt2(geometry.p1);
+        const p2 = pt2(geometry.end) || pt2(params.end) || pt2(geometry.p2);
+        if (p1 && p2) pts = [p1, p2];
+      }
+      if (pts.length < 2) {
+        return { ok: false, reason: 'beam 需要 geometry.points 或 geometry.start/end（至少 2 点）', suggested: 'at-bim/at-arch 梁模板' };
+      }
+      const size = parseSectionSize(el);
+      const widthRaw = finiteNumber(params.width) ?? size?.width ?? null;
+      const width = widthRaw !== null && widthRaw > 0 ? widthRaw : null;
+      let lisp; let bbox; let dxfType; let executor;
+      if (width !== null && pts.length === 2) {
+        lisp = `(progn ${openPolylineLisp(layer, pts, { width })} (entlast))`;
+        bbox = expandBBox(bboxOfPoints(pts), width / 2);
+        dxfType = 'LWPOLYLINE';
+        executor = 'entmake:LWPOLYLINE';
+        notes.push(`梁宽 ${width} 以多段线全局宽度表达`);
+      } else if (pts.length > 2) {
+        lisp = `(progn ${openPolylineLisp(layer, pts, { width })} (entlast))`;
+        bbox = expandBBox(bboxOfPoints(pts), (width || 0) / 2);
+        dxfType = 'LWPOLYLINE';
+        executor = 'entmake:LWPOLYLINE';
+      } else {
+        lisp = `(if (entmake (list '(0 . "LINE") (cons 8 ${lyr}) (cons 10 ${lispPoint(pts[0])}) (cons 11 ${lispPoint(pts[1])}))) (entlast))`;
+        bbox = bboxOfPoints(pts);
+        dxfType = 'LINE';
+        executor = 'entmake:LINE';
+      }
+      return { ok: true, dxfType, executor, lisp, notes, bbox };
+    }
+    case 'slab': {
+      let pts = pointsFromGeometry(el);
+      if (pts.length < 3) {
+        const bb = isBBox4(params.bbox) ? params.bbox : (isBBox4(geometry.bbox) ? geometry.bbox : null);
+        if (bb) pts = bboxPoints(bb);
+      }
+      if (pts.length < 3) {
+        return { ok: false, reason: 'slab 需要 geometry.points（至少 3 点）或 bbox', suggested: 'at-bim 楼板模板' };
+      }
+      const thickness = finiteNumber(params.thickness) ?? finiteNumber(geometry.thickness);
+      if (thickness !== null && thickness > 0) notes.push(`板厚 ${thickness} 仅记录于计划，2D 以边界多段线表达`);
+      const lisp = `(progn ${closedPolylineLisp(layer, pts)} (entlast))`;
+      return {
+        ok: true,
+        dxfType: 'LWPOLYLINE',
+        executor: 'entmake:LWPOLYLINE',
+        lisp,
+        notes,
+        bbox: bboxOfPoints(pts),
+      };
+    }
+    case 'frame': {
+      const bb = sheetFrameBBox(ctx.sheet || {}, params, geometry);
+      if (!bb) {
+        return { ok: false, reason: 'frame 需要 params.bbox/geometry.bbox，或可通过 sheet.size 推导尺寸', suggested: 'CD-P0-3B 图框/布局工具' };
+      }
+      const pts = bboxPoints(bb);
+      const lisp = `(progn ${closedPolylineLisp(layer, pts)} (entlast))`;
+      return {
+        ok: true,
+        dxfType: 'LWPOLYLINE',
+        executor: 'entmake:LWPOLYLINE',
+        lisp,
+        notes,
+        bbox: bb,
+      };
+    }
+    default:
+      return { ok: false, reason: null, suggested: suggestPackage(type, el) };
+  }
+}
+
+function buildElementSnippet(el, type, layer, options = {}) {
+  const baseTypes = new Set(['line', 'circle', 'point', 'lwpolyline', 'polyline', 'text']);
+  if (!baseTypes.has(type)) {
+    const prof = buildProfessionalSnippet(el, normalizeType(type), layer, options);
+    if (prof.ok) return prof;
+    if (prof.reason) return prof;
+    return {
+      ok: false,
+      reason: `类型 ${type || '(空)'} 不在可执行范围（基础图元 line/circle/lwpolyline/text/point；专业对象 wall/grid/door/window/room/column/beam/slab/frame）`,
+      suggested: prof.suggested || suggestPackage(type, el),
+    };
+  }
   const geometry = asObject(el.geometry);
   const params = asObject(el.params);
   const lyr = lispStr(layer);
@@ -3249,8 +3685,9 @@ function buildElementSnippet(el, type, layer) {
       return {
         ok: true,
         dxfType: 'LINE',
-        lisp: `(entmake (list '(0 . "LINE") (cons 8 ${lyr}) (cons 10 ${lispPoint(p1)}) (cons 11 ${lispPoint(p2)})))`,
+        lisp: `(if (entmake (list '(0 . "LINE") (cons 8 ${lyr}) (cons 10 ${lispPoint(p1)}) (cons 11 ${lispPoint(p2)}))) (entlast))`,
         notes: [],
+        bbox: bboxOfPoints([p1, p2]),
       };
     }
     case 'circle': {
@@ -3263,8 +3700,9 @@ function buildElementSnippet(el, type, layer) {
       return {
         ok: true,
         dxfType: 'CIRCLE',
-        lisp: `(entmake (list '(0 . "CIRCLE") (cons 8 ${lyr}) (cons 10 ${lispPoint(center)}) (cons 40 ${fmtNum(radius)})))`,
+        lisp: `(if (entmake (list '(0 . "CIRCLE") (cons 8 ${lyr}) (cons 10 ${lispPoint(center)}) (cons 40 ${fmtNum(radius)}))) (entlast))`,
         notes: [],
+        bbox: [center[0] - radius, center[1] - radius, center[0] + radius, center[1] + radius],
       };
     }
     case 'point': {
@@ -3273,8 +3711,9 @@ function buildElementSnippet(el, type, layer) {
       return {
         ok: true,
         dxfType: 'POINT',
-        lisp: `(entmake (list '(0 . "POINT") (cons 8 ${lyr}) (cons 10 ${lispPoint(pos)})))`,
+        lisp: `(if (entmake (list '(0 . "POINT") (cons 8 ${lyr}) (cons 10 ${lispPoint(pos)}))) (entlast))`,
         notes: [],
+        bbox: [pos[0], pos[1], pos[0], pos[1]],
       };
     }
     case 'lwpolyline':
@@ -3296,8 +3735,9 @@ function buildElementSnippet(el, type, layer) {
       return {
         ok: true,
         dxfType: 'LWPOLYLINE',
-        lisp: `(entmake (list '(0 . "LWPOLYLINE") '(100 . "AcDbEntity") (cons 8 ${lyr}) '(100 . "AcDbPolyline") (cons 90 ${pts.length}) (cons 70 ${closed ? 1 : 0}) ${pairs}))`,
+        lisp: `(if (entmake (list '(0 . "LWPOLYLINE") '(100 . "AcDbEntity") (cons 8 ${lyr}) '(100 . "AcDbPolyline") (cons 90 ${pts.length}) (cons 70 ${closed ? 1 : 0}) ${pairs})) (entlast))`,
         notes: [],
+        bbox: bboxOfPoints(pts),
       };
     }
     case 'text': {
@@ -3323,8 +3763,9 @@ function buildElementSnippet(el, type, layer) {
       return {
         ok: true,
         dxfType: 'TEXT',
-        lisp: `(entmake (list '(0 . "TEXT") (cons 8 ${lyr})${stylePart} (cons 10 ${lispPoint(pos)}) (cons 40 ${fmtNum(height)}) (cons 1 ${lispStr(content)})))`,
+        lisp: `(if (entmake (list '(0 . "TEXT") (cons 8 ${lyr})${stylePart} (cons 10 ${lispPoint(pos)}) (cons 40 ${fmtNum(height)}) (cons 1 ${lispStr(content)}))) (entlast))`,
         notes,
+        bbox: [pos[0], pos[1], pos[0] + content.length * height * 0.6, pos[1] + height],
       };
     }
     default:
@@ -3342,6 +3783,8 @@ export function buildApplyPlan(spec) {
   const layers = [];
   const elements = [];
   const unsupported = [];
+  const specElements = asArray(s.elements).filter(isPlainObject);
+  const context = computePlanContext(s, specElements);
 
   for (const layer of asArray(s.layers).filter(isPlainObject)) {
     const built = layerSnippetDetailed(layer);
@@ -3354,20 +3797,21 @@ export function buildApplyPlan(spec) {
     layers.push(row);
   }
 
-  asArray(s.elements).filter(isPlainObject).forEach((el, i) => {
+  specElements.forEach((el, i) => {
     const id = safeString(el.id) || `${safeString(el.type) || 'element'}-${i + 1}`;
-    const type = safeString(el.type).toLowerCase();
+    const type = normalizeType(el.type);
     const layer = safeString(el.layer) || '0';
-    const built = buildElementSnippet(el, type, layer);
+    const built = buildElementSnippet(el, type, layer, { context });
     if (built.ok) {
       elements.push({
         id,
         type,
         layer,
         action: 'create',
-        executor: `entmake:${built.dxfType}`,
+        executor: built.executor || `entmake:${built.dxfType}`,
         lisp: built.lisp,
         notes: built.notes || [],
+        bbox: built.bbox || null,
       });
     } else {
       const item = {
@@ -3409,9 +3853,11 @@ export function buildApplyPlan(spec) {
       order,
       kind: 'element',
       id: el.id,
+      type: el.type,
       action: 'create',
       executor: el.executor,
       lisp: el.lisp,
+      bbox: el.bbox,
     });
   }
   for (const ck of checks) {
@@ -3452,28 +3898,72 @@ export function buildApplyPlan(spec) {
 }
 
 const APPLY_RESULT_VAR = '@ds:res';
-const APPLY_ERR_VAR = '@ds:e';
-
-function buildApplyProgram(plan) {
-  const lines = ['(progn', '  (vl-load-com)', `  (setq ${APPLY_RESULT_VAR} nil)`];
-  const wrap = (id, body) => {
-    lines.push(
-      `  (setq ${APPLY_RESULT_VAR} (cons `
-      + `(list ${lispStr(id)} `
-      + `(if (vl-catch-all-error-p (setq ${APPLY_ERR_VAR} (vl-catch-all-apply '(lambda () ${body})))) `
-      + `(list "error" (vl-catch-all-error-message ${APPLY_ERR_VAR})) `
-      + `${APPLY_ERR_VAR})) ${APPLY_RESULT_VAR}))`,
-    );
-  };
+export function buildApplyProgram(plan) {
+  const lines = [
+    '(progn',
+    '  (vl-load-com)',
+    `  (setq ${APPLY_RESULT_VAR} nil @ds:created nil @ds:newlayers nil @ds:rb_count 0 @ds:rb_layers 0 @ds:failed nil @ds:rb_ok 0)`,
+    '  (defun @ds:getbbox (en / obj r mn mx b)',
+    '    (setq b nil)',
+    '    (if en',
+    "      (progn (setq obj (vl-catch-all-apply 'vlax-ename->vla-object (list en)))",
+    '        (if (not (vl-catch-all-error-p obj))',
+    "          (progn (setq r (vl-catch-all-apply 'vla-getboundingbox (list obj 'mn 'mx)))",
+    '            (if (not (vl-catch-all-error-p r))',
+    '              (setq b (list (car (vlax-safearray->list mn)) (cadr (vlax-safearray->list mn)) (car (vlax-safearray->list mx)) (cadr (vlax-safearray->list mx)))))))))',
+    '    b)',
+  ];
   for (const layer of plan.layers) {
-    wrap(`layer:${layer.name}`, `(if (tblsearch "LAYER" ${lispStr(layer.name)}) 1 (if ${layer.lisp} 1 0))`);
+    const name = lispStr(layer.name);
+    lines.push(
+      `  (setq @ds:r (vl-catch-all-apply '(lambda () (if (tblsearch "LAYER" ${name}) 1 (if ${layer.lisp} (progn (setq @ds:newlayers (cons ${name} @ds:newlayers)) 1) 0)))))`,
+      '  (setq @ds:status "error" @ds:handle "" @ds:bbox nil @ds:err "")',
+      '  (if (vl-catch-all-error-p @ds:r)',
+      `    (setq @ds:err (vl-catch-all-error-message @ds:r))`,
+      '    (if (and (numberp @ds:r) (= @ds:r 1))',
+      '      (progn (setq @ds:status "ok")',
+      `        (if (setq @ds:te (tblobjname "LAYER" ${name})) (setq @ds:handle (cdr (assoc 5 (entget @ds:te))))))`,
+      '      (setq @ds:err "图层创建失败")))',
+      `  (setq ${APPLY_RESULT_VAR} (cons (list ${lispStr(`layer:${layer.name}`)} @ds:status @ds:handle @ds:bbox @ds:err) ${APPLY_RESULT_VAR}))`,
+    );
   }
   for (const el of plan.elements) {
     if (el.action !== 'create') continue;
-    wrap(`element:${el.id}`, `(if ${el.lisp} 1 0)`);
+    lines.push(
+      `  (setq @ds:r (vl-catch-all-apply '(lambda () ${el.lisp})))`,
+      '  (setq @ds:status "error" @ds:handle "" @ds:bbox nil @ds:err "")',
+      '  (if (vl-catch-all-error-p @ds:r)',
+      '    (setq @ds:err (vl-catch-all-error-message @ds:r))',
+      '    (if @ds:r',
+      '      (progn',
+      "        (setq @ds:ent (if (= (type @ds:r) 'ENAME) @ds:r (entlast)))",
+      '        (if (and @ds:ent (setq @ds:h (cdr (assoc 5 (entget @ds:ent)))))',
+      '          (progn (setq @ds:status "ok" @ds:handle @ds:h @ds:bbox (@ds:getbbox @ds:ent))',
+      '            (setq @ds:created (cons @ds:ent @ds:created)))',
+      '          (setq @ds:err "entmake 未返回有效实体/句柄")))',
+      '      (setq @ds:err "entmake 未创建实体")))',
+      `  (setq ${APPLY_RESULT_VAR} (cons (list ${lispStr(`element:${el.id}`)} @ds:status @ds:handle @ds:bbox @ds:err) ${APPLY_RESULT_VAR}))`,
+    );
   }
-  lines.push(`  (vl-prin1-to-string (reverse ${APPLY_RESULT_VAR})))`);
+  lines.push(
+    `  (foreach @ds:row ${APPLY_RESULT_VAR} (if (/= (cadr @ds:row) "ok") (setq @ds:failed 1)))`,
+    '  (if @ds:failed',
+    '    (progn',
+    '      (foreach @ds:e @ds:created',
+    '        (if (and @ds:e (entget @ds:e) (entdel @ds:e)) (setq @ds:rb_count (1+ @ds:rb_count))))',
+    '      (foreach @ds:ln @ds:newlayers',
+    '        (if (and (tblsearch "LAYER" @ds:ln) (entdel (tblobjname "LAYER" @ds:ln))) (setq @ds:rb_layers (1+ @ds:rb_layers))))',
+    '      (if (and (= @ds:rb_count (length @ds:created)) (= @ds:rb_layers (length @ds:newlayers))) (setq @ds:rb_ok 1) (setq @ds:rb_ok 0))))',
+    `  (setq ${APPLY_RESULT_VAR} (reverse ${APPLY_RESULT_VAR}))`,
+    `  (vl-prin1-to-string (append ${APPLY_RESULT_VAR} (list (list "__rollback__" (if @ds:failed (list @ds:rb_ok @ds:rb_count @ds:rb_layers (length @ds:created) (length @ds:newlayers)) nil)))))`,
+    ')',
+  );
   return lines.join('\n');
+}
+
+function normalizeBBox4(v) {
+  if (!isBBox4(v)) return null;
+  return v.map((n) => Number(n));
 }
 
 async function executeApplyPlan(plan) {
@@ -3485,6 +3975,7 @@ async function executeApplyPlan(plan) {
       stage: 'security',
       error: { code: 'LISP_BLOCKED', message: security.summary || '生成的 LISP 被安全规则拦截' },
       results: [],
+      rolled_back: false,
     };
   }
   try {
@@ -3495,6 +3986,7 @@ async function executeApplyPlan(plan) {
       stage: 'connect',
       error: { code: e.code || 'CAD_NOT_CONNECTED', message: e.message },
       results: [],
+      rolled_back: false,
     };
   }
   try {
@@ -3509,21 +4001,78 @@ async function executeApplyPlan(plan) {
           message: `CAD 执行结果无法解析: ${safeString(raw).slice(0, 200)}`,
         },
         results: [],
+        rolled_back: false,
       };
     }
-    const results = parsed.map((row) => {
+    const planById = new Map();
+    for (const el of plan.elements) {
+      if (el && safeString(el.id)) planById.set(`element:${el.id}`, el);
+    }
+    let rollbackMeta = null;
+    const results = [];
+    for (const row of parsed) {
       if (!Array.isArray(row) || row.length < 2) {
-        return { id: '', ok: false, detail: row };
+        results.push({ id: '', ok: false, detail: row, handle: null, bbox: null });
+        continue;
       }
       const id = safeString(row[0]);
-      const value = row[1];
-      if (Array.isArray(value) && safeString(value[0]) === 'error') {
-        return { id, ok: false, detail: safeString(value[1]) };
+      if (id === '__rollback__') {
+        const v = row[1];
+        rollbackMeta = Array.isArray(v)
+          ? {
+            ok: Number(v[0]) === 1,
+            removed_entities: Number(v[1]) || 0,
+            removed_layers: Number(v[2]) || 0,
+            created_entities: Number(v[3]) || 0,
+            created_layers: Number(v[4]) || 0,
+          }
+          : null;
+        continue;
       }
-      return { id, ok: Number(value) === 1, detail: value };
-    });
+      const planEntry = planById.get(id);
+      if (Array.isArray(row[1]) && safeString(row[1][0]) === 'error') {
+        results.push({ id, ok: false, detail: safeString(row[1][1]), handle: null, bbox: null });
+        continue;
+      }
+      if (row.length >= 3 && typeof row[1] === 'string') {
+        const ok = row[1] === 'ok';
+        const handle = safeString(row[2]) || null;
+        const bbox = normalizeBBox4(row[3]) || (ok && planEntry?.bbox ? planEntry.bbox : null);
+        const err = safeString(row[4]);
+        const entry = { id, ok, handle, bbox, detail: ok ? 1 : (err || row[1]) };
+        if (!ok) entry.error = err || row[1];
+        results.push(entry);
+        continue;
+      }
+      const value = row[1];
+      const ok = Number(value) === 1;
+      results.push({
+        id,
+        ok,
+        handle: null,
+        bbox: ok && planEntry?.bbox ? planEntry.bbox : null,
+        detail: value,
+      });
+    }
     const failed = results.filter((r) => !r.ok);
-    return { ok: failed.length === 0, stage: 'execute', results, failed_count: failed.length };
+    const rolledBack = failed.length > 0 && Boolean(rollbackMeta && rollbackMeta.ok);
+    if (failed.length > 0 && rollbackMeta) {
+      for (const r of results) {
+        if (r.ok && r.id.startsWith('element:')) r.rolled_back = true;
+      }
+    }
+    const evidence = results
+      .filter((r) => r.id.startsWith('element:'))
+      .map((r) => ({ id: r.id, handle: r.handle, bbox: r.bbox, ok: r.ok, rolled_back: Boolean(r.rolled_back) }));
+    return {
+      ok: failed.length === 0,
+      stage: 'execute',
+      results,
+      failed_count: failed.length,
+      rolled_back: rolledBack,
+      rollback: rollbackMeta,
+      evidence,
+    };
   } catch (e) {
     log(`designSpecApply execute error: ${e.message}`);
     return {
@@ -3531,6 +4080,7 @@ async function executeApplyPlan(plan) {
       stage: 'execute',
       error: { code: e.code || 'CAD_EXEC_FAILED', message: e.message },
       results: [],
+      rolled_back: false,
     };
   }
 }
@@ -3572,7 +4122,7 @@ export async function designSpecApply(params = {}) {
   if (dryRun) {
     return structuredResult({
       ...base,
-      note: 'dryRun=true（默认）：仅生成确定性执行计划，不修改图纸；显式传 dryRun=false 才会通过 entmake 执行 line/circle/lwpolyline/text/point',
+      note: 'dryRun=true（默认）：仅生成确定性执行计划，不修改图纸；显式传 dryRun=false 才会通过 entmake 执行基础图元与专业对象适配器（wall/grid/door/window/room/column/beam/slab/frame）',
     });
   }
 
@@ -3583,9 +4133,9 @@ export async function designSpecApply(params = {}) {
       ok: false,
       error: {
         code: 'NOTHING_TO_APPLY',
-        message: '没有可安全执行的基础图元（全部 unsupported 或元素为空）',
+        message: '没有可安全执行的元素（全部 unsupported 或元素为空）',
       },
-      note: '仅 line/circle/lwpolyline/text/point 会通过 entmake 执行；墙/门窗/轴网/房间等专业对象需 at-bim/at-arch/at-library 模板',
+      note: '支持基础图元与专业对象（wall/grid/door/window/room/column/beam/slab/frame）；其余类型请在 plan.unsupported 查看原因与建议',
     });
   }
 
@@ -3597,7 +4147,9 @@ export async function designSpecApply(params = {}) {
     partial: execution.ok && plan.unsupported.length > 0,
     execution,
     note: complete
-      ? '已按计划执行基础图元；建议再调用 drawing_extract_facts + drawing_verify 验证'
-      : '执行未完全成功或存在 unsupported 元素，请检查 execution.results / plan.unsupported',
+      ? '已按计划执行；建议再调用 drawing_extract_facts + drawing_verify 验证'
+      : (execution.rolled_back
+        ? '执行失败，已回滚本次新建的实体/图层；请检查 execution.results 与 rollback'
+        : '执行未完全成功或存在 unsupported 元素，请检查 execution.results / plan.unsupported'),
   });
 }
