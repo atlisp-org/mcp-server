@@ -68,7 +68,20 @@ describe('四平台实机冒烟矩阵与脚本', () => {
     expect(report.checks.batchCommit.ok).toBe(true);
     expect(report.checks.batchRollback.ok).toBe(true);
     expect(report.checks.cleanup.ok).toBe(true);
-    expect(calls.at(-1)).toMatchObject({ method: 'tools/call', params: { name: 'close_dwg', arguments: { save: false } } });
+    expect(calls.at(-1)).toMatchObject({ method: 'tools/call', params: { name: 'close_dwg', arguments: { save: 'false' } } });
+  });
+
+  it('runSmoke 在 1200+ 实体大图纸上分页收敛且记录耗时（不挂死）', async () => {
+    const { rpc } = fakeRpc();
+    const report = await runSmoke({ rpc, platform: 'AutoCAD', lineCount: 1205, pageSize: 100 });
+    expect(report.ok).toBe(true);
+    expect(report.checks.pagination).toMatchObject({
+      ok: true, pages: 13, total: 1205, collected: 1205, pageSize: 100,
+    });
+    expect(typeof report.totalMs).toBe('number');
+    expect(report.totalMs).toBeGreaterThanOrEqual(0);
+    expect(report.durationsMs.pagination).toBeGreaterThanOrEqual(0);
+    expect(report.checks.cleanup.ok).toBe(true);
   });
 
   it('runSmoke 遇到平台不匹配会失败但仍关闭临时文档', async () => {

@@ -165,7 +165,8 @@ describe('ReadBatcher', () => {
         batcher.add(makeCmd('(ssget "_X")'));
         const combinedCmd = connQueue.enqueueHighPriority.mock.calls[0][0];
         expect(combinedCmd.code.startsWith('(progn ')).toBe(true);
-        expect(combinedCmd.code).toContain('(prog1 (list _br0 _br1)');
+        expect(combinedCmd.code).not.toMatch(/\(prog1\b/);
+        expect(combinedCmd.code).toContain('(setq _brres (list _br0 _br1))');
         expect(combinedCmd.code).toContain('(setq _br0 nil _br1 nil)');
     });
 

@@ -1,39 +1,129 @@
 {
-  "updatedAt": "2026-12-30",
-  "scope": "MCP 实机最小冒烟：连接信息 → 新建临时文档 → 写入示例直线 → stream_entities 分页收集 → batch_transaction 提交与失败回滚 → 关闭临时文档不保存",
+  "schema": "atlisp.verification-matrix.v1",
+  "updatedAt": "2026-12-30T10:12:00Z",
+  "scope": "MCP 实机最小冒烟：连接信息 → 新建临时文档 → 写入示例直线 → stream_entities 分页收集 → batch_transaction 提交与失败回滚 → 关闭临时文档不保存；能力状态绑定验证层/平台/版本/包版本",
   "tool": "scripts/platform-smoke.mjs",
+  "performanceBaseline": {
+    "largeDrawingEntities": 1000,
+    "pageSizeMax": 5000,
+    "singlePageMaxMs": 5000,
+    "paginationMaxMs": 60000,
+    "smokeMaxMs": 120000
+  },
+  "layers": {
+    "offline": {
+      "status": "verified",
+      "command": "npx vitest run tests/unit/streaming.test.js tests/unit/task-engine.test.js tests/unit/batch-transaction.test.js tests/unit/platform-smoke-matrix.test.js tests/verification-matrix.test.js && npx eslint src/",
+      "verifiedAt": "2026-12-30T10:12:00Z",
+      "environment": {
+        "layer": "offline",
+        "node": "v24.19.0",
+        "packageVersion": "1.13.12",
+        "fingerprint": "b4fa7daa36661f07"
+      },
+      "unverified": [
+        "真实 CAD 长阻塞下的超时/取消行为（离线只验证信号传导与手动触发）"
+      ]
+    },
+    "ci": {
+      "status": "unverified",
+      "command": "npm ci && npm run build && npm test && npm run lint",
+      "attemptedAt": "2026-12-30T10:08:29Z",
+      "environment": {
+        "layer": "ci",
+        "node": "v24.19.0",
+        "packageVersion": "1.13.12",
+        "fingerprint": "e9fdad637f3828d5"
+      },
+      "reason": "本地改进任务未执行完整 GitHub Actions 三 Node 版本矩阵与签名构建；命令已固化，待 CI 跑完后回填 verifiedAt"
+    },
+    "live": {
+      "status": "unverified",
+      "command": "node scripts/platform-smoke.mjs --url <MCP_CAD_URL>/mcp --platform <AutoCAD|ZWCAD|GStarCAD|BricsCAD>",
+      "attemptedAt": "2026-12-30T10:09:55Z",
+      "environment": {
+        "layer": "live",
+        "platform": "AutoCAD",
+        "node": "v24.19.0",
+        "packageVersion": "1.13.12",
+        "fingerprint": "a8d33c06937e95fc"
+      },
+      "reason": "AutoCAD 实机端点可达：new_document/绘图/清理通过；但远端运行的是旧版服务，stream_entities 仍含 prog1（AutoLISP 无此函数）报 no function definition: PROG1，需部署新版后重跑完整冒烟；本地已修复并用真机 eval_lisp_with_result 验证等价分页 LISP 正常",
+      "unverified": [
+        "部署新版后完整冒烟（分页/批量提交/回滚）",
+        "真实大图纸（数万实体）耗时基线",
+        "ZWCAD/GStarCAD/BricsCAD 实机端点"
+      ]
+    }
+  },
   "platforms": {
     "AutoCAD": {
       "status": "unverified",
       "version": "24.1s (LMS Tech)",
-      "attemptedAt": "2026-12-30",
-      "reason": "实机端点可达且 get_cad_info 正常，但当前 AutoCAD 处于无打开文档且 busy=true 状态，new_document 返回 RPC_E_SERVERCALL_RETRYLATER（消息筛选器显示应用程序正在使用中），未能在不干扰用户当前会话的前提下完成动态冒烟",
+      "attemptedAt": "2026-12-30T10:09:55Z",
+      "environment": {
+        "layer": "live",
+        "platform": "AutoCAD",
+        "version": "24.1s (LMS Tech)",
+        "node": "v24.19.0",
+        "packageVersion": "1.13.12",
+        "fingerprint": "3081dfbdb007fd05"
+      },
+      "reason": "AutoCAD 24.1s 真机：new_document 成功（存在约 1s 文档初始化延迟），绘 25 条直线、close_dwg(save=\"false\") 清理成功；远端旧版 stream_entities 生成 (prog1 ...) 导致 no function definition: PROG1，分页链路未完成。本地已将 streaming/command-queue 改为 progn 清理并用真机 eval_lisp_with_result 验证等价 LISP 返回 (3 (LINE ...)) 正常，待部署新版后回填完整冒烟",
       "unverified": [
-        "新建临时文档后的绘图/分页/批量事务动态检查（脚本已就绪，可在 CAD 空闲时执行）",
+        "部署新版后的 stream_entities 分页、batch_transaction 提交/回滚实机完整冒烟",
         "超时/取消在真实 CAD 长阻塞下的行为（由离线单测覆盖，实机未制造阻塞）",
         "大图纸（数万实体）耗时基线未在本机实机测量"
       ]
     },
     "ZWCAD": {
       "status": "unverified",
+      "environment": {
+        "layer": "live",
+        "platform": "ZWCAD",
+        "node": "v24.19.0",
+        "packageVersion": "1.13.12",
+        "fingerprint": "7a6409d4f4066a5e"
+      },
       "reason": "当前任务环境无 ZWCAD 实机端点",
-      "unverified": ["连接/绘图/分页/批量事务全部实机项"]
+      "unverified": [
+        "连接/绘图/分页/批量事务全部实机项"
+      ]
     },
     "GStarCAD": {
       "status": "unverified",
+      "environment": {
+        "layer": "live",
+        "platform": "GStarCAD",
+        "node": "v24.19.0",
+        "packageVersion": "1.13.12",
+        "fingerprint": "d162f5e5bac0199e"
+      },
       "reason": "当前任务环境无 GStarCAD 实机端点",
-      "unverified": ["连接/绘图/分页/批量事务全部实机项"]
+      "unverified": [
+        "连接/绘图/分页/批量事务全部实机项"
+      ]
     },
     "BricsCAD": {
       "status": "unverified",
+      "environment": {
+        "layer": "live",
+        "platform": "BricsCAD",
+        "node": "v24.19.0",
+        "packageVersion": "1.13.12",
+        "fingerprint": "ab9bb3df57613935"
+      },
       "reason": "当前任务环境无 BricsCAD 实机端点",
-      "unverified": ["连接/绘图/分页/批量事务全部实机项"]
+      "unverified": [
+        "连接/绘图/分页/批量事务全部实机项"
+      ]
     }
   },
   "offlineVerified": [
-    "大图纸分页循环（多页不重不漏）与参数归一化",
+    "大图纸分页循环（多页不重不漏，1200+ 实体离线回归）与参数归一化；LISP 不使用 AutoLISP 不存在的 prog1（真机发现并修复）",
     "单页扫描超时参数透传、任务取消中止信号",
     "batch_transaction 成功/失败/异常/取消回滚",
-    "实机冒烟脚本流程（离线 RPC mock：分页/批量提交/回滚/临时文档清理）"
+    "实机冒烟脚本流程（离线 RPC mock：分页/批量提交/回滚/临时文档清理）",
+    "验证矩阵环境绑定、通过率门槛 ≥90%、未验证项显式记录、旧快照/证据失效检查"
   ]
 }

@@ -35,12 +35,14 @@ describe('streaming', () => {
             expect(lisp).toContain('(cons 0 "LINE")');
         });
 
-        it('生成的 LISP 用 prog1 清理全局临时变量（ss 持有整个选择集）', async () => {
+        it('生成的 LISP 用 progn 清理全局临时变量（不使用 AutoLISP 不存在的 prog1）', async () => {
             mocks.sendCommandWithResult.mockResolvedValue(JSON.stringify([0]));
             await streamEntitiesByType({});
             const lisp = mocks.sendCommandWithResult.mock.calls[0][0];
-            expect(lisp.trim().startsWith('(prog1')).toBe(true);
-            expect(lisp).toContain('(setq ss nil result nil elist nil e nil count nil i nil)');
+            expect(lisp.trim().startsWith('(progn')).toBe(true);
+            expect(lisp).not.toMatch(/\(prog1\b/);
+            expect(lisp).toContain('(setq ss nil total nil _at:stream-out nil elist nil e nil count nil i nil)');
+            expect(lisp.trim().endsWith('_at:stream-res)')).toBe(true);
 
             // 括号必须平衡，否则 CAD 侧会直接报语法错误
             let depth = 0;

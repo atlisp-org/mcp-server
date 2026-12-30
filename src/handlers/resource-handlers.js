@@ -47,6 +47,7 @@ import {
   getToolIndustries,
   getToolRelationships,
 } from './resource-tool-meta.js';
+import { buildVerificationMatrixReport } from '../verification-matrix.js';
 
 // =============================================================================
 // URI Parsing Helpers
@@ -283,6 +284,12 @@ export async function readResource(uri) {
       return await getPackages({ name: params.name, search: params.search });
     case 'atlisp://platforms':
       return getPlatforms();
+    case 'atlisp://verification/matrix': {
+      const cadState = cad.connected
+        ? { connected: true, platform: cad.getPlatform?.(), version: cad.getVersion?.() }
+        : { connected: false };
+      return buildVerificationMatrixReport({ cadState });
+    }
     case 'atlisp://standards':
       return listAvailableStandards();
     case 'atlisp://standards/drafting':

@@ -105,6 +105,16 @@ export const RESOURCES = [
     mimeType: 'application/json', subscribable: true,
   },
   {
+    uri: 'atlisp://verification/matrix',
+    name: 'Verification Matrix',
+    description: '能力验证矩阵与证据治理报告：返回当前环境（layer/platform/version/packageVersion）、'
+      + 'AutoCAD/ZWCAD/GStarCAD/BricsCAD 四平台关键流程通过率与能力状态（已验证/未验证/证据失效）、'
+      + '离线/CI/真机三层验证记录、性能基线、unverifiedScope 未验证范围与 verificationCommands 验证命令。'
+      + '能力状态绑定真实验证环境：环境不匹配、证据过期或代码变化时自动标为 stale 并列入未验证项；'
+      + '资源读取只做本地计算，不会触发 CAD 写入。',
+    mimeType: 'application/json', subscribable: false,
+  },
+  {
     uri: 'atlisp://platforms',
     name: 'Platforms',
     description: '支持的 CAD 平台列表及各自可加载的文件扩展名 '

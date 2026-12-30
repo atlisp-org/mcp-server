@@ -106,6 +106,7 @@ describe('resource-handlers', () => {
       'atlisp://cad/events',
       'atlisp://packages',
       'atlisp://platforms',
+      'atlisp://verification/matrix',
       'atlisp://standards',
       'atlisp://standards/drafting',
       'atlisp://standards/coding',
@@ -128,6 +129,16 @@ describe('resource-handlers', () => {
     it('never registers the same resource URI twice', () => {
       const uris = RESOURCES.map(r => r.uri);
       expect(new Set(uris).size).toBe(uris.length);
+    });
+
+    it('verification/matrix exposes environment-bound capability report', async () => {
+      const res = await readResource('atlisp://verification/matrix');
+      expect(res.environment.layer).toBe('offline');
+      expect(res.platforms.AutoCAD).toBeDefined();
+      expect(res.platforms.ZWCAD).toBeDefined();
+      expect(Array.isArray(res.unverifiedScope)).toBe(true);
+      expect(res.verificationCommands.offline).toBeTruthy();
+      expect(res.performanceBaseline.pageSizeMax).toBe(5000);
     });
 
     it('context-bundle advertises merged context semantics', () => {

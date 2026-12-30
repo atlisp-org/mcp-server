@@ -96,8 +96,9 @@ export class ReadBatcher {
     // 用完把临时变量置 nil：AutoLISP 的 setq 是全局的，不清掉会让
     // (ssget ...) 返回的选择集在整个 CAD 会话里被这些全局变量引用住。
     const cleanup = refs.map((ref) => `${ref} nil`).join(' ');
+    // AutoLISP 没有 prog1，用 progn + 临时结果变量返回，再清理全局引用
     const combinedCode =
-      `(progn ${assigns} (prog1 (list ${refs.join(' ')}) (setq ${cleanup})))`;
+      `(progn ${assigns} (setq _brres (list ${refs.join(' ')})) (setq ${cleanup}) _brres)`;
     const combinedCommand = {
       type: 'sendResult', code: combinedCode, platform: this._conn._platform, encoding: '',
       _dedupKeys: items.map(item => item.dedupKey).filter(Boolean),
