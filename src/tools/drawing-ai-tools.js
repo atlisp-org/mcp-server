@@ -47,14 +47,14 @@ export const tools = [
   {
     name: 'drawing_verify',
     description:
-      '确定性图纸验收（只读，不修改图纸）：按 checks 逐项校验当前图纸或传入的 atlisp.drawing-facts.v1 facts，支持 entity_count（按类型/图层计数与 min/max/count）、layer_present、text_present、element_exists、bbox_inside（相对 container 或图框 bbox）、rule_set（基础规则）；screenshot 视觉检查通过可注入的视觉提供方（visualProvider/screenshotProvider，含 inspect(ctx)/analyze(ctx)/check(ctx)）执行，未提供时结构化降级为 unsupported，视觉结论仅作 advisory 不覆盖确定性检查。返回每项 pass/fail/evidence 与总体 ok；用于绘图/改图后的自动化验证闭环。',
+      '确定性图纸验收（只读，不修改图纸）：按 checks 逐项校验当前图纸或传入的 atlisp.drawing-facts.v1 facts，支持 entity_count（按类型/图层计数与 min/max/count）、layer_present、text_present、element_exists、bbox_inside（相对 container 或图框 bbox）、rule_set（基础规则），以及语义复核与证据覆盖检查（不依赖视觉提供方）：review_items（校验 facts.review_items 数量不超过 max，默认 0；可选 severity/kinds 过滤；旧版 facts 无 review_items 时回退 issues）、evidence_coverage（校验语义对象 rooms/doors/windows/grids 的 provenance 或 handle/source_handles 覆盖率不低于 minCoverage，默认 1；旧对象仅有 handle 也计入并标注 legacy_handle_only）、confidence_min（校验语义对象最低 confidence 不低于阈值，默认 0.7；缺失/非法 confidence 默认判失败，可用 allowMissing 放宽缺失项；支持 types 限定 frames/elevations 等集合）；screenshot 视觉检查通过可注入的视觉提供方（visualProvider/screenshotProvider，含 inspect(ctx)/analyze(ctx)/check(ctx)）执行，未提供时结构化降级为 unsupported，视觉结论仅作 advisory 不覆盖确定性检查。返回每项 pass/fail/evidence/suggestion 与总体 ok；用于绘图/改图后的自动化验证闭环。',
     inputSchema: {
       type: 'object',
       properties: {
         checks: {
           type: 'array',
-          description: '检查项数组，每项 {id?, kind, params, required?}；kind 支持 entity_count/layer_present/text_present/element_exists/bbox_inside/rule_set/screenshot',
-          items: { type: 'object', description: '检查项对象 {id?, kind, params?, required?}' },
+          description: '检查项数组，每项 {id?, kind, params, required?}；kind 支持 entity_count/layer_present/text_present/element_exists/bbox_inside/rule_set/screenshot/review_items/evidence_coverage/confidence_min。语义检查 params：review_items {max? 默认0, severity? info|warning|error|critical, kinds?[], maxCount?/limit?}；evidence_coverage {minCoverage? 默认1(0~1), types? 默认 rooms/doors/windows/grids，可含 frames/elevations, min_coverage?}；confidence_min {minConfidence? 默认0.7(0~1), types?, allowMissing? 默认false, min?/threshold?}',
+          items: { type: 'object', description: '检查项对象 {id?, kind, params?, required?}；语义复核项详见 checks.description' },
         },
         facts: { type: 'object', description: '可选 atlisp.drawing-facts.v1 对象；省略时自动调用 drawing_extract_facts 读取当前图纸' },
         visualProvider: { type: 'object', description: '可选视觉提供方（函数或 {name?, inspect/analyze/check} 对象），用于 screenshot 检查；缺省时截图检查降级 unsupported' },

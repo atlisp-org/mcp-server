@@ -7,7 +7,7 @@
 //
 // 工具（均不自由生成/执行 LLM 代码）：
 //   - design_spec_validate : 纯 JS 校验 Spec
-//   - drawing_verify       : 确定性验收 checks（只读）
+//   - drawing_verify       : 确定性验收 checks（只读，含 review_items/evidence_coverage/confidence_min 语义复核）
 //   - drawing_diff         : 两个 facts 的差异（纯 JS）
 //   - drawing_check_rules  : 确定性基础规则 + 可选 CAD 内 at-validate（只读）
 //   - design_spec_apply    : 默认 dryRun 生成执行计划；基础图元与专业对象适配器可 entmake 执行并含 handle/bbox 证据与失败回滚
@@ -27,7 +27,11 @@ export const DRAWING_FACTS_SCHEMA = 'atlisp.drawing-facts.v1';
 export const VERIFY_CHECK_KINDS = [
   'entity_count', 'layer_present', 'text_present',
   'element_exists', 'bbox_inside', 'rule_set', 'screenshot',
+  'review_items', 'evidence_coverage', 'confidence_min',
 ];
+const SEMANTIC_FACT_TYPES = ['rooms', 'doors', 'windows', 'grids'];
+const FACT_OBJECT_TYPES = [...SEMANTIC_FACT_TYPES, 'frames', 'elevations'];
+const FACT_SEVERITY_ORDER = { info: 0, warning: 1, error: 2, critical: 3 };
 const SPEC_MODES = ['create', 'modify', 'annotate'];
 const SHEET_ORIENTATIONS = ['landscape', 'portrait'];
 const OPERATION_KINDS = ['create', 'update', 'delete'];
@@ -399,6 +403,51 @@ export function validateDesignSpec(spec) {
             && (typeof ck.params[k] !== 'number' || !Number.isFinite(ck.params[k]))) {
             err(`${p}.params.${k}`, 'E_TYPE', `${k} 必须是数字`);
           }
+        }
+      }
+      if (ck.kind === 'review_items') {
+        for (const k of ['max', 'maxCount', 'limit']) {
+          if (ck.params[k] === undefined || ck.params[k] === null) continue;
+          if (typeof ck.params[k] !== 'number' || !Number.isFinite(ck.params[k])) {
+            err(`${p}.params.${k}`, 'E_TYPE', `${k} 必须是数字`);
+          } else if (ck.params[k] < 0) {
+            err(`${p}.params.${k}`, 'E_RANGE', `${k} 必须是非负数字`);
+          }
+        }
+        const sev = ck.params.severity ?? ck.params.minSeverity;
+        if (sev !== undefined && sev !== null && !Object.prototype.hasOwnProperty.call(FACT_SEVERITY_ORDER, safeString(sev).toLowerCase())) {
+          err(`${p}.params.severity`, 'E_ENUM', `severity 必须是 ${Object.keys(FACT_SEVERITY_ORDER).join('|')} 之一`);
+        }
+        if (ck.params.kinds !== undefined && (!Array.isArray(ck.params.kinds)
+          || ck.params.kinds.some((v) => typeof v !== 'string'))) {
+          err(`${p}.params.kinds`, 'E_TYPE', 'kinds 必须是字符串数组');
+        }
+      }
+      if (ck.kind === 'evidence_coverage' || ck.kind === 'confidence_min') {
+        const coverageKeys = ck.kind === 'evidence_coverage'
+          ? ['minCoverage', 'min_coverage', 'coverage', 'min']
+          : ['minConfidence', 'min_confidence', 'min', 'threshold'];
+        for (const k of coverageKeys) {
+          if (ck.params[k] === undefined || ck.params[k] === null) continue;
+          if (typeof ck.params[k] !== 'number' || !Number.isFinite(ck.params[k])) {
+            err(`${p}.params.${k}`, 'E_TYPE', `${k} 必须是数字`);
+          } else if (ck.params[k] < 0 || ck.params[k] > 1) {
+            err(`${p}.params.${k}`, 'E_RANGE', `${k} 必须在 0~1 之间`);
+          }
+        }
+        if (ck.params.types !== undefined) {
+          const typesList = Array.isArray(ck.params.types)
+            ? ck.params.types
+            : (typeof ck.params.types === 'string' ? [ck.params.types] : null);
+          if (!typesList) {
+            err(`${p}.params.types`, 'E_TYPE', 'types 必须是语义对象类型数组');
+          } else if (typesList.some((t) => !FACT_OBJECT_TYPES.includes(safeString(t)))) {
+            err(`${p}.params.types`, 'E_ENUM', `types 只能包含 ${FACT_OBJECT_TYPES.join('|')}`);
+          }
+        }
+        if (ck.kind === 'confidence_min' && ck.params.allowMissing !== undefined
+          && typeof ck.params.allowMissing !== 'boolean') {
+          err(`${p}.params.allowMissing`, 'E_TYPE', 'allowMissing 必须是布尔值');
         }
       }
     });
@@ -2597,6 +2646,442 @@ function verifyRuleSet(f, params) {
   };
 }
 
+// ===== 语义复核与证据覆盖检查（DV-P1-3，不依赖视觉提供方/CAD） =====
+
+function hasNonEmptyValue(v) {
+  if (typeof v === 'string') return v.trim() !== '';
+  if (typeof v === 'number') return Number.isFinite(v);
+  if (Array.isArray(v)) return v.some((x) => hasNonEmptyValue(x));
+  if (isPlainObject(v)) return Object.values(v).some((x) => hasNonEmptyValue(x));
+  return false;
+}
+
+function factObjectHandles(obj) {
+  const handles = [];
+  const add = (v) => {
+    if (typeof v !== 'string') return;
+    const s = v.trim();
+    if (s) handles.push(s);
+  };
+  if (isPlainObject(obj)) {
+    if (Array.isArray(obj.source_handles)) obj.source_handles.forEach(add);
+    add(obj.handle);
+  }
+  return Array.from(new Set(handles));
+}
+
+function resolveFactTypes(raw, fallback = SEMANTIC_FACT_TYPES) {
+  if (raw === undefined || raw === null || raw === '') return { types: [...fallback] };
+  const list = Array.isArray(raw) ? raw : [raw];
+  const types = [];
+  const invalid = [];
+  for (const t of list) {
+    const s = safeString(t);
+    if (!FACT_OBJECT_TYPES.includes(s)) invalid.push(s);
+    else if (!types.includes(s)) types.push(s);
+  }
+  if (invalid.length > 0 || types.length === 0) {
+    return {
+      error: `types 无效（${invalid.join(', ')}），可选: ${FACT_OBJECT_TYPES.join('/')}`,
+    };
+  }
+  return { types };
+}
+
+function verifyReviewItems(f, params) {
+  const rawMax = params.max ?? params.maxCount ?? params.limit;
+  const max = rawMax === undefined || rawMax === null || rawMax === '' ? 0 : finiteNumber(rawMax);
+  if (max === null || max < 0) {
+    return {
+      pass: false,
+      status: 'fail',
+      evidence: { params, error: 'INVALID_PARAM' },
+      message: 'review_items 检查的 max/maxCount/limit 必须是非负数字',
+      suggestion: '传入合法的 max（默认 0，表示不允许复核项）后重试',
+    };
+  }
+  const rawSeverity = params.severity ?? params.minSeverity;
+  let minSeverityRank = 0;
+  let minSeverity = null;
+  if (rawSeverity !== undefined && rawSeverity !== null && rawSeverity !== '') {
+    const sev = safeString(rawSeverity).toLowerCase();
+    if (!Object.prototype.hasOwnProperty.call(FACT_SEVERITY_ORDER, sev)) {
+      return {
+        pass: false,
+        status: 'fail',
+        evidence: { params, error: 'INVALID_PARAM' },
+        message: `severity 无效（${safeString(rawSeverity)}），可选: ${Object.keys(FACT_SEVERITY_ORDER).join('/')}`,
+        suggestion: '传入合法的 severity 或省略以检查全部复核项',
+      };
+    }
+    minSeverity = sev;
+    minSeverityRank = FACT_SEVERITY_ORDER[sev];
+  }
+  const kindFilter = Array.isArray(params.kinds) && params.kinds.length > 0
+    ? new Set(params.kinds.map((k) => safeString(k).toLowerCase()).filter(Boolean))
+    : null;
+
+  let source = null;
+  let items = null;
+  if (Array.isArray(f.review_items)) {
+    source = 'review_items';
+    items = f.review_items;
+  } else if (Array.isArray(f.issues)) {
+    source = 'issues';
+    items = f.issues;
+  }
+  if (!source) {
+    return {
+      pass: false,
+      status: 'fail',
+      evidence: {
+        review_items_present: f.review_items !== undefined,
+        issues_present: f.issues !== undefined,
+        missing_field: true,
+        max,
+      },
+      message: '缺少 facts.review_items（旧版 facts 可提供 issues 数组）',
+      suggestion: '升级为包含 review_items 的 atlisp.drawing-facts.v1，或先通过 drawing_extract_facts 重新提取',
+    };
+  }
+
+  const normalized = items.map((raw, index) => {
+    const it = isPlainObject(raw) ? raw : {};
+    const kind = safeString(it.kind ?? it.rule_id ?? it.rule ?? it.type);
+    const severity = safeString(it.severity).toLowerCase();
+    return {
+      index,
+      kind: kind || null,
+      rule_id: it.rule_id !== undefined ? safeString(it.rule_id) || null : null,
+      severity: Object.prototype.hasOwnProperty.call(FACT_SEVERITY_ORDER, severity) ? severity : null,
+      handle: safeString(it.handle ?? asObject(it.evidence).handle) || null,
+      path: safeString(it.path) || null,
+      confidence: finiteNumber(it.confidence),
+      message: safeString(it.reason ?? it.message),
+      suggestion: safeString(it.suggestion) || null,
+      valid_object: isPlainObject(raw),
+    };
+  });
+  const filtered = normalized.filter((it) => {
+    if (minSeverity) {
+      const rank = it.severity ? FACT_SEVERITY_ORDER[it.severity] : FACT_SEVERITY_ORDER.warning;
+      if (rank < minSeverityRank) return false;
+    }
+    if (kindFilter) {
+      const k = safeString(it.kind).toLowerCase();
+      if (!k || !kindFilter.has(k)) return false;
+    }
+    return true;
+  });
+  const count = filtered.length;
+  const pass = count <= max;
+  const suggestions = [];
+  for (const it of filtered) {
+    if (it.suggestion && !suggestions.includes(it.suggestion)) suggestions.push(it.suggestion);
+    if (suggestions.length >= 5) break;
+  }
+  if (!pass) {
+    const fallback = '逐项复核 review_items 并修正或补充证据后重新提取 facts';
+    if (!suggestions.includes(fallback)) suggestions.unshift(fallback);
+  }
+  return {
+    pass,
+    status: pass ? 'pass' : 'fail',
+    evidence: {
+      source,
+      legacy_fallback: source === 'issues' && !Array.isArray(f.review_items),
+      review_items_present: Array.isArray(f.review_items),
+      issues_present: Array.isArray(f.issues),
+      max,
+      severity_min: minSeverity,
+      kinds: kindFilter ? Array.from(kindFilter) : null,
+      total_count: items.length,
+      count,
+      items: filtered.slice(0, 10).map((it) => ({
+        index: it.index,
+        kind: it.kind,
+        rule_id: it.rule_id,
+        severity: it.severity,
+        handle: it.handle,
+        path: it.path,
+        confidence: it.confidence,
+        message: it.message.slice(0, 200),
+        suggestion: it.suggestion,
+      })),
+      suggestions: suggestions.slice(0, 5),
+    },
+    message: pass
+      ? `复核项数量 ${count} 未超过阈值 ${max}`
+      : `复核项数量 ${count} 超过阈值 ${max}（请逐项复核）`,
+    suggestion: pass ? null : suggestions[0],
+  };
+}
+
+function verifyEvidenceCoverage(f, params) {
+  const typesResult = resolveFactTypes(params.types);
+  if (typesResult.error) {
+    return {
+      pass: false,
+      status: 'fail',
+      evidence: { params, error: 'INVALID_PARAM' },
+      message: typesResult.error,
+      suggestion: `types 使用 ${FACT_OBJECT_TYPES.join('/')} 中的语义集合名`,
+    };
+  }
+  const types = typesResult.types;
+  const rawMin = params.minCoverage ?? params.min_coverage ?? params.coverage ?? params.min;
+  const minCoverage = rawMin === undefined || rawMin === null || rawMin === ''
+    ? 1
+    : finiteNumber(rawMin);
+  if (minCoverage === null || minCoverage < 0 || minCoverage > 1) {
+    return {
+      pass: false,
+      status: 'fail',
+      evidence: { params, error: 'INVALID_PARAM' },
+      message: 'minCoverage 必须是 0~1 之间的数字',
+      suggestion: '传入 0~1 之间的覆盖率阈值（默认 1，即 100%）',
+    };
+  }
+  const presentTypes = types.filter((t) => Array.isArray(f[t]));
+  const absentTypes = types.filter((t) => !Array.isArray(f[t]));
+  if (presentTypes.length === 0) {
+    return {
+      pass: false,
+      status: 'fail',
+      evidence: {
+        types,
+        present_types: [],
+        absent_types: absentTypes,
+        missing_field: true,
+        min_coverage: minCoverage,
+        total_objects: 0,
+        covered_objects: 0,
+        coverage: 0,
+      },
+      message: `facts 缺少语义对象数组（${types.join('/')}），无法检查证据覆盖率`,
+      suggestion: '先通过 drawing_extract_facts 生成包含语义对象与来源 handle 的 facts',
+    };
+  }
+
+  let total = 0;
+  let covered = 0;
+  let sourceHandlesCount = 0;
+  let provenanceCount = 0;
+  let legacyHandleOnly = 0;
+  const byType = {};
+  const missing = [];
+  for (const type of presentTypes) {
+    const row = { total: 0, covered: 0, source_handles: 0, provenance: 0, legacy_handle_only: 0 };
+    const items = f[type];
+    items.forEach((raw, index) => {
+      row.total += 1;
+      total += 1;
+      if (!isPlainObject(raw)) {
+        missing.push({ collection: type, index, handle: null, id: null, name: null, reason: 'INVALID_OBJECT' });
+        return;
+      }
+      const handles = factObjectHandles(raw);
+      const hasSourceHandles = Array.isArray(raw.source_handles)
+        && raw.source_handles.some((h) => typeof h === 'string' && h.trim() !== '');
+      const hasProvenance = hasNonEmptyValue(raw.provenance);
+      const hasHandle = typeof raw.handle === 'string' && raw.handle.trim() !== '';
+      if (hasSourceHandles) { row.source_handles += 1; sourceHandlesCount += 1; }
+      if (hasProvenance) { row.provenance += 1; provenanceCount += 1; }
+      const isCovered = handles.length > 0 || hasProvenance;
+      if (isCovered) {
+        row.covered += 1;
+        covered += 1;
+        if (!hasSourceHandles && !hasProvenance && hasHandle) {
+          row.legacy_handle_only += 1;
+          legacyHandleOnly += 1;
+        }
+      } else {
+        missing.push({
+          collection: type,
+          index,
+          handle: safeString(raw.handle) || null,
+          id: safeString(raw.id) || null,
+          name: safeString(raw.name ?? raw.type) || null,
+          reason: 'MISSING_PROVENANCE',
+        });
+      }
+    });
+    row.coverage = row.total === 0 ? 1 : Number((row.covered / row.total).toFixed(4));
+    byType[type] = row;
+  }
+  const coverage = total === 0 ? 1 : covered / total;
+  const pass = coverage >= minCoverage - 1e-9;
+  const evidence = {
+    types,
+    present_types: presentTypes,
+    absent_types: absentTypes,
+    min_coverage: minCoverage,
+    total_objects: total,
+    covered_objects: covered,
+    coverage: Number(coverage.toFixed(4)),
+    source_handles_count: sourceHandlesCount,
+    provenance_count: provenanceCount,
+    legacy_handle_only_count: legacyHandleOnly,
+    facts_provenance_present: hasNonEmptyValue(f.provenance),
+    missing_count: missing.length,
+    missing: missing.slice(0, 20),
+    by_type: byType,
+    note: total === 0 ? '无可检查的语义对象，覆盖率视为 100%' : null,
+  };
+  return {
+    pass,
+    status: pass ? 'pass' : 'fail',
+    evidence,
+    message: pass
+      ? `语义对象证据覆盖率 ${evidence.coverage} 满足阈值 ${minCoverage}（${covered}/${total}）`
+      : `语义对象证据覆盖率 ${evidence.coverage} 低于阈值 ${minCoverage}（${covered}/${total}，缺失 ${missing.length} 个来源）`,
+    suggestion: pass
+      ? null
+      : '为缺少来源的语义对象补充 source_handles（关联实体/文字 handle）或 provenance，无法确认的写入 review_items 后重新提取 facts',
+  };
+}
+
+function verifyConfidenceMin(f, params) {
+  const typesResult = resolveFactTypes(params.types);
+  if (typesResult.error) {
+    return {
+      pass: false,
+      status: 'fail',
+      evidence: { params, error: 'INVALID_PARAM' },
+      message: typesResult.error,
+      suggestion: `types 使用 ${FACT_OBJECT_TYPES.join('/')} 中的语义集合名`,
+    };
+  }
+  const types = typesResult.types;
+  const rawMin = params.minConfidence ?? params.min_confidence ?? params.min ?? params.threshold;
+  const threshold = rawMin === undefined || rawMin === null || rawMin === ''
+    ? 0.7
+    : finiteNumber(rawMin);
+  if (threshold === null || threshold < 0 || threshold > 1) {
+    return {
+      pass: false,
+      status: 'fail',
+      evidence: { params, error: 'INVALID_PARAM' },
+      message: 'minConfidence 必须是 0~1 之间的数字',
+      suggestion: '传入 0~1 之间的置信度阈值（默认 0.7）',
+    };
+  }
+  const allowMissing = params.allowMissing === true || params.ignoreMissing === true;
+  const presentTypes = types.filter((t) => Array.isArray(f[t]));
+  const absentTypes = types.filter((t) => !Array.isArray(f[t]));
+  if (presentTypes.length === 0) {
+    return {
+      pass: false,
+      status: 'fail',
+      evidence: {
+        types,
+        present_types: [],
+        absent_types: absentTypes,
+        missing_field: true,
+        threshold,
+        total_objects: 0,
+        scored_objects: 0,
+      },
+      message: `facts 缺少语义对象数组（${types.join('/')}），无法检查置信度`,
+      suggestion: '先通过 drawing_extract_facts 生成包含语义对象与 confidence 的 facts',
+    };
+  }
+
+  let total = 0;
+  let scored = 0;
+  const scores = [];
+  const low = [];
+  const missing = [];
+  const invalid = [];
+  const byType = {};
+  for (const type of presentTypes) {
+    const row = {
+      total: 0, scored: 0, min_confidence: null, low_confidence_count: 0, missing_confidence_count: 0,
+    };
+    const rowScores = [];
+    f[type].forEach((raw, index) => {
+      row.total += 1;
+      total += 1;
+      if (!isPlainObject(raw)) {
+        row.missing_confidence_count += 1;
+        missing.push({ collection: type, index, handle: null, id: null, name: null, reason: 'INVALID_OBJECT' });
+        return;
+      }
+      const stamp = {
+        collection: type,
+        index,
+        id: safeString(raw.id) || null,
+        name: safeString(raw.name ?? raw.type) || null,
+        handle: safeString(raw.handle) || null,
+        confidence: finiteNumber(raw.confidence),
+      };
+      if (raw.confidence === undefined || raw.confidence === null || raw.confidence === '') {
+        row.missing_confidence_count += 1;
+        missing.push({ ...stamp, reason: 'MISSING_CONFIDENCE' });
+        return;
+      }
+      const c = stamp.confidence;
+      if (c === null || c < 0 || c > 1) {
+        row.missing_confidence_count += 1;
+        invalid.push({ ...stamp, confidence: raw.confidence, reason: 'INVALID_CONFIDENCE' });
+        return;
+      }
+      row.scored += 1;
+      scored += 1;
+      scores.push(c);
+      rowScores.push(c);
+      if (row.min_confidence === null || c < row.min_confidence) row.min_confidence = c;
+      if (c < threshold - 1e-9) {
+        row.low_confidence_count += 1;
+        low.push({ ...stamp, reason: 'BELOW_THRESHOLD' });
+      }
+    });
+    row.average_confidence = rowScores.length === 0
+      ? null
+      : Number((rowScores.reduce((a, b) => a + b, 0) / rowScores.length).toFixed(4));
+    byType[type] = row;
+  }
+  const sorted = [...scores].sort((a, b) => a - b);
+  const actualMin = sorted.length > 0 ? sorted[0] : null;
+  const average = scores.length > 0
+    ? Number((scores.reduce((a, b) => a + b, 0) / scores.length).toFixed(4))
+    : null;
+  const missingCount = missing.length + invalid.length;
+  const pass = low.length === 0 && invalid.length === 0 && (allowMissing || missing.length === 0);
+  const suggestions = [];
+  if (low.length > 0) {
+    suggestions.push('复核低置信语义对象并补充来源/文字证据，无法确认时在 review_items 中标记');
+  }
+  if (missingCount > 0) {
+    suggestions.push('为缺少有效 confidence（0~1）的语义对象补全置信度或人工确认后重新提取 facts');
+  }
+  return {
+    pass,
+    status: pass ? 'pass' : 'fail',
+    evidence: {
+      types,
+      present_types: presentTypes,
+      absent_types: absentTypes,
+      threshold,
+      min_confidence: actualMin,
+      average_confidence: average,
+      total_objects: total,
+      scored_objects: scored,
+      low_confidence_count: low.length,
+      missing_confidence_count: missingCount,
+      allow_missing: allowMissing,
+      low: low.slice(0, 20),
+      missing: [...missing, ...invalid].slice(0, 20),
+      by_type: byType,
+      note: total === 0 ? '无可检查的语义对象' : null,
+    },
+    message: pass
+      ? `语义对象置信度满足阈值 ${threshold}（最低 ${actualMin ?? '-'}，${scored} 个已评分）`
+      : `语义对象置信度检查未通过（阈值 ${threshold}；低于阈值 ${low.length} 个，缺少有效置信度 ${missingCount} 个）`,
+    suggestion: pass ? null : suggestions[0],
+  };
+}
+
 function verifyOne(f, kind, params) {
   switch (kind) {
     case 'entity_count':
@@ -2611,6 +3096,12 @@ function verifyOne(f, kind, params) {
       return verifyBBoxInside(f, params);
     case 'rule_set':
       return verifyRuleSet(f, params);
+    case 'review_items':
+      return verifyReviewItems(f, params);
+    case 'evidence_coverage':
+      return verifyEvidenceCoverage(f, params);
+    case 'confidence_min':
+      return verifyConfidenceMin(f, params);
     case 'screenshot':
       return degradedScreenshot(params, {
         reason: 'VISUAL_PROVIDER_UNAVAILABLE',

@@ -555,6 +555,237 @@ describe('drawing-ai · drawing_verify', () => {
       setScreenshotProvider(null);
     }
   });
+
+  it('语义复核与证据覆盖检查通过：review_items 阈值、source_handles/provenance 覆盖率、最低置信度（无需视觉提供方）', async () => {
+    vi.clearAllMocks();
+    const facts = baseFacts({
+      rooms: [{
+        id: 'R1',
+        name: '会议室',
+        handle: 'P1',
+        source_handles: ['P1', 'T1'],
+        confidence: 0.9,
+        provenance: { source: 'polygon', text_handles: ['T1'] },
+      }],
+      doors: [{ type: 'DOOR', handle: 'I1', source_handles: ['I1'], confidence: 0.8 }],
+      windows: [],
+      grids: [{ name: '1', handle: 'T2', confidence: 0.75 }],
+      review_items: [
+        { kind: 'LOW_CONFIDENCE', handle: 'I1', severity: 'info', message: '可复核' },
+      ],
+    });
+    const res = await drawingVerify({
+      facts,
+      checks: [
+        { id: 'rv', kind: 'review_items', params: { max: 1, severity: 'warning' } },
+        { id: 'rv2', kind: 'review_items', params: { max: 1 } },
+        { id: 'ec', kind: 'evidence_coverage', params: { minCoverage: 1 } },
+        { id: 'cf', kind: 'confidence_min', params: { minConfidence: 0.7 } },
+      ],
+    });
+    expect(res.isError).toBeFalsy();
+    const sc = res.structuredContent;
+    expect(sc.ok).toBe(true);
+    expect(sc.passed).toBe(4);
+    const byId = Object.fromEntries(sc.checks.map((c) => [c.id, c]));
+    expect(byId.rv.evidence).toMatchObject({
+      source: 'review_items', total_count: 1, count: 0, max: 1, severity_min: 'warning',
+    });
+    expect(byId.rv2.evidence).toMatchObject({ count: 1, max: 1 });
+    expect(byId.ec.evidence).toMatchObject({
+      coverage: 1,
+      total_objects: 3,
+      covered_objects: 3,
+      source_handles_count: 2,
+      provenance_count: 1,
+      legacy_handle_only_count: 1,
+    });
+    expect(byId.cf.evidence).toMatchObject({
+      threshold: 0.7,
+      min_confidence: 0.75,
+      low_confidence_count: 0,
+      missing_confidence_count: 0,
+      scored_objects: 3,
+    });
+    expect(byId.cf.evidence.average_confidence).toBeCloseTo(0.8167, 3);
+    expect(mockSendCommandWithResult).not.toHaveBeenCalled();
+  });
+
+  it('语义复核与证据覆盖检查失败：超阈值/缺来源/低置信返回 evidence 与建议', async () => {
+    const facts = baseFacts({
+      rooms: [{ id: 'R1', name: '未命名房间', handle: '', confidence: 0.4 }],
+      doors: [{ type: 'DOOR', handle: 'I1', confidence: 0.9 }],
+      windows: [],
+      grids: [],
+      review_items: [
+        { kind: 'LOW_CONFIDENCE', handle: 'R1', severity: 'warning', message: '置信度低', suggestion: '人工确认房间名' },
+        { kind: 'ROOM_UNNAMED', handle: 'R1', severity: 'error', message: '房间缺名', confidence: 0.5 },
+      ],
+    });
+    const res = await drawingVerify({
+      facts,
+      checks: [
+        { id: 'rv', kind: 'review_items', params: { max: 0 } },
+        { id: 'rv-sev', kind: 'review_items', params: { max: 0, severity: 'error', kinds: ['ROOM_UNNAMED'] } },
+        { id: 'ec', kind: 'evidence_coverage', params: { minCoverage: 1 } },
+        { id: 'cf', kind: 'confidence_min', params: { minConfidence: 0.7 } },
+      ],
+    });
+    const sc = res.structuredContent;
+    expect(sc.ok).toBe(false);
+    expect(sc.failed).toBe(4);
+    const byId = Object.fromEntries(sc.checks.map((c) => [c.id, c]));
+    expect(byId.rv).toMatchObject({ pass: false, status: 'fail' });
+    expect(byId.rv.evidence).toMatchObject({ count: 2, max: 0 });
+    expect(byId.rv.evidence.items).toHaveLength(2);
+    expect(byId.rv.evidence.suggestions).toEqual(expect.arrayContaining(['人工确认房间名']));
+    expect(byId.rv.suggestion).toBeTruthy();
+    expect(byId['rv-sev'].evidence).toMatchObject({ count: 1, severity_min: 'error', kinds: ['room_unnamed'] });
+
+    expect(byId.ec.pass).toBe(false);
+    expect(byId.ec.evidence).toMatchObject({
+      coverage: 0.5, total_objects: 2, covered_objects: 1, missing_count: 1,
+    });
+    expect(byId.ec.evidence.missing[0]).toMatchObject({ collection: 'rooms', index: 0, reason: 'MISSING_PROVENANCE' });
+    expect(byId.ec.evidence.by_type.rooms).toMatchObject({ total: 1, covered: 0, coverage: 0 });
+    expect(byId.ec.suggestion).toContain('source_handles');
+
+    expect(byId.cf.pass).toBe(false);
+    expect(byId.cf.evidence).toMatchObject({
+      threshold: 0.7, min_confidence: 0.4, low_confidence_count: 1, scored_objects: 2,
+    });
+    expect(byId.cf.evidence.low[0]).toMatchObject({ collection: 'rooms', index: 0, confidence: 0.4 });
+    expect(byId.cf.suggestion).toContain('低置信');
+  });
+
+  it('语义复核缺字段与非法参数结构化失败：缺 review_items/缺语义数组/缺 confidence/参数越界', async () => {
+    const noReviewList = baseFacts({
+      rooms: [{ id: 'R1', name: '会议室', handle: 'P1', confidence: 0.9 }],
+    });
+    delete noReviewList.issues;
+    let res = await drawingVerify({
+      facts: noReviewList,
+      checks: [{ id: 'rv', kind: 'review_items', params: { max: 0 } }],
+    });
+    expect(res.structuredContent.checks[0]).toMatchObject({ pass: false, status: 'fail' });
+    expect(res.structuredContent.checks[0].evidence).toMatchObject({ missing_field: true, max: 0 });
+    expect(res.structuredContent.checks[0].message).toContain('缺少 facts.review_items');
+
+    const noSemantics = baseFacts();
+    for (const k of ['rooms', 'doors', 'windows', 'grids']) delete noSemantics[k];
+    res = await drawingVerify({
+      facts: noSemantics,
+      checks: [
+        { id: 'ec', kind: 'evidence_coverage' },
+        { id: 'cf', kind: 'confidence_min' },
+      ],
+    });
+    const sc = res.structuredContent;
+    expect(sc.checks.find((c) => c.id === 'ec').evidence).toMatchObject({ missing_field: true, total_objects: 0 });
+    expect(sc.checks.find((c) => c.id === 'cf').evidence).toMatchObject({ missing_field: true, total_objects: 0 });
+
+    const missingConfidence = baseFacts({
+      rooms: [{ id: 'R1', name: '会议室', handle: 'P1' }],
+    });
+    res = await drawingVerify({
+      facts: missingConfidence,
+      checks: [
+        { id: 'strict', kind: 'confidence_min', params: { minConfidence: 0.5 } },
+        { id: 'relaxed', kind: 'confidence_min', params: { minConfidence: 0.5, allowMissing: true } },
+      ],
+    });
+    const strict = res.structuredContent.checks.find((c) => c.id === 'strict');
+    expect(strict.pass).toBe(false);
+    expect(strict.evidence).toMatchObject({ missing_confidence_count: 1, scored_objects: 0, min_confidence: null });
+    expect(strict.evidence.missing[0]).toMatchObject({ reason: 'MISSING_CONFIDENCE', collection: 'rooms' });
+    expect(res.structuredContent.checks.find((c) => c.id === 'relaxed').pass).toBe(true);
+
+    const invalid = await drawingVerify({
+      facts: baseFacts(),
+      checks: [
+        { id: 'i1', kind: 'review_items', params: { max: -1 } },
+        { id: 'i2', kind: 'review_items', params: { severity: 'fatal' } },
+        { id: 'i3', kind: 'evidence_coverage', params: { minCoverage: 2 } },
+        { id: 'i4', kind: 'evidence_coverage', params: { types: ['bogus'] } },
+        { id: 'i5', kind: 'confidence_min', params: { minConfidence: 1.5 } },
+      ],
+    });
+    for (const c of invalid.structuredContent.checks) {
+      expect(c).toMatchObject({ pass: false, status: 'fail' });
+      expect(c.evidence.error).toBe('INVALID_PARAM');
+      expect(c.suggestion).toBeTruthy();
+    }
+  });
+
+  it('旧 facts 兼容：无 review_items/source_handles 时回退 issues 与 handle，不报错且返回 legacy 证据', async () => {
+    const legacy = baseFacts({
+      issues: [],
+      rooms: [{ id: 'R1', name: '会议室', handle: 'P1', confidence: 0.8 }],
+      doors: [{ type: 'DOOR', handle: 'I1', confidence: 0.75 }],
+      windows: [],
+      grids: [],
+    });
+    delete legacy.review_items;
+    const res = await drawingVerify({
+      facts: legacy,
+      checks: [
+        { id: 'rv', kind: 'review_items', params: { max: 0 } },
+        { id: 'ec', kind: 'evidence_coverage', params: { minCoverage: 1 } },
+        { id: 'cf', kind: 'confidence_min', params: { minConfidence: 0.7 } },
+      ],
+    });
+    const sc = res.structuredContent;
+    expect(sc.ok).toBe(true);
+    const byId = Object.fromEntries(sc.checks.map((c) => [c.id, c]));
+    expect(byId.rv.evidence).toMatchObject({ source: 'issues', legacy_fallback: true, count: 0 });
+    expect(byId.ec.evidence).toMatchObject({
+      coverage: 1, total_objects: 2, covered_objects: 2, legacy_handle_only_count: 2,
+    });
+    expect(byId.cf.evidence).toMatchObject({ threshold: 0.7, min_confidence: 0.75 });
+
+    const legacyWithIssues = baseFacts({
+      issues: [{ rule_id: 'TITLEBLOCK-MISSING-FIELD', severity: 'warning', message: '图签缺字段' }],
+    });
+    const failed = await drawingVerify({
+      facts: legacyWithIssues,
+      checks: [{ id: 'rv', kind: 'review_items', params: { max: 0 } }],
+    });
+    expect(failed.structuredContent.checks[0]).toMatchObject({ pass: false });
+    expect(failed.structuredContent.checks[0].evidence).toMatchObject({
+      source: 'issues', legacy_fallback: true, count: 1,
+    });
+  });
+
+  it('validateDesignSpec 接受新检查类型并校验参数范围', () => {
+    const ok = validateDesignSpec(sampleSpec({
+      checks: [
+        { kind: 'review_items', params: { max: 1, maxCount: 2, severity: 'warning', kinds: ['LOW_CONFIDENCE'] } },
+        { kind: 'evidence_coverage', params: { minCoverage: 0.8, types: ['rooms', 'doors'] } },
+        { kind: 'confidence_min', params: { minConfidence: 0.7, types: ['rooms'], allowMissing: true } },
+      ],
+    }));
+    expect(ok.valid).toBe(true);
+    expect(ok.warnings.some((w) => w.code === 'W_CHECK_UNKNOWN_KIND')).toBe(false);
+
+    const bad = validateDesignSpec(sampleSpec({
+      checks: [
+        { kind: 'review_items', params: { max: -1, severity: 'fatal', kinds: 'LOW' } },
+        { kind: 'evidence_coverage', params: { minCoverage: 2, types: ['bogus'] } },
+        { kind: 'confidence_min', params: { minConfidence: 2, allowMissing: 'yes' } },
+      ],
+    }));
+    expect(bad.valid).toBe(false);
+    const paths = bad.errors.map((e) => e.path);
+    expect(paths).toEqual(expect.arrayContaining([
+      'checks[0].params.max',
+      'checks[0].params.severity',
+      'checks[0].params.kinds',
+      'checks[1].params.minCoverage',
+      'checks[1].params.types',
+      'checks[2].params.minConfidence',
+      'checks[2].params.allowMissing',
+    ]));
+  });
 });
 
 describe('drawing-ai · drawing_diff', () => {
