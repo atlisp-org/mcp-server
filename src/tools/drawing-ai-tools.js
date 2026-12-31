@@ -66,13 +66,19 @@ export const tools = [
   {
     name: 'drawing_diff',
     description:
-      '纯 JS 比较两个 atlisp.drawing-facts.v1 对象，输出 summary/layers/entities/texts/blocks/issues 的 added/removed/changed 统计与示例（样例上限 maxSamples，默认 20）。用于图纸版本对比、改图前后差异核对、基准回归；不连接 CAD、不修改图纸。',
+      '纯 JS 比较两个 atlisp.drawing-facts.v1 对象，输出 summary/layers/entities/texts/blocks/issues 的 added/removed/changed 统计与示例，并增强语义差异：文本/属性/几何增删改与移动清单（attributes/geometry/moved）、句柄重排按语义签名回退匹配、默认忽略视口与匿名块噪声、blacklist 残留关键词扫描（命中 to 的文本/属性/块/图层）及样例上限 maxSamples（默认 20）。用于图纸版本对比、改图前后差异核对、基准回归；不连接 CAD、不修改图纸。',
     inputSchema: {
       type: 'object',
       properties: {
         from: { type: 'object', description: '基准/旧版 atlisp.drawing-facts.v1 对象（JSON 对象）' },
         to: { type: 'object', description: '对比/新版 atlisp.drawing-facts.v1 对象（JSON 对象）' },
-        maxSamples: { type: 'number', description: '每类 added/removed/changed 返回的样例上限，默认 20，范围 1-100' },
+        maxSamples: { type: 'number', description: '每类 added/removed/changed/moved 与 blacklist 命中返回的样例上限，默认 20，范围 1-100' },
+        blacklist: {
+          type: 'array',
+          description: '残留扫描关键词清单（如旧图号/待定/临时），对 to 的文本内容、块/属性/图层名做大小写不敏感扫描；支持 /正则/ 形式，返回 blacklist.hits 与按词计数',
+          items: { type: 'string', description: '关键词或 /正则/' },
+        },
+        ignoreNoise: { type: 'boolean', description: '是否忽略视口（VIEWPORT）与匿名块（*开头/A$C 开头）噪声，默认 true；传 false 可保留全部实体比较' },
       },
       required: ['from', 'to'],
     },

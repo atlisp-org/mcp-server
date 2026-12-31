@@ -893,6 +893,189 @@ describe('drawing-ai · drawing_diff', () => {
   });
 });
 
+describe('drawing-ai · drawing_diff 语义增强与噪声过滤', () => {
+  const line = (handle, layer, x1, y1, x2, y2) => ({
+    type: 'LINE', handle, layer,
+    bbox: [x1, y1, x2, y2],
+    geometry: { x1, y1, x2, y2 },
+  });
+
+  it('输出文本/属性/几何增删改与移动清单及计数', () => {
+    const from = baseFacts({
+      entities: [
+        line('L1', 'WALL', 0, 0, 10, 0),
+        line('L2', 'WALL', 0, 10, 10, 10),
+        { type: 'INSERT', handle: 'I1', layer: 'DOOR', block: 'DOOR', attribs: { 编号: 'M1', 状态: '旧' } },
+        { type: 'TEXT', handle: 'T1', layer: 'TEXT', text: '客厅' },
+      ],
+      texts: [{ handle: 'T1', layer: 'TEXT', type: 'TEXT', content: '客厅', x: 10, y: 20, height: 2.0 }],
+    });
+    const to = baseFacts({
+      entities: [
+        line('L1', 'WALL', 5, 5, 15, 5),
+        line('L3', 'WALL', 20, 20, 30, 20),
+        { type: 'INSERT', handle: 'I1', layer: 'DOOR', block: 'DOOR', attribs: { 编号: 'M2', 新增: 'x' } },
+        { type: 'TEXT', handle: 'T1', layer: 'TEXT', text: '客厅改' },
+      ],
+      texts: [{ handle: 'T1', layer: 'TEXT', type: 'TEXT', content: '客厅改', x: 30, y: 20, height: 2.0 }],
+    });
+    const diff = diffFacts(from, to);
+    expect(diff.identical).toBe(false);
+    expect(diff.texts.changed.find((c) => c.key === 'handle:T1').changes.content).toEqual({ from: '客厅', to: '客厅改' });
+    expect(diff.texts.moved).toHaveLength(1);
+    expect(diff.texts.moved[0]).toMatchObject({ key: 'handle:T1', from: [10, 20], to: [30, 20], dx: 20, dy: 0 });
+    expect(diff.texts.moved_count).toBe(1);
+
+    expect(diff.attributes.changed).toEqual(expect.arrayContaining([
+      expect.objectContaining({ handle: 'I1', tag: '编号', from: 'M1', to: 'M2' }),
+    ]));
+    expect(diff.attributes.added).toEqual(expect.arrayContaining([
+      expect.objectContaining({ handle: 'I1', tag: '新增', value: 'x' }),
+    ]));
+    expect(diff.attributes.removed).toEqual(expect.arrayContaining([
+      expect.objectContaining({ handle: 'I1', tag: '状态', value: '旧' }),
+    ]));
+    expect(diff.attributes.counts).toEqual({ added: 1, removed: 1, changed: 1 });
+
+    expect(diff.geometry.moved).toHaveLength(1);
+    expect(diff.geometry.moved[0]).toMatchObject({ handle: 'L1', dx: 5, dy: 5, from: [0, 0, 10, 0], to: [5, 5, 15, 5] });
+    expect(diff.geometry.added).toEqual(expect.arrayContaining([expect.objectContaining({ handle: 'L3' })]));
+    expect(diff.geometry.removed).toEqual(expect.arrayContaining([expect.objectContaining({ handle: 'L2' })]));
+    expect(diff.geometry.counts).toEqual({ added: 1, removed: 1, changed: 0, moved: 1 });
+    expect(diff.moved.counts).toEqual({ entities: 1, texts: 1, total: 2 });
+  });
+
+  it('几何形状变化归入 geometry.changed 而非 moved', () => {
+    const from = baseFacts({ entities: [line('L1', 'WALL', 0, 0, 10, 0)], texts: [] });
+    const to = baseFacts({ entities: [line('L1', 'WALL', 0, 0, 20, 0)], texts: [] });
+    const diff = diffFacts(from, to);
+    expect(diff.geometry.moved).toHaveLength(0);
+    expect(diff.geometry.changed).toHaveLength(1);
+    expect(diff.geometry.counts).toEqual({ added: 0, removed: 0, changed: 1, moved: 0 });
+  });
+
+  it('句柄重排、视口与匿名块噪声默认忽略', () => {
+    const from = baseFacts({
+      entities: [
+        { type: 'LINE', handle: 'OLD1', layer: 'WALL', bbox: [0, 0, 10, 0], geometry: { x1: 0, y1: 0, x2: 10, y2: 0 } },
+        { type: 'VIEWPORT', handle: 'V1', layer: '0' },
+        { type: 'INSERT', handle: 'A1', layer: '0', block: '*U1' },
+      ],
+      blocks: [{ name: '*U1', count: 1 }, { name: 'DOOR', count: 1 }],
+      texts: [],
+    });
+    const to = baseFacts({
+      entities: [
+        { type: 'LINE', handle: 'NEW9', layer: 'WALL', bbox: [0, 0, 10, 0], geometry: { x1: 0, y1: 0, x2: 10, y2: 0 } },
+        { type: 'VIEWPORT', handle: 'V2', layer: '0' },
+        { type: 'INSERT', handle: 'A2', layer: '0', block: '*U2' },
+      ],
+      blocks: [{ name: '*U2', count: 1 }, { name: 'DOOR', count: 1 }],
+      texts: [],
+    });
+    const diff = diffFacts(from, to);
+    expect(diff.identical).toBe(true);
+    expect(diff.entities.counts).toEqual({ added: 0, removed: 0, changed: 0 });
+    expect(diff.blocks.counts).toEqual({ added: 0, removed: 0, changed: 0 });
+    expect(diff.noise.ignored.entities).toBeGreaterThan(0);
+    expect(diff.noise.ignored.blocks).toBeGreaterThan(0);
+
+    const keepNoise = diffFacts(from, to, { ignoreNoise: false });
+    expect(keepNoise.identical).toBe(false);
+    expect(keepNoise.entities.counts.added).toBeGreaterThan(0);
+    expect(keepNoise.blocks.counts.added).toBe(1);
+  });
+
+  it('重复文本按多重集匹配不折叠（新增/删除计数准确）', () => {
+    const from = baseFacts({
+      texts: [
+        { layer: 'TEXT', type: 'TEXT', content: 'A', x: 0, y: 0 },
+        { layer: 'TEXT', type: 'TEXT', content: 'A', x: 10, y: 0 },
+      ],
+    });
+    const to = baseFacts({
+      texts: [
+        { layer: 'TEXT', type: 'TEXT', content: 'A', x: 0, y: 0 },
+        { layer: 'TEXT', type: 'TEXT', content: 'A', x: 10, y: 0 },
+        { layer: 'TEXT', type: 'TEXT', content: 'A', x: 20, y: 0 },
+      ],
+    });
+    const diff = diffFacts(from, to);
+    expect(diff.texts.added).toHaveLength(1);
+    expect(diff.texts.removed).toHaveLength(0);
+    expect(diff.texts.changed).toHaveLength(0);
+    expect(diff.texts.counts).toEqual({ added: 1, removed: 0, changed: 0 });
+
+    const reverse = diffFacts(to, from);
+    expect(reverse.texts.counts).toEqual({ added: 0, removed: 1, changed: 0 });
+  });
+
+  it('黑名单残留扫描命中 to 的文本/属性/块/图层并支持 maxSamples 截断', () => {
+    const from = baseFacts();
+    const to = baseFacts({
+      texts: [
+        { handle: 'T1', layer: 'TEXT', type: 'TEXT', content: '旧图号 A-OLD', x: 10, y: 20, height: 2.0 },
+        { handle: 'T2', layer: 'TEXT', type: 'TEXT', content: '待定 临时标注', x: 30, y: 20, height: 2.0 },
+      ],
+      entities: [
+        { type: 'INSERT', handle: 'I1', layer: 'TEXT', block: 'OLD_BLK', attribs: { 名称: '旧图号门' } },
+      ],
+      blocks: [{ name: 'OLD_BLK', count: 1 }],
+    });
+    const diff = diffFacts(from, to, { blacklist: ['旧图号', '/待定/', 'OLD_BLK'], maxSamples: 1 });
+    expect(diff.blacklist.terms).toEqual(['旧图号', '/待定/', 'OLD_BLK']);
+    expect(diff.blacklist.hits).toHaveLength(1);
+    expect(diff.blacklist.counts.by_term['旧图号']).toBe(2);
+    expect(diff.blacklist.counts.by_term['/待定/']).toBe(1);
+    expect(diff.blacklist.counts.by_term['OLD_BLK']).toBe(2);
+    expect(diff.blacklist.counts.total).toBe(
+      diff.blacklist.counts.by_term['旧图号'] + diff.blacklist.counts.by_term['/待定/'] + diff.blacklist.counts.by_term['OLD_BLK'],
+    );
+
+    const full = diffFacts(from, to, { blacklist: ['旧图号', 'OLD_BLK'] });
+    expect(full.blacklist.hits.length).toBe(full.blacklist.counts.total);
+    expect(full.blacklist.hits).toEqual(expect.arrayContaining([
+      expect.objectContaining({ domain: 'texts', field: 'content', handle: 'T1' }),
+      expect.objectContaining({ domain: 'blocks', field: 'name', value: 'OLD_BLK' }),
+      expect.objectContaining({ domain: 'entities', field: 'attribs.名称' }),
+    ]));
+    const none = diffFacts(from, to);
+    expect(none.blacklist.counts.total).toBe(0);
+    expect(none.blacklist.hits).toEqual([]);
+  });
+
+  it('空 facts 与可选域缺失不崩溃', () => {
+    const empty = diffFacts({}, {});
+    expect(empty.identical).toBe(true);
+    expect(empty.total_changes).toBe(0);
+    expect(empty.entities.counts).toEqual({ added: 0, removed: 0, changed: 0 });
+    expect(empty.texts.moved).toEqual([]);
+    expect(empty.attributes.counts).toEqual({ added: 0, removed: 0, changed: 0 });
+    expect(empty.geometry.counts).toEqual({ added: 0, removed: 0, changed: 0, moved: 0 });
+
+    const partial = diffFacts({ entities: [{ type: 'LINE', handle: 'L1' }] }, { texts: [{ content: 'x' }] });
+    expect(partial.entities.counts).toEqual({ added: 0, removed: 1, changed: 0 });
+    expect(partial.texts.counts).toEqual({ added: 1, removed: 0, changed: 0 });
+    expect(partial.layers.counts).toEqual({ added: 0, removed: 0, changed: 0 });
+    expect(partial.geometry.counts).toEqual({ added: 0, removed: 0, changed: 0, moved: 0 });
+  });
+
+  it('handler 透传 blacklist/ignoreNoise/maxSamples 且保持兼容字段', async () => {
+    const to = baseFacts({
+      texts: [{ handle: 'T1', layer: 'TEXT', type: 'TEXT', content: '临时 待定', x: 10, y: 20, height: 2.0 }],
+    });
+    const res = await drawingDiff({ from: baseFacts(), to, blacklist: ['待定'], maxSamples: 5 });
+    const out = res.structuredContent;
+    expect(out.ok).toBe(true);
+    expect(out.max_samples).toBe(5);
+    expect(out.blacklist.counts.by_term['待定']).toBe(1);
+    expect(out).toHaveProperty('entities');
+    expect(out).toHaveProperty('geometry');
+    expect(out).toHaveProperty('moved');
+    expect(out).toHaveProperty('noise');
+  });
+});
+
 describe('drawing-ai · drawing_check_rules', () => {
   beforeEach(() => {
     vi.clearAllMocks();

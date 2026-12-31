@@ -3478,42 +3478,344 @@ function stableString(value) {
   return JSON.stringify(stableValue(value ?? null));
 }
 
-function diffKeyedList(fromItems, toItems, keyFn, changedFields, { maxSamples = 20 } = {}) {
-  const mapOf = (items) => {
-    const m = new Map();
-    asArray(items).filter(isPlainObject).forEach((item, i) => {
-      const k = keyFn(item, i);
-      if (!m.has(k)) m.set(k, item);
-    });
-    return m;
-  };
-  const a = mapOf(fromItems);
-  const b = mapOf(toItems);
-  const added = [];
-  const removed = [];
-  const changed = [];
-  for (const [k, v] of b) {
-    if (!a.has(k)) {
-      added.push({ key: k, item: v });
-      continue;
+function isAnonymousBlockName(name) {
+  const s = safeString(name);
+  return s.startsWith('*') || /^A\$C/i.test(s);
+}
+
+function filterNoiseFacts(facts, options = {}) {
+  const ignoreNoise = options.ignoreNoise !== false;
+  const stats = { entities: 0, blocks: 0, texts: 0, viewports: 0, anonymous_blocks: 0 };
+  const entities = asArray(facts.entities).filter((e) => {
+    if (!isPlainObject(e)) return false;
+    if (!ignoreNoise) return true;
+    if (safeString(e.type).toUpperCase() === 'VIEWPORT') {
+      stats.entities += 1; stats.viewports += 1; return false;
     }
-    const x = a.get(k);
-    const changes = {};
-    for (const field of changedFields) {
-      if (stableString(x[field]) !== stableString(v[field])) {
-        changes[field] = { from: x[field] ?? null, to: v[field] ?? null };
+    if (isAnonymousBlockName(e.block)) {
+      stats.entities += 1; stats.anonymous_blocks += 1; return false;
+    }
+    return true;
+  });
+  const blocks = asArray(facts.blocks).filter((blk) => {
+    if (!isPlainObject(blk)) return false;
+    if (!ignoreNoise) return true;
+    if (isAnonymousBlockName(blk.name)) {
+      stats.blocks += 1; stats.anonymous_blocks += 1; return false;
+    }
+    return true;
+  });
+  const texts = asArray(facts.texts).filter((t) => {
+    if (!isPlainObject(t)) return false;
+    if (!ignoreNoise) return true;
+    if (safeString(t.type).toUpperCase() === 'VIEWPORT') {
+      stats.texts += 1; stats.viewports += 1; return false;
+    }
+    return true;
+  });
+  return { entities, blocks, texts, stats };
+}
+
+function finiteCoord(v) {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function pointOf(v) {
+  if (!Array.isArray(v) || v.length < 2) return null;
+  const x = finiteCoord(v[0]);
+  const y = finiteCoord(v[1]);
+  if (x === null || y === null) return null;
+  return [x, y];
+}
+
+function roundCoord(v) {
+  return Math.round(v * 1e6) / 1e6;
+}
+
+function geometryBounds(item) {
+  const bbox = item && item.bbox;
+  if (Array.isArray(bbox) && bbox.length >= 4) {
+    const vals = bbox.slice(0, 4).map(finiteCoord);
+    if (vals.every((v) => v !== null)) {
+      return [
+        Math.min(vals[0], vals[2]), Math.min(vals[1], vals[3]),
+        Math.max(vals[0], vals[2]), Math.max(vals[1], vals[3]),
+      ];
+    }
+  }
+  const geom = asObject(item && item.geometry);
+  const pts = [];
+  for (const key of ['start', 'end', 'p1', 'p2', 'center', 'position', 'insert', 'point']) {
+    const pt = pointOf(geom[key]);
+    if (pt) pts.push(pt);
+  }
+  for (const raw of asArray(geom.points)) {
+    const pt = pointOf(raw);
+    if (pt) pts.push(pt);
+  }
+  const gx = finiteCoord(geom.x);
+  const gy = finiteCoord(geom.y);
+  if (gx !== null && gy !== null) {
+    const r = finiteCoord(geom.radius);
+    if (r !== null && r >= 0) pts.push([gx - r, gy - r], [gx + r, gy + r]);
+    else pts.push([gx, gy]);
+  }
+  if (pts.length === 0) {
+    const ex = finiteCoord(item && item.x);
+    const ey = finiteCoord(item && item.y);
+    if (ex !== null && ey !== null) pts.push([ex, ey]);
+  }
+  if (pts.length === 0) return null;
+  let minX = pts[0][0];
+  let minY = pts[0][1];
+  let maxX = pts[0][0];
+  let maxY = pts[0][1];
+  for (const [x, y] of pts) {
+    minX = Math.min(minX, x); minY = Math.min(minY, y);
+    maxX = Math.max(maxX, x); maxY = Math.max(maxY, y);
+  }
+  return [minX, minY, maxX, maxY];
+}
+
+function positionPair(item) {
+  const x = finiteCoord(item && item.x);
+  const y = finiteCoord(item && item.y);
+  if (x !== null && y !== null) return [x, y];
+  const geom = asObject(item && item.geometry);
+  const pt = pointOf(geom.position) || pointOf(geom.insert) || pointOf(geom.point);
+  if (pt) return pt;
+  const bounds = geometryBounds(item);
+  if (bounds) return [(bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2];
+  return null;
+}
+
+function translateGeometryValue(geom, dx, dy) {
+  const out = {};
+  for (const [key, value] of Object.entries(geom || {})) {
+    const pt = pointOf(value);
+    if (pt && ['start', 'end', 'p1', 'p2', 'center', 'position', 'insert', 'point'].includes(key)) {
+      out[key] = [value[0] + dx, value[1] + dy];
+    } else if (key === 'points' && Array.isArray(value) && value.every((p) => pointOf(p))) {
+      out[key] = value.map((p) => [p[0] + dx, p[1] + dy]);
+    } else if (['x', 'cx', 'x1', 'x2'].includes(key) && finiteCoord(value) !== null) {
+      out[key] = finiteCoord(value) + dx;
+    } else if (['y', 'cy', 'y1', 'y2'].includes(key) && finiteCoord(value) !== null) {
+      out[key] = finiteCoord(value) + dy;
+    } else {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+function translationOf(fromItem, toItem) {
+  const bA = geometryBounds(fromItem);
+  const bB = geometryBounds(toItem);
+  if (!bA || !bB) return null;
+  const dx = bB[0] - bA[0];
+  const dy = bB[1] - bA[1];
+  if (Math.abs(dx) < 1e-9 && Math.abs(dy) < 1e-9) return null;
+  const wA = bA[2] - bA[0];
+  const hA = bA[3] - bA[1];
+  const wB = bB[2] - bB[0];
+  const hB = bB[3] - bB[1];
+  const eps = 1e-6 * Math.max(1, Math.abs(wA), Math.abs(hA), Math.abs(wB), Math.abs(hB));
+  if (Math.abs(wA - wB) > eps || Math.abs(hA - hB) > eps) return null;
+  const gA = asObject(fromItem && fromItem.geometry);
+  const gB = asObject(toItem && toItem.geometry);
+  const hasA = Object.keys(gA).length > 0;
+  const hasB = Object.keys(gB).length > 0;
+  if (hasA !== hasB) return null;
+  if (hasA && stableString(translateGeometryValue(gA, dx, dy)) !== stableString(gB)) return null;
+  return { dx: roundCoord(dx), dy: roundCoord(dy) };
+}
+
+function normalizeAttributes(item) {
+  const out = {};
+  const sources = [item && item.attribs, item && item.attributes];
+  for (const src of sources) {
+    if (isPlainObject(src)) {
+      for (const [tag, value] of Object.entries(src)) {
+        const key = safeString(tag);
+        if (key) out[key] = value;
+      }
+    } else if (Array.isArray(src)) {
+      for (const attr of src) {
+        if (!isPlainObject(attr)) continue;
+        const tag = safeString(attr.tag ?? attr.tag_name ?? attr.name ?? attr.key);
+        if (!tag) continue;
+        out[tag] = attr.value ?? attr.text ?? '';
       }
     }
-    if (Object.keys(changes).length > 0) changed.push({ key: k, changes });
   }
-  for (const [k, v] of a) {
-    if (!b.has(k)) removed.push({ key: k, item: v });
+  return out;
+}
+
+function hasGeometryData(item) {
+  if (!isPlainObject(item)) return false;
+  if (Array.isArray(item.bbox) && item.bbox.length >= 4) return true;
+  return Object.keys(asObject(item.geometry)).length > 0;
+}
+
+function pairKeyedItems(fromItems, toItems, keyFn, signatureFn) {
+  const fromList = asArray(fromItems).filter(isPlainObject);
+  const toList = asArray(toItems).filter(isPlainObject);
+  const fromUsed = new Set();
+  const toUsed = new Set();
+  const pairs = [];
+  const buckets = new Map();
+  fromList.forEach((item, idx) => {
+    const k = keyFn(item, idx);
+    if (!buckets.has(k)) buckets.set(k, []);
+    buckets.get(k).push(idx);
+  });
+  toList.forEach((item, idx) => {
+    const k = keyFn(item, idx);
+    const bucket = buckets.get(k);
+    if (bucket && bucket.length > 0) {
+      const fidx = bucket.shift();
+      fromUsed.add(fidx);
+      toUsed.add(idx);
+      pairs.push({ key: k, from: fromList[fidx], to: item, method: 'key' });
+    }
+  });
+  if (signatureFn) {
+    const sigBuckets = new Map();
+    fromList.forEach((item, idx) => {
+      if (fromUsed.has(idx)) return;
+      const sig = signatureFn(item);
+      if (!sig) return;
+      if (!sigBuckets.has(sig)) sigBuckets.set(sig, []);
+      sigBuckets.get(sig).push(idx);
+    });
+    toList.forEach((item, idx) => {
+      if (toUsed.has(idx)) return;
+      const sig = signatureFn(item);
+      if (!sig) return;
+      const bucket = sigBuckets.get(sig);
+      if (!bucket || bucket.length === 0) return;
+      let pick = 0;
+      const tp = positionPair(item);
+      if (tp) {
+        let best = Infinity;
+        for (let i = 0; i < bucket.length; i += 1) {
+          const fp = positionPair(fromList[bucket[i]]);
+          if (!fp) continue;
+          const dist = (fp[0] - tp[0]) ** 2 + (fp[1] - tp[1]) ** 2;
+          if (dist < best) { best = dist; pick = i; }
+        }
+      }
+      const [fidx] = bucket.splice(pick, 1);
+      fromUsed.add(fidx);
+      toUsed.add(idx);
+      pairs.push({ key: keyFn(fromList[fidx], fidx), from: fromList[fidx], to: item, method: 'signature' });
+    });
+  }
+  const added = [];
+  const removed = [];
+  toList.forEach((item, idx) => {
+    if (!toUsed.has(idx)) added.push({ key: keyFn(item, idx), item });
+  });
+  fromList.forEach((item, idx) => {
+    if (!fromUsed.has(idx)) removed.push({ key: keyFn(item, idx), item });
+  });
+  return { pairs, added, removed };
+}
+
+function diffPairFields(fromItem, toItem, fields) {
+  const changes = {};
+  for (const field of fields) {
+    if (stableString(fromItem[field]) !== stableString(toItem[field])) {
+      changes[field] = { from: fromItem[field] ?? null, to: toItem[field] ?? null };
+    }
+  }
+  return changes;
+}
+
+function normalizeBlacklist(input) {
+  const raw = Array.isArray(input)
+    ? input
+    : (typeof input === 'string' ? input.split(/[,，\n]/) : []);
+  const terms = [];
+  for (const item of raw) {
+    const term = safeString(item).trim();
+    if (term && !terms.includes(term)) terms.push(term);
+  }
+  return terms;
+}
+
+function blacklistMatcher(term) {
+  const m = /^\/(.+)\/([a-z]*)$/i.exec(term);
+  if (m) {
+    try {
+      const re = new RegExp(m[1], m[2].includes('i') ? m[2] : `${m[2]}i`);
+      return (value) => re.test(value);
+    } catch {
+      return null;
+    }
+  }
+  const needle = term.toLowerCase();
+  return (value) => value.toLowerCase().includes(needle);
+}
+
+function scanBlacklist(facts, terms, { maxSamples = 20 } = {}) {
+  const byTerm = {};
+  for (const term of terms) byTerm[term] = 0;
+  const hits = [];
+  if (terms.length === 0) {
+    return { terms: [], hits: [], counts: { total: 0, by_term: byTerm } };
+  }
+  const matchers = terms.map((term) => ({ term, test: blacklistMatcher(term) })).filter((x) => x.test);
+  const check = (domain, field, value, ref = {}) => {
+    if (value === null || value === undefined) return;
+    const text = typeof value === 'string' ? value : safeString(value);
+    if (!text) return;
+    for (const { term, test } of matchers) {
+      if (!test(text)) continue;
+      byTerm[term] += 1;
+      hits.push({ term, domain, field, value: text, ...ref });
+    }
+  };
+  for (const layer of asArray(facts.layers)) {
+    if (!isPlainObject(layer)) continue;
+    check('layers', 'name', layer.name);
+  }
+  for (const blk of asArray(facts.blocks)) {
+    if (!isPlainObject(blk)) continue;
+    check('blocks', 'name', blk.name);
+    for (const tag of asArray(blk.attrib_tags)) check('blocks', 'attrib_tags', tag, { name: safeString(blk.name) });
+  }
+  for (const entity of asArray(facts.entities)) {
+    if (!isPlainObject(entity)) continue;
+    const ref = {
+      key: entity.handle ? `handle:${safeString(entity.handle)}` : `sig:${safeString(entity.type)}|${safeString(entity.layer)}`,
+      handle: entity.handle ?? null,
+      layer: safeString(entity.layer),
+    };
+    check('entities', 'text', entity.text, ref);
+    check('entities', 'block', entity.block, ref);
+    check('entities', 'layer', entity.layer, ref);
+    const attrs = normalizeAttributes(entity);
+    for (const [tag, value] of Object.entries(attrs)) {
+      check('entities', `attribs.${tag}`, value, ref);
+    }
+  }
+  for (const text of asArray(facts.texts)) {
+    if (!isPlainObject(text)) continue;
+    const ref = {
+      key: text.handle ? `handle:${safeString(text.handle)}` : `content:${safeString(text.content)}`,
+      handle: text.handle ?? null,
+      layer: safeString(text.layer),
+    };
+    check('texts', 'content', text.content, ref);
+    check('texts', 'layer', text.layer, ref);
   }
   return {
-    added: added.slice(0, maxSamples),
-    removed: removed.slice(0, maxSamples),
-    changed: changed.slice(0, maxSamples),
-    counts: { added: added.length, removed: removed.length, changed: changed.length },
+    terms,
+    hits: hits.slice(0, maxSamples),
+    counts: { total: hits.length, by_term: byTerm },
   };
 }
 
@@ -3534,64 +3836,207 @@ export function diffFacts(fromFacts, toFacts, options = {}) {
     summaryChanges.push({ key, from: av, to: bv, delta: (bv ?? 0) - (av ?? 0) });
   }
 
+  // 噪声过滤（视口 / 匿名块）
+  const filteredA = filterNoiseFacts(a, options);
+  const filteredB = filterNoiseFacts(b, options);
+
   // layers（按 name 对齐，比较 color/linetype/frozen/off/count/category）
-  const layers = diffKeyedList(
+  const layerPairing = pairKeyedItems(
     a.layers,
     b.layers,
     (l) => safeString(l.name),
+    null,
+  );
+  const layers = buildDomainResult(
+    layerPairing,
     ['color', 'linetype', 'frozen', 'off', 'count', 'category'],
-    { maxSamples },
+    maxSamples,
   );
 
-  // entities（按 handle；无 handle 用 type+layer+block/text 签名）
-  const entities = diffKeyedList(
-    a.entities,
-    b.entities,
-    (e) => {
-      const handle = safeString(e.handle);
-      if (handle) return `handle:${handle}`;
-      return `sig:${safeString(e.type)}|${safeString(e.layer)}|${safeString(e.block) || safeString(e.text)}`;
-    },
-    ['type', 'layer', 'block', 'text', 'bbox', 'attribs', 'geometry'],
-    { maxSamples },
-  );
+  // entities（handle 优先；无 handle 用 type+layer+block/text 签名；句柄重排按语义签名回退匹配）
+  const ENTITY_FIELDS = ['type', 'layer', 'block', 'text', 'bbox', 'attribs', 'attributes', 'geometry'];
+  const entityKey = (e) => {
+    const handle = safeString(e.handle);
+    if (handle) return `handle:${handle}`;
+    return `sig:${safeString(e.type)}|${safeString(e.layer)}|${safeString(e.block) || safeString(e.text)}`;
+  };
+  const entitySignature = (e) => stableString([
+    safeString(e.type), safeString(e.layer), safeString(e.block), safeString(e.text),
+    normalizeAttributes(e), e.bbox ?? null, e.geometry ?? null,
+  ]);
+  const entityPairing = pairKeyedItems(filteredA.entities, filteredB.entities, entityKey, entitySignature);
+  const entities = buildDomainResult(entityPairing, ENTITY_FIELDS, maxSamples);
 
-  // texts（按 handle；无 handle 用 content 签名）
-  const texts = diffKeyedList(
-    a.texts,
-    b.texts,
-    (t) => {
-      const handle = safeString(t.handle);
-      if (handle) return `handle:${handle}`;
-      return `content:${safeString(t.content)}`;
-    },
-    ['content', 'layer', 'type', 'x', 'y', 'height'],
-    { maxSamples },
-  );
+  const attributes = { added: [], removed: [], changed: [] };
+  const geometry = { added: [], removed: [], changed: [], moved: [] };
+  const entityMoved = [];
+
+  const attrRef = (key, item) => ({
+    key,
+    handle: item.handle ?? null,
+    layer: safeString(item.layer),
+    block: safeString(item.block),
+  });
+  const geomRef = (key, item) => ({
+    key,
+    handle: item.handle ?? null,
+    type: safeString(item.type),
+    layer: safeString(item.layer),
+  });
+
+  for (const pair of entityPairing.pairs) {
+    const key = pair.key;
+    const attrsA = normalizeAttributes(pair.from);
+    const attrsB = normalizeAttributes(pair.to);
+    for (const tag of Object.keys(attrsB)) {
+      if (!(tag in attrsA)) {
+        attributes.added.push({ ...attrRef(key, pair.to), tag, value: attrsB[tag] });
+      } else if (stableString(attrsA[tag]) !== stableString(attrsB[tag])) {
+        attributes.changed.push({
+          ...attrRef(key, pair.to), tag, from: attrsA[tag] ?? null, to: attrsB[tag] ?? null,
+        });
+      }
+    }
+    for (const tag of Object.keys(attrsA)) {
+      if (!(tag in attrsB)) {
+        attributes.removed.push({ ...attrRef(key, pair.from), tag, value: attrsA[tag] });
+      }
+    }
+
+    const hasGeomA = hasGeometryData(pair.from);
+    const hasGeomB = hasGeometryData(pair.to);
+    if (!hasGeomA && hasGeomB) {
+      geometry.added.push({
+        ...geomRef(key, pair.to), geometry: pair.to.geometry ?? null, bbox: pair.to.bbox ?? null,
+      });
+    } else if (hasGeomA && !hasGeomB) {
+      geometry.removed.push({
+        ...geomRef(key, pair.from), geometry: pair.from.geometry ?? null, bbox: pair.from.bbox ?? null,
+      });
+    } else if (hasGeomA && hasGeomB) {
+      const trans = translationOf(pair.from, pair.to);
+      if (trans) {
+        const fromPos = geometryBounds(pair.from);
+        const toPos = geometryBounds(pair.to);
+        const entry = {
+          ...geomRef(key, pair.to),
+          from: fromPos, to: toPos, dx: trans.dx, dy: trans.dy,
+        };
+        geometry.moved.push(entry);
+        entityMoved.push(entry);
+      } else if (
+        stableString(pair.from.geometry) !== stableString(pair.to.geometry)
+        || stableString(pair.from.bbox) !== stableString(pair.to.bbox)
+      ) {
+        const changes = {};
+        if (stableString(pair.from.geometry) !== stableString(pair.to.geometry)) {
+          changes.geometry = { from: pair.from.geometry ?? null, to: pair.to.geometry ?? null };
+        }
+        if (stableString(pair.from.bbox) !== stableString(pair.to.bbox)) {
+          changes.bbox = { from: pair.from.bbox ?? null, to: pair.to.bbox ?? null };
+        }
+        geometry.changed.push({ ...geomRef(key, pair.to), changes });
+      }
+    }
+  }
+  for (const entry of entityPairing.added) {
+    const attrs = normalizeAttributes(entry.item);
+    for (const [tag, value] of Object.entries(attrs)) {
+      attributes.added.push({ ...attrRef(entry.key, entry.item), tag, value });
+    }
+    if (hasGeometryData(entry.item)) {
+      geometry.added.push({
+        ...geomRef(entry.key, entry.item), geometry: entry.item.geometry ?? null, bbox: entry.item.bbox ?? null,
+      });
+    }
+  }
+  for (const entry of entityPairing.removed) {
+    const attrs = normalizeAttributes(entry.item);
+    for (const [tag, value] of Object.entries(attrs)) {
+      attributes.removed.push({ ...attrRef(entry.key, entry.item), tag, value });
+    }
+    if (hasGeometryData(entry.item)) {
+      geometry.removed.push({
+        ...geomRef(entry.key, entry.item), geometry: entry.item.geometry ?? null, bbox: entry.item.bbox ?? null,
+      });
+    }
+  }
+  // counts 必须为截断前真实总数（避免因样例上限而失真）
+  attributes.counts = {
+    added: attributes.added.length,
+    removed: attributes.removed.length,
+    changed: attributes.changed.length,
+  };
+  attributes.added = attributes.added.slice(0, maxSamples);
+  attributes.removed = attributes.removed.slice(0, maxSamples);
+  attributes.changed = attributes.changed.slice(0, maxSamples);
+  geometry.counts = {
+    added: geometry.added.length,
+    removed: geometry.removed.length,
+    changed: geometry.changed.length,
+    moved: geometry.moved.length,
+  };
+  geometry.added = geometry.added.slice(0, maxSamples);
+  geometry.removed = geometry.removed.slice(0, maxSamples);
+  geometry.changed = geometry.changed.slice(0, maxSamples);
+  geometry.moved = geometry.moved.slice(0, maxSamples);
+  entities.moved = entityMoved.slice(0, maxSamples);
+  entities.moved_count = entityMoved.length;
+
+  // texts（handle 优先；无 handle 用 content 签名；移动单独列出）
+  const TEXT_FIELDS = ['content', 'layer', 'type', 'x', 'y', 'height', 'bbox', 'position', 'rotation', 'alignment'];
+  const textKey = (t) => {
+    const handle = safeString(t.handle);
+    if (handle) return `handle:${handle}`;
+    return `content:${safeString(t.content)}`;
+  };
+  const textSignature = (t) => stableString([
+    safeString(t.content), safeString(t.layer), safeString(t.type),
+    t.x ?? null, t.y ?? null, t.height ?? null,
+  ]);
+  const textPairing = pairKeyedItems(filteredA.texts, filteredB.texts, textKey, textSignature);
+  const texts = buildDomainResult(textPairing, TEXT_FIELDS, maxSamples);
+  const textMoved = [];
+  for (const pair of textPairing.pairs) {
+    const pA = positionPair(pair.from);
+    const pB = positionPair(pair.to);
+    if (!pA || !pB) continue;
+    const dx = roundCoord(pB[0] - pA[0]);
+    const dy = roundCoord(pB[1] - pA[1]);
+    if (Math.abs(dx) < 1e-9 && Math.abs(dy) < 1e-9) continue;
+    textMoved.push({
+      key: pair.key,
+      handle: pair.to.handle ?? pair.from.handle ?? null,
+      layer: safeString(pair.to.layer),
+      content: safeString(pair.to.content),
+      from: pA,
+      to: pB,
+      dx,
+      dy,
+    });
+  }
+  texts.moved = textMoved.slice(0, maxSamples);
+  texts.moved_count = textMoved.length;
 
   // blocks（按 name）
-  const blocks = diffKeyedList(
-    a.blocks,
-    b.blocks,
-    (blk) => safeString(blk.name),
-    ['count', 'has_attributes', 'attrib_tags'],
-    { maxSamples },
-  );
+  const blockKey = (blk) => safeString(blk.name);
+  const blockPairing = pairKeyedItems(filteredA.blocks, filteredB.blocks, blockKey, null);
+  const blocks = buildDomainResult(blockPairing, ['count', 'has_attributes', 'attrib_tags'], maxSamples);
 
   // issues（按 rule_id + evidence handle/handles 对齐；无 handle 用 message）
-  const issues = diffKeyedList(
-    a.issues,
-    b.issues,
-    (it) => {
-      const ev = asObject(it.evidence);
-      const handle = safeString(ev.handle)
-        || (Array.isArray(ev.handles) ? ev.handles.map(safeString).join(',') : '')
-        || safeString(ev.frame_handle);
-      const key = handle || safeString(it.message);
-      return `${safeString(it.rule_id)}|${key}`;
-    },
+  const issueKey = (it) => {
+    const ev = asObject(it.evidence);
+    const handle = safeString(ev.handle)
+      || (Array.isArray(ev.handles) ? ev.handles.map(safeString).join(',') : '')
+      || safeString(ev.frame_handle);
+    const key = handle || safeString(it.message);
+    return `${safeString(it.rule_id)}|${key}`;
+  };
+  const issuePairing = pairKeyedItems(a.issues, b.issues, issueKey, null);
+  const issues = buildDomainResult(
+    issuePairing,
     ['severity', 'message', 'confidence', 'suggestion', 'category'],
-    { maxSamples },
+    maxSamples,
   );
 
   const totalChanges = summaryChanges.length
@@ -3600,6 +4045,8 @@ export function diffFacts(fromFacts, toFacts, options = {}) {
     + texts.counts.added + texts.counts.removed + texts.counts.changed
     + blocks.counts.added + blocks.counts.removed + blocks.counts.changed
     + issues.counts.added + issues.counts.removed + issues.counts.changed;
+
+  const blacklist = scanBlacklist(b, normalizeBlacklist(options.blacklist), { maxSamples });
 
   return {
     from: {
@@ -3618,9 +4065,51 @@ export function diffFacts(fromFacts, toFacts, options = {}) {
     texts,
     blocks,
     issues,
+    attributes,
+    geometry,
+    moved: {
+      entities: entityMoved.slice(0, maxSamples),
+      texts: textMoved.slice(0, maxSamples),
+      counts: {
+        entities: entityMoved.length,
+        texts: textMoved.length,
+        total: entityMoved.length + textMoved.length,
+      },
+    },
+    blacklist,
+    noise: {
+      ignored: {
+        entities: filteredA.stats.entities + filteredB.stats.entities,
+        blocks: filteredA.stats.blocks + filteredB.stats.blocks,
+        texts: filteredA.stats.texts + filteredB.stats.texts,
+      },
+      viewports: filteredA.stats.viewports + filteredB.stats.viewports,
+      anonymous_blocks: filteredA.stats.anonymous_blocks + filteredB.stats.anonymous_blocks,
+      from: filteredA.stats,
+      to: filteredB.stats,
+    },
     max_samples: maxSamples,
     generated: new Date().toISOString(),
-    disclaimer: '确定性差异（基于 atlisp.drawing-facts.v1）；快照抽样/截断字段可能造成差异噪声',
+    disclaimer: '确定性差异（基于 atlisp.drawing-facts.v1）；默认忽略视口/匿名块噪声；句柄重排按语义签名回退匹配；快照抽样/截断字段可能造成差异噪声',
+  };
+}
+
+function buildDomainResult(pairing, changedFields, maxSamples = 20) {
+  const changed = [];
+  for (const pair of pairing.pairs) {
+    const changes = diffPairFields(pair.from, pair.to, changedFields);
+    if (Object.keys(changes).length > 0) changed.push({ key: pair.key, changes });
+  }
+  const total = {
+    added: pairing.added.length,
+    removed: pairing.removed.length,
+    changed: changed.length,
+  };
+  return {
+    added: pairing.added.slice(0, maxSamples),
+    removed: pairing.removed.slice(0, maxSamples),
+    changed: changed.slice(0, maxSamples),
+    counts: total,
   };
 }
 
@@ -3641,7 +4130,11 @@ export async function drawingDiff(params = {}) {
       }, { isError: true });
     }
   }
-  const payload = diffFacts(from, to, { maxSamples: params.maxSamples });
+  const payload = diffFacts(from, to, {
+    maxSamples: params.maxSamples,
+    blacklist: params.blacklist,
+    ignoreNoise: params.ignoreNoise,
+  });
   return structuredResult({ ok: true, ...payload });
 }
 
