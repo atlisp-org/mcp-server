@@ -115,7 +115,7 @@ export async function exportSvg(outputPath, layout = 'Model') {
         return { content: [{ type: 'text', text: `已导出 SVG: ${outputPath}` }] };
     } catch (e) { return { content: [{ type: 'text', text: `错误: ${e.message}` }], isError: true }; }
 }
-// SAVEIMG 落盘与命令返回之间偶尔有几百毫秒延迟，读不到时重试
+// 命令返回与文件落盘之间偶尔有几百毫秒延迟，读不到时重试
 const SNAPSHOT_READ_ATTEMPTS = 3;
 const SNAPSHOT_READ_RETRY_MS = 250;
 
@@ -127,7 +127,37 @@ function formatBytes(n) {
 }
 
 /**
- * 导出当前视口为 BMP，并把图片转成 base64（PNG）随结果一起回传。
+ * 构造无弹窗的 BMP 导出 LISP。
+ *
+ * SAVEIMG 是对话框命令，不能用于脚本/LISP：AutoCAD 2024 会弹「渲染输出文件」
+ * 对话框，或把随后的 "b" 当命令执行（未知命令 BMP/B），中断自动截图。
+ * BMPOUT 在 FILEDIA=0 时走命令行提示（输入文件名 → 选择对象），不会弹窗；
+ * 执行前后保存/恢复 FILEDIA、CMDDIA，避免污染用户环境。
+ */
+function buildBmpOutCommand(outputPath) {
+    const p = escapeLispString(outputPath);
+
+    return `(progn
+  (setq _atlisp_shot_fd (getvar "FILEDIA"))
+  (setq _atlisp_shot_cd (vl-catch-all-apply 'getvar (list "CMDDIA")))
+  (setvar "FILEDIA" 0)
+  (if (and _atlisp_shot_cd (not (vl-catch-all-error-p _atlisp_shot_cd)))
+      (setvar "CMDDIA" 0))
+  (setq _atlisp_shot_err
+        (vl-catch-all-apply
+          '(lambda () (command "_.BMPOUT" "${p}" ""))))
+  (setvar "FILEDIA" _atlisp_shot_fd)
+  (if (and _atlisp_shot_cd (not (vl-catch-all-error-p _atlisp_shot_cd)))
+      (setvar "CMDDIA" _atlisp_shot_cd))
+  (cond
+    ((vl-catch-all-error-p _atlisp_shot_err)
+      (strcat "ERROR:" (vl-catch-all-error-message _atlisp_shot_err)))
+    ((findfile "${p}") "OK")
+    (T "NOFILE")))`;
+}
+
+/**
+ * 导出当前视图为 BMP，并把图片转成 base64（PNG）随结果一起回传。
  * 图片回传是增强能力：导出已经成功时，读回/转码失败只降级为文本，不判整个调用失败。
  * @param {string|null} outputPath CAD 所在机器上的输出路径；省略时用 CAD 侧临时目录
  * @param {boolean} [returnBase64=true] false 时只落盘、不占用上下文
@@ -146,7 +176,24 @@ export async function exportBmp(outputPath = null, returnBase64 = true) {
     }
     try {
         if (!autoTemp) validateFilePath(outputPath);
-        await cad.sendCommand(`(command "_.SAVEIMG" "${escapeLispString(outputPath)}" "b")\n`);
+        const result = String(await cad.sendCommandWithResult(buildBmpOutCommand(outputPath)) || '')
+            .trim()
+            .replace(/^"(.*)"$/, '$1');
+        if (result.startsWith('ERROR:')) {
+            return {
+                content: [{ type: 'text', text: `导出 BMP 失败: ${result.slice(6).trim()}` }],
+                isError: true,
+            };
+        }
+        if (result !== 'OK') {
+            return {
+                content: [{
+                    type: 'text',
+                    text: `导出 BMP 失败：未找到导出文件（当前 CAD 可能不支持 BMPOUT，或路径无写权限）${result ? `：${result}` : ''}`,
+                }],
+                isError: true,
+            };
+        }
     } catch (e) {
         return { content: [{ type: 'text', text: `错误: ${e.message}` }], isError: true };
     }
@@ -157,9 +204,9 @@ export async function exportBmp(outputPath = null, returnBase64 = true) {
         return { content: [{ type: 'text', text: exportedText }], structuredContent };
     }
 
-    // 只读回 .bmp：SAVEIMG 失败时路径上可能还留着别的文件，不能把无关文件当截图回传
+    // 只读回 .bmp：导出失败时路径上可能还留着别的文件，不能把无关文件当截图回传
     if (!/\.bmp$/i.test(outputPath)) {
-        structuredContent.note = '仅对 .bmp 路径内嵌图片（SAVEIMG 可能自动补扩展名，请显式写 .bmp）';
+        structuredContent.note = '仅对 .bmp 路径内嵌图片（BMPOUT 可能自动补扩展名，请显式写 .bmp）';
         return {
             content: [{ type: 'text', text: `${exportedText}；图片未内嵌：${structuredContent.note}` }],
             structuredContent,
@@ -196,7 +243,7 @@ export async function exportBmp(outputPath = null, returnBase64 = true) {
     }
 
     structuredContent.note = lastError?.code === 'ENOENT'
-        ? `未找到导出文件（当前 CAD 可能不支持 SAVEIMG，或路径无写权限）：${lastError.message}`
+        ? `未找到导出文件（当前 CAD 可能不支持 BMPOUT，或路径无写权限）：${lastError.message}`
         : (lastError?.message || '读取图片失败');
     if (lastError?.code === 'FILE_TOO_LARGE') structuredContent.persisted = true;
     return {

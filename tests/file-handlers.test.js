@@ -141,9 +141,11 @@ describe('file-handlers', () => {
 
     it('falls back to text-only when returnBase64=false', async () => {
       mockCad.connected = true;
-      mockSendCommand.mockResolvedValue(true);
+      mockSendCommandWithResult.mockResolvedValue('"OK"');
       const result = await exportBmp('C:\\output.bmp', false);
-      expect(mockSendCommand).toHaveBeenCalledWith(expect.stringContaining('_.SAVEIMG'));
+      expect(mockSendCommandWithResult).toHaveBeenCalledWith(expect.stringContaining('_.BMPOUT'));
+      expect(mockSendCommandWithResult.mock.calls[0][0]).toContain('"FILEDIA" 0');
+      expect(mockSendCommandWithResult.mock.calls[0][0]).not.toContain('SAVEIMG');
       expect(mockReadImageBase64).not.toHaveBeenCalled();
       expect(result.content).toHaveLength(1);
       expect(result.content[0].text).toContain('已导出 BMP');
@@ -156,7 +158,7 @@ describe('file-handlers', () => {
 
     it('skips embedding for non-.bmp paths', async () => {
       mockCad.connected = true;
-      mockSendCommand.mockResolvedValue(true);
+      mockSendCommandWithResult.mockResolvedValue('"OK"');
       const result = await exportBmp('C:\\output');
       expect(mockReadImageBase64).not.toHaveBeenCalled();
       expect(result.structuredContent.embedded).toBe(false);
@@ -165,7 +167,7 @@ describe('file-handlers', () => {
 
     it('uses a CAD-side temp file when outputPath is omitted', async () => {
       mockCad.connected = true;
-      mockSendCommand.mockResolvedValue(true);
+      mockSendCommandWithResult.mockResolvedValue('"OK"');
       mockReadImageBase64.mockResolvedValue({
         base64: 'iVBORw0KGgo=',
         mimeType: 'image/png',
@@ -187,7 +189,7 @@ describe('file-handlers', () => {
 
     it('keeps the auto temp file when returnBase64=false', async () => {
       mockCad.connected = true;
-      mockSendCommand.mockResolvedValue(true);
+      mockSendCommandWithResult.mockResolvedValue('"OK"');
       const result = await exportBmp(null, false);
       expect(result.structuredContent.persisted).toBe(true);
       expect(mockReadImageBase64).not.toHaveBeenCalled();
@@ -196,7 +198,7 @@ describe('file-handlers', () => {
 
     it('embeds the screenshot as an image content block', async () => {
       mockCad.connected = true;
-      mockSendCommand.mockResolvedValue(true);
+      mockSendCommandWithResult.mockResolvedValue('"OK"');
       mockReadImageBase64.mockResolvedValue({
         base64: 'iVBORw0KGgo=',
         mimeType: 'image/png',
@@ -207,9 +209,9 @@ describe('file-handlers', () => {
 
       const result = await exportBmp('C:\\output.bmp');
 
-      expect(mockSendCommand).toHaveBeenCalledWith(
-        '(command "_.SAVEIMG" "C:\\\\output.bmp" "b")\n',
-      );
+      const lisp = mockSendCommandWithResult.mock.calls[0][0];
+      expect(lisp).toContain('(command "_.BMPOUT" "C:\\\\output.bmp" "")');
+      expect(lisp).not.toContain('SAVEIMG');
       expect(mockReadImageBase64).toHaveBeenCalledWith('C:\\output.bmp', { deleteAfterRead: false });
       const image = result.content.find((c) => c.type === 'image');
       expect(image).toEqual({ type: 'image', data: 'iVBORw0KGgo=', mimeType: 'image/png' });
@@ -225,7 +227,7 @@ describe('file-handlers', () => {
 
     it('keeps the export result when reading the image fails', async () => {
       mockCad.connected = true;
-      mockSendCommand.mockResolvedValue(true);
+      mockSendCommandWithResult.mockResolvedValue('"OK"');
       mockReadImageBase64.mockRejectedValue(
         Object.assign(new Error('ENOENT: no such file or directory'), { code: 'ENOENT' }),
       );
@@ -235,14 +237,14 @@ describe('file-handlers', () => {
       expect(result.isError).toBeUndefined();
       expect(result.content).toHaveLength(1);
       expect(result.content[0].text).toContain('图片未内嵌');
-      expect(result.content[0].text).toContain('不支持 SAVEIMG');
+      expect(result.content[0].text).toContain('不支持 BMPOUT');
       expect(result.structuredContent).toMatchObject({ embedded: false });
       expect(result.structuredContent.note).toContain('ENOENT');
     });
 
     it('does not retry when the image exceeds the transfer limit', async () => {
       mockCad.connected = true;
-      mockSendCommand.mockResolvedValue(true);
+      mockSendCommandWithResult.mockResolvedValue('"OK"');
       const err = Object.assign(new Error('超过单次回传上限'), { code: 'FILE_TOO_LARGE' });
       mockReadImageBase64.mockRejectedValue(err);
 
@@ -253,12 +255,22 @@ describe('file-handlers', () => {
       expect(result.structuredContent.note).toContain('上限');
     });
 
-    it('returns an error when SAVEIMG fails', async () => {
+    it('returns an error when BMPOUT fails', async () => {
       mockCad.connected = true;
-      mockSendCommand.mockRejectedValue(new Error('命令被取消'));
+      mockSendCommandWithResult.mockRejectedValue(new Error('命令被取消'));
       const result = await exportBmp('C:\\output.bmp');
       expect(result.isError).toBe(true);
       expect(result.content[0].text).toContain('命令被取消');
+      expect(mockReadImageBase64).not.toHaveBeenCalled();
+    });
+
+    it('returns an error when BMPOUT reports no output file', async () => {
+      mockCad.connected = true;
+      mockSendCommandWithResult.mockResolvedValue('"NOFILE"');
+      const result = await exportBmp('C:\\output.bmp');
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('未找到导出文件');
+      expect(result.content[0].text).toContain('BMPOUT');
       expect(mockReadImageBase64).not.toHaveBeenCalled();
     });
   });
