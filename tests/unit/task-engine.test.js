@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { TaskEngine, TASKS_FILE } from '../../src/task-engine.js';
+import { metrics } from '../../src/metrics.js';
 
 function deferred() {
   let resolve;
@@ -175,5 +176,29 @@ describe('TaskEngine', () => {
     const saved = fs.readFileSync(file, 'utf8');
     expect(saved.length).toBeLessThan(300 * 1024);
     expect(done.result.truncated).toBe(true);
+  });
+
+  it('队列深度与运行状态写入指标', async () => {
+    const metricFile = path.join(dir, 'metrics.json');
+    const metricEngine = new TaskEngine({ file: metricFile, concurrency: 1 });
+    const gate = deferred();
+    const first = metricEngine.submit({ tool: 'blocker' }, async () => {
+      await gate.promise;
+      return ok();
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    const second = metricEngine.submit({ tool: 'waiting' }, async () => ok());
+    let out = metrics.getMetrics();
+    expect(out).toContain('atlisp_mcp_task_queue_depth{state="queued"} 1');
+    expect(out).toContain('atlisp_mcp_task_queue_depth{state="running"} 1');
+    expect(out).toContain('atlisp_mcp_task_queue_concurrency 1');
+
+    gate.resolve();
+    await metricEngine.wait(first.taskId, 2000);
+    await metricEngine.wait(second.taskId, 2000);
+    out = metrics.getMetrics();
+    expect(out).toContain('atlisp_mcp_task_queue_depth{state="queued"} 0');
+    expect(out).toContain('atlisp_mcp_task_queue_depth{state="running"} 0');
+    metricEngine.reset({ keepFile: true });
   });
 });

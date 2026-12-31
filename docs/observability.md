@@ -16,6 +16,14 @@
 | `atlisp_mcp_requests_total` | counter | 进入服务的请求数 |
 | `atlisp_mcp_tool_call_total{result,tool}` | counter | 工具调用次数（success/error） |
 | `atlisp_mcp_tool_duration_ms_{count,sum,avg,min,max,p50,p90,p95,p99}{tool}` | 直方图摘要 | 工具耗时 |
+| `atlisp_mcp_tool_instance_call_total{instance,result,tool}` | counter | 按 CAD 实例拆分的工具调用次数（错误率由 result 计算） |
+| `atlisp_mcp_tool_instance_duration_ms_{count,sum,avg,min,max,p50,p90,p95,p99}{instance,tool}` | 直方图摘要 | 按实例拆分的工具耗时 |
+| `atlisp_mcp_tool_last_call_info{correlationId,instance,result,tool}` | gauge | 每个 tool+instance 最近一次调用的关联 ID |
+| `atlisp_mcp_tool_last_call_duration_ms{correlationId,instance,result,tool}` | gauge | 最近一次调用耗时（毫秒） |
+| `atlisp_mcp_peer_forward_total{peer,result}` | counter | peer 转发次数（success/error，用于成功率） |
+| `atlisp_mcp_peer_forward_duration_ms_{count,sum,avg,min,max,p50,p90,p95,p99}{peer}` | 直方图摘要 | peer 转发耗时 |
+| `atlisp_mcp_task_queue_depth{state="queued"|"running"}` | gauge | 长任务队列深度与运行中任务数 |
+| `atlisp_mcp_task_queue_concurrency` | gauge | 长任务引擎并发上限 |
 | `atlisp_mcp_cad_commands_total` | counter | 发送给 CAD 的命令数 |
 | `atlisp_mcp_errors_total` | counter | 错误数 |
 | `atlisp_mcp_sessions_active` | gauge | 活跃 MCP 会话数 |
@@ -48,8 +56,11 @@ scrape_configs:
 
 导入 `deploy/grafana/atlisp-mcp-dashboard.json`，选择 Prometheus 数据源即可。面板：
 
-- 工具调用速率（success/error）
-- 工具耗时 P50/P95/P99（全局与单工具）
+- 工具调用速率（success/error）与工具错误率
+- 工具耗时 P50/P95/P99（全局、单工具、按实例）
+- 最近工具调用表（实例 / correlationId / 最近耗时）
+- 任务队列深度与并发上限
+- Peer 转发成功率、按 peer 的速率与 P95 耗时
 - 错误 / CAD 命令速率
 - 活跃会话、CAD 连接状态、堆使用率、运行时长
 - 进程内存与堆上限

@@ -9,7 +9,10 @@
 ```bash
 npm install          # 安装依赖
 npm run build        # esbuild 打包 dist/atlisp-mcp.js + 复制 worker/handlers/html
-npm test             # 运行全部测试 (vitest)
+npm test             # 运行单元/集成测试 (vitest，默认排除 tests/e2e/)
+npm run test:unit    # 同默认 npm test（显式单元测试入口）
+npm run test:e2e     # 显式运行 tests/e2e/（HTTP E2E + 默认跳过的 Docker E2E）
+npm run test:e2e:docker # 构建镜像并显式启用 RUN_DOCKER_E2E=1 跑 E2E
 npm run test:watch   # 监视模式测试
 npm start            # node src/atlisp-mcp.js 开发模式
 npm run build:tray   # 构建 Windows 托盘程序 → dist/AtlispTray.exe（跨平台，见 tray/README.md）

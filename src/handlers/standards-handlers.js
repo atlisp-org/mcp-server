@@ -3,6 +3,8 @@ import { log } from '../logger.js';
 import { parseLispRecursive, escapeLispString } from '../handler-utils.js';
 import { ensureCad } from './resource-utils.js';
 import { STANDARDS_DIR } from './resource-defs.js';
+import { resolvePlatformProfile, standardsProvenance } from './standards-readers.js';
+import { buildPlatformAdaptation } from './platform-profiles.js';
 import fs from 'fs';
 import path from 'path';
 
@@ -104,40 +106,143 @@ const DIMSTYLE_QUERY = `(progn
     (setq ds (tblnext "dimstyle" nil)))
   (vl-prin1-to-string (reverse styles)))`;
 
+const LINEWEIGHT_QUERY = `(progn
+  (setq layers nil)
+  (setq le (tblnext "layer" t))
+  (while le
+    (setq ln (cdr (assoc 2 le)) lw (cdr (assoc 370 le)))
+    (setq layers (cons (list "name" ln "lineweight" lw) layers))
+    (setq le (tblnext "layer" nil)))
+  (vl-prin1-to-string (reverse layers)))`;
+
+function standardSourceOf(industry, filename, standards) {
+  const provenance = standardsProvenance(standards);
+  return provenance || { file: filename, version: typeof standards?.version === 'string' ? standards.version : null, name: standards?.name || null };
+}
+
+function standardCategoryMissingIssues(standards, categories, source) {
+  const issues = [];
+  const required = {
+    layers: 'layers',
+    colors: 'colors',
+    linetypes: 'linetypes',
+    lineweights: 'lineweights',
+    textstyles: 'textstyles',
+    dimstyles: 'dimstyles',
+  };
+  for (const cat of categories) {
+    if (!required[cat]) continue;
+    const rules = standards?.categories?.[cat]?.rules;
+    if (!Array.isArray(rules) || rules.length === 0) {
+      issues.push({
+        type: 'standard_rule_missing',
+        severity: 'info',
+        category: cat,
+        message: `标准缺少 ${cat} 规则，未臆造默认规则`,
+        source,
+      });
+    }
+  }
+  return issues;
+}
+
+function checkLineweightItems(standards, drawingLayers, _strict = true) {
+  const issues = [];
+  const lineweightRules = standards.categories?.lineweights?.rules || [];
+  if (lineweightRules.length === 0) return issues;
+  const validWeights = lineweightRules.map(r => r.weight);
+  for (const layer of drawingLayers) {
+    if (layer.name === '0') continue;
+    const lw = Number(layer.lineweight);
+    // 缺省/随层（-1 或未返回 370）不猜测其真实线宽，只校验明确给出的线宽值
+    if (!Number.isFinite(lw) || lw < 0) continue;
+    const weight = lw / 100;
+    if (!validWeights.includes(weight)) {
+      issues.push({ type: 'non_standard_lineweight', severity: 'warning', category: 'lineweights', message: `图层 "${layer.name}" 线宽 ${weight}mm 不在规范范围内`, layer: layer.name, lineweight: weight });
+    }
+  }
+  return issues;
+}
+
 export async function checkDrawingStandards(params = {}) {
-  const { industry = '通用', categories = ['layers', 'colors', 'linetypes', 'textstyles', 'dimstyles', 'file_naming'], strict = false } = params;
+  const { industry = '通用', categories = ['layers', 'colors', 'linetypes', 'lineweights', 'textstyles', 'dimstyles', 'file_naming'], strict = false } = params;
   await ensureCad();
   const cacheKey = `standards:${industry}`;
+  const filename = getIndustryStandardsFile(industry);
   let standards = getCachedStandards(cacheKey);
   if (!standards) {
-    const filename = getIndustryStandardsFile(industry);
     standards = loadStandardsFile(filename);
     if (!standards) return { ok: false, error: `行业规范文件加载失败: ${industry}` };
     setCachedStandards(cacheKey, standards);
   }
-  const issues = [];
+  const platformRaw = typeof params.platform === 'string' && params.platform.trim() !== ''
+    ? params.platform.trim()
+    : (cad.getPlatform ? cad.getPlatform() : null);
+  const platformProfile = resolvePlatformProfile(
+    platformRaw,
+    typeof params.platform === 'string' && params.platform.trim() !== '' ? 'input:platform' : 'CAD:getPlatform',
+  );
+  const standardsSource = standardSourceOf(industry, filename, standards);
+  const issues = standardCategoryMissingIssues(standards, categories, standardsSource);
+  let drawingLayers = [];
+  let drawingTextStyles = [];
+  let drawingDimStyles = [];
   try {
     if (categories.includes('layers') || categories.includes('colors') || categories.includes('linetypes')) {
       const result = await cad.sendCommandWithResult(LAYER_QUERY);
-      const drawingLayers = parseLayerResult(result);
+      drawingLayers = parseLayerResult(result);
       if (categories.includes('layers')) issues.push(...checkLayerItems(standards, drawingLayers, strict));
       if (categories.includes('colors')) issues.push(...checkColorItems(standards, drawingLayers, strict));
       if (categories.includes('linetypes')) issues.push(...checkLinetypeItems(standards, drawingLayers, strict));
     }
+    if (categories.includes('lineweights')) {
+      const result = await cad.sendCommandWithResult(LINEWEIGHT_QUERY);
+      const layersWithWeight = parseLayerResult(result);
+      issues.push(...checkLineweightItems(standards, layersWithWeight, strict));
+      // 合并线宽字段供适配结果使用（按图层名对齐）
+      const byName = new Map(layersWithWeight.map(l => [l.name, l]));
+      for (const l of layersWithWeight) {
+        if (!drawingLayers.some(x => x.name === l.name)) drawingLayers.push(l);
+      }
+      for (const l of drawingLayers) {
+        const w = byName.get(l.name);
+        if (w && w.lineweight !== undefined) l.lineweight = w.lineweight;
+      }
+    }
     if (categories.includes('textstyles')) {
       const result = await cad.sendCommandWithResult(STYLE_QUERY);
-      const drawingStyles = parseLayerResult(result);
-      issues.push(...checkTextStyleItems(standards, drawingStyles));
+      drawingTextStyles = parseLayerResult(result);
+      issues.push(...checkTextStyleItems(standards, drawingTextStyles));
     }
     if (categories.includes('dimstyles')) {
       const result = await cad.sendCommandWithResult(DIMSTYLE_QUERY);
-      const drawingStyles = parseLayerResult(result);
-      issues.push(...checkDimStyleItems(standards, drawingStyles));
+      drawingDimStyles = parseLayerResult(result);
+      issues.push(...checkDimStyleItems(standards, drawingDimStyles));
     }
     if (categories.includes('file_naming')) {
       issues.push(...(await checkFileNamingItems(standards)));
     }
-    return { ok: issues.length === 0, industry, categories, strict, issueCount: issues.length, issues };
+    return {
+      ok: issues.length === 0,
+      industry,
+      categories,
+      strict,
+      issueCount: issues.length,
+      issues,
+      platform: platformRaw,
+      platform_profile: platformProfile,
+      standards_source: standardsSource,
+      standards_adaptation: buildPlatformAdaptation({
+        platform: platformProfile,
+        snapshot: {
+          layers: { items: drawingLayers, names: drawingLayers.map(l => l.name) },
+          textStyles: drawingTextStyles,
+          dimStyles: drawingDimStyles,
+        },
+        standards,
+        standardsSource,
+      }),
+    };
   } catch (e) {
     log(`checkDrawingStandards error: ${e.message}`);
     return { ok: false, error: e.message };
@@ -250,6 +355,28 @@ async function checkFileNamingItems(standards) {
   return issues;
 }
 
+function dimStyleSetterCode(properties = {}) {
+  const applied = [];
+  const omitted = [];
+  const setters = [];
+  if (typeof properties.text_height === 'number' && Number.isFinite(properties.text_height)) {
+    setters.push(`(setvar "DIMTXT" ${properties.text_height})`);
+    applied.push('text_height');
+  } else if (properties.text_height !== undefined) {
+    omitted.push('text_height');
+  }
+  if (typeof properties.precision === 'number' && Number.isFinite(properties.precision)) {
+    setters.push(`(setvar "DIMDEC" ${Math.max(0, Math.round(properties.precision))})`);
+    applied.push('precision');
+  } else if (properties.precision !== undefined) {
+    omitted.push('precision');
+  }
+  for (const key of Object.keys(properties)) {
+    if (!['text_height', 'precision'].includes(key)) omitted.push(key);
+  }
+  return { setters, applied, omitted };
+}
+
 export async function applyStandardsTemplate(params) {
   const { industry, overwrite = false } = params;
   if (!industry) return { ok: false, error: '必须指定行业' };
@@ -257,6 +384,14 @@ export async function applyStandardsTemplate(params) {
   const filename = getIndustryStandardsFile(industry);
   const standards = loadStandardsFile(filename);
   if (!standards) return { ok: false, error: `行业规范文件加载失败: ${industry}` };
+  const platformRaw = typeof params.platform === 'string' && params.platform.trim() !== ''
+    ? params.platform.trim()
+    : (cad.getPlatform ? cad.getPlatform() : null);
+  const platformProfile = resolvePlatformProfile(
+    platformRaw,
+    typeof params.platform === 'string' && params.platform.trim() !== '' ? 'input:platform' : 'CAD:getPlatform',
+  );
+  const standardsSource = standardSourceOf(industry, filename, standards);
   const results = [];
   try {
     const layerRules = standards.categories?.layers?.rules || [];
@@ -266,16 +401,23 @@ export async function applyStandardsTemplate(params) {
       const exists = await cad.sendCommandWithResult(checkCode);
       const color = rule.color || 7;
       const linetype = rule.linetype || 'Continuous';
+      const hasLineweight = typeof rule.lineweight === 'number' && Number.isFinite(rule.lineweight) && rule.lineweight >= 0;
+      // LAYER 命令 _LW 接受毫米值（如 0.25 / 0.50），不是 DXF 370 的百分之一毫米
+      const lineweightOpt = hasLineweight ? ` "_LW" "${Number(rule.lineweight.toFixed(2))}"` : '';
       if (!exists || exists === 'nil' || exists === '') {
-        const createCode = `(command "_.LAYER" "_N" "${escapeLispString(rule.name)}" "_C" "${color}" "${escapeLispString(rule.name)}" "_L" "${escapeLispString(linetype)}" "${escapeLispString(rule.name)}" "")`;
+        const createCode = `(command "_.LAYER" "_N" "${escapeLispString(rule.name)}" "_C" "${color}" "${escapeLispString(rule.name)}" "_L" "${escapeLispString(linetype)}" "${escapeLispString(rule.name)}"${lineweightOpt} "")`;
         await cad.sendCommandWithResult(createCode);
-        results.push({ type: 'created_layer', name: rule.name, color, linetype });
+        const row = { type: 'created_layer', name: rule.name, color, linetype, source: standardsSource };
+        if (hasLineweight) row.lineweight = rule.lineweight;
+        results.push(row);
       } else if (overwrite) {
-        const updateCode = `(command "_.LAYER" "_C" "${color}" "${escapeLispString(rule.name)}" "_L" "${escapeLispString(linetype)}" "${escapeLispString(rule.name)}" "")`;
+        const updateCode = `(command "_.LAYER" "_C" "${color}" "${escapeLispString(rule.name)}" "_L" "${escapeLispString(linetype)}" "${escapeLispString(rule.name)}"${lineweightOpt} "")`;
         await cad.sendCommandWithResult(updateCode);
-        results.push({ type: 'updated_layer', name: rule.name, color, linetype });
+        const row = { type: 'updated_layer', name: rule.name, color, linetype, source: standardsSource };
+        if (hasLineweight) row.lineweight = rule.lineweight;
+        results.push(row);
       } else {
-        results.push({ type: 'skipped', name: rule.name, reason: 'already exists' });
+        results.push({ type: 'skipped', name: rule.name, reason: 'already exists', source: standardsSource });
       }
     }
     const textStyleRules = standards.categories?.textstyles?.rules || [];
@@ -289,16 +431,44 @@ export async function applyStandardsTemplate(params) {
         const width = rule.width || 0.7;
         const createCode = `(command "_.STYLE" "${escapeLispString(rule.name)}" "${escapeLispString(font)}" "${height}" "${width}" "0" "N" "N" "")`;
         await cad.sendCommandWithResult(createCode);
-        results.push({ type: 'created_text_style', name: rule.name, font, height, width });
+        results.push({ type: 'created_text_style', name: rule.name, font, height, width, source: standardsSource });
       } else {
-        results.push({ type: 'skipped', name: rule.name, reason: 'already exists' });
+        results.push({ type: 'skipped', name: rule.name, reason: 'already exists', source: standardsSource });
+      }
+    }
+    const dimStyleRules = standards.categories?.dimstyles?.rules || [];
+    for (const rule of dimStyleRules) {
+      if (!rule.name) continue;
+      const checkCode = `(tblsearch "DIMSTYLE" "${escapeLispString(rule.name)}")`;
+      const exists = await cad.sendCommandWithResult(checkCode);
+      const isMissing = !exists || exists === 'nil' || exists === '';
+      if (isMissing || overwrite) {
+        const { setters, applied, omitted } = dimStyleSetterCode(rule.properties || {});
+        const command = platformProfile.capabilities.dimStyleCommand || '_.-DIMSTYLE';
+        const fullName = escapeLispString(rule.name);
+        const setterBlock = setters.length > 0 ? ` ${setters.join(' ')}` : '';
+        const createCode = `(progn (setq _at:apply-prev-dim (getvar "DIMSTYLE")) (command "${command}" "_S" "${fullName}")${setterBlock} (vl-catch-all-apply '(lambda () (command "${command}" "_R" _at:apply-prev-dim))) (princ))`;
+        await cad.sendCommandWithResult(createCode);
+        const row = {
+          type: isMissing ? 'created_dim_style' : 'updated_dim_style',
+          name: rule.name,
+          applied_properties: applied,
+          omitted_properties: omitted,
+          source: standardsSource,
+        };
+        results.push(row);
+      } else {
+        results.push({ type: 'skipped', name: rule.name, reason: 'already exists', source: standardsSource });
       }
     }
     return {
       ok: true, industry, overwrite,
       appliedCount: results.filter(r => r.type.startsWith('created') || r.type.startsWith('updated')).length,
       skippedCount: results.filter(r => r.type === 'skipped').length,
-      results
+      results,
+      platform: platformRaw,
+      platform_profile: platformProfile,
+      standards_source: standardsSource,
     };
   } catch (e) {
     log(`applyStandardsTemplate error: ${e.message}`);
@@ -483,14 +653,19 @@ export async function checkFileNaming(_params = {}) {
 
 export async function generateComplianceReport(params = {}) {
   const { industry = '通用', format = 'json', outputFile } = params;
-  const checkResult = await checkDrawingStandards({ industry, categories: ['layers', 'colors', 'linetypes', 'lineweights', 'textstyles', 'dimstyles', 'file_naming'], strict: true });
+  const checkResult = await checkDrawingStandards({ industry, categories: ['layers', 'colors', 'linetypes', 'lineweights', 'textstyles', 'dimstyles', 'file_naming'], strict: true, platform: params.platform });
   const timestamp = new Date().toISOString();
+  const issues = Array.isArray(checkResult.issues) ? checkResult.issues : [];
   const report = {
     title: `${industry}行业制图规范合规报告`,
     industry,
     timestamp,
-    summary: { total: checkResult.issueCount, errors: checkResult.issues.filter(i => i.severity === 'error').length, warnings: checkResult.issues.filter(i => i.severity === 'warning').length, infos: checkResult.issues.filter(i => i.severity === 'info').length },
-    issues: checkResult.issues
+    platform: checkResult.platform ?? null,
+    platform_profile: checkResult.platform_profile ?? null,
+    standards_source: checkResult.standards_source ?? null,
+    standards_adaptation: checkResult.standards_adaptation ?? null,
+    summary: { total: issues.length, errors: issues.filter(i => i.severity === 'error').length, warnings: issues.filter(i => i.severity === 'warning').length, infos: issues.filter(i => i.severity === 'info').length },
+    issues
   };
   if (format === 'json') {
     if (outputFile) { fs.writeFileSync(outputFile, JSON.stringify(report, null, 2), 'utf-8'); return { ok: true, path: outputFile, report }; }
@@ -498,13 +673,13 @@ export async function generateComplianceReport(params = {}) {
   }
   if (format === 'text') {
     const lines = [report.title, `行业: ${industry}`, `时间: ${timestamp}`, `问题总数: ${report.summary.total} (错误:${report.summary.errors} 警告:${report.summary.warnings} 信息:${report.summary.infos})`, '---'];
-    for (const issue of checkResult.issues) lines.push(`[${issue.severity}] ${issue.category}: ${issue.message}`);
+    for (const issue of issues) lines.push(`[${issue.severity}] ${issue.category}: ${issue.message}`);
     const text = lines.join('\n');
     if (outputFile) { fs.writeFileSync(outputFile, text, 'utf-8'); return { ok: true, path: outputFile, text }; }
     return { ok: true, text };
   }
   if (format === 'html') {
-    const rows = checkResult.issues.map(i => `<tr class="${i.severity}"><td>${i.severity}</td><td>${i.category}</td><td>${i.message}</td></tr>`).join('\n');
+    const rows = issues.map(i => `<tr class="${i.severity}"><td>${i.severity}</td><td>${i.category}</td><td>${i.message}</td></tr>`).join('\n');
     const html = `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${report.title}</title><style>body{font-family:sans-serif;margin:20px}table{border-collapse:collapse;width:100%}th,td{border:1px solid #ddd;padding:8px;text-align:left}th{background:#f5f5f5}.error{background:#fee}.warning{background:#fef3cd}.info{background:#d1ecf1}h1{font-size:1.4em}h2{font-size:1.1em;color:#555}</style></head><body><h1>${report.title}</h1><p>行业: ${industry} | 时间: ${timestamp}</p><h2>摘要</h2><p>总问题: ${report.summary.total} | 错误: ${report.summary.errors} | 警告: ${report.summary.warnings} | 信息: ${report.summary.infos}</p><h2>详细问题</h2><table><tr><th>级别</th><th>类别</th><th>描述</th></tr>${rows || '<tr><td colspan="3">无问题</td></tr>'}</table></body></html>`;
     if (outputFile) { fs.writeFileSync(outputFile, html, 'utf-8'); return { ok: true, path: outputFile, html }; }
     return { ok: true, html };

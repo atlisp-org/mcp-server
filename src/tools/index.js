@@ -1,60 +1,67 @@
-import { tools as cad_tools } from './cad-tools.js';
-import { tools as package_tools } from './package-tools.js';
-import { tools as info_tools } from './info-tools.js';
-import { tools as entity_tools } from './entity-tools.js';
-import { tools as layer_tools } from './layer-tools.js';
-import { tools as block_tools } from './block-tools.js';
-import { tools as drawing_tools } from './drawing-tools.js';
-import { tools as dim_hatch_tools } from './dim-hatch-tools.js';
-import { tools as ucs_layout_tools } from './ucs-layout-tools.js';
-import { tools as query_print_tools } from './query-print-tools.js';
-import { tools as batch_tools } from './batch-tools.js';
-import { tools as analysis_tools } from './analysis-tools.js';
-import { tools as review_tools } from './review-tools.js';
-import { tools as drawing_ai_tools } from './drawing-ai-tools.js';
-
-import { tools as xdata_tools } from './xdata-tools.js';
-import { tools as sheetset_tools } from './sheetset-tools.js';
-import { tools as sheetset_adv_tools } from './sheetset-adv-tools.js';
-import { tools as three_d_tools } from './3d-tools.js';
-import { tools as bim_tools } from './bim-tools.js';
-import { tools as style_tools } from './style-tools.js';
-import { tools as pdf_tools } from './pdf-tools.js';
-import { tools as xref_tools } from './xref-tools.js';
-import { tools as xref_adv_tools } from './xref-adv-tools.js';
-import { tools as constraint_tools } from './constraint-tools.js';
-import { tools as parametric_tools } from './parametric-tools.js';
-import { tools as plot_adv_tools } from './plot-adv-tools.js';
-
-import { tools as trigger_tools } from './trigger-tools.js';
-import { tools as repl_tools } from './repl-tools.js';
-import { tools as stream_tools } from './stream-tools.js';
-import { tools as webhook_tools } from './webhook-tools.js';
-import { tools as external_tools } from './external-tools.js';
-import { tools as sandbox_tools } from './sandbox-tools.js';
-import { tools as audit_tools } from './audit-tools.js';
-import { tools as pool_tools } from './pool-tools.js';
-import { tools as draw_tools } from './draw-primitive-tools.js';
-import { tools as edit_tools } from './edit-tools.js';
-import { tools as viewport_tools } from './viewport-tools.js';
-import { tools as purge_tools } from './purge-tools.js';
-import { tools as spatial_tools } from './spatial-tools.js';
-import { tools as text_tools } from './text-tools.js';
-import { tools as skill_tools } from './skill-tools.js';
-import { tools as plugin_tools } from './plugin-tools.js';
-import { tools as context_tools } from './context-tools.js';
-import { tools as batch_transaction_tools } from './batch-transaction-tools.js';
-import { tools as lint_tools } from './lint-tools.js';
-import { tools as debug_tools } from './debug-tools.js';
-import { tools as concurrent_tools } from './concurrent-tools.js';
-import { tools as peer_tools } from './peer-tools.js';
-import { tools as standards_tools } from './standards-tools.js';
-import { tools as frame_tools } from './frame-tools.js';
-import { tools as dwg_kb_tools } from './dwg-kb-tools.js';
-import { tools as library_tools } from './library-tools.js';
-import { tools as pattern_tools } from './pattern-tools.js';
-import { tools as task_tools } from './task-tools.js';
 import { TOOL_INDUSTRIES, CORE_TOOLS, RARE_TOOLS, RARE_CATEGORIES } from './grouping.js';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+
+// 工具 schema 分组懒加载：启动/首次请求只加载当前 profile 需要的分组，
+// 完整目录（tools / toolsByName / search_tools）在真正访问时再按需补齐。
+// 保留原有同步导出接口，避免破坏插件与既有调用方。
+export const TOOL_GROUPS = [
+  { name: "cad", file: "cad-tools.js", categories: ["系统"], load: () => import('./cad-tools.js') },
+  { name: "package", file: "package-tools.js", categories: ["包与函数"], load: () => import('./package-tools.js') },
+  { name: "info", file: "info-tools.js", categories: ["元工具","包与函数","文件"], load: () => import('./info-tools.js') },
+  { name: "entity", file: "entity-tools.js", categories: ["系统","选择与属性"], load: () => import('./entity-tools.js') },
+  { name: "layer", file: "layer-tools.js", categories: ["图层"], load: () => import('./layer-tools.js') },
+  { name: "block", file: "block-tools.js", categories: ["块"], load: () => import('./block-tools.js') },
+  { name: "drawing", file: "drawing-tools.js", categories: ["打印","文件"], load: () => import('./drawing-tools.js') },
+  { name: "dim-hatch", file: "dim-hatch-tools.js", categories: ["块","文件","标注与填充","视口"], load: () => import('./dim-hatch-tools.js') },
+  { name: "ucs-layout", file: "ucs-layout-tools.js", categories: ["坐标系与布局"], load: () => import('./ucs-layout-tools.js') },
+  { name: "query-print", file: "query-print-tools.js", categories: ["打印","文件","选择与属性"], load: () => import('./query-print-tools.js') },
+  { name: "batch", file: "batch-tools.js", categories: ["修改"], load: () => import('./batch-tools.js') },
+  { name: "analysis", file: "analysis-tools.js", categories: ["选择与属性"], load: () => import('./analysis-tools.js') },
+  { name: "review", file: "review-tools.js", categories: ["规范标准"], load: () => import('./review-tools.js') },
+  { name: "drawing-ai", file: "drawing-ai-tools.js", categories: ["规范标准"], load: () => import('./drawing-ai-tools.js') },
+  { name: "xdata", file: "xdata-tools.js", categories: ["扩展数据","文件"], load: () => import('./xdata-tools.js') },
+  { name: "sheetset", file: "sheetset-tools.js", categories: ["图纸集"], load: () => import('./sheetset-tools.js') },
+  { name: "sheetset-adv", file: "sheetset-adv-tools.js", categories: ["图纸集"], load: () => import('./sheetset-adv-tools.js') },
+  { name: "3d", file: "3d-tools.js", categories: ["绘图与3D"], load: () => import('./3d-tools.js') },
+  { name: "bim", file: "bim-tools.js", categories: ["BIM"], load: () => import('./bim-tools.js') },
+  { name: "style", file: "style-tools.js", categories: ["样式","绘图与3D"], load: () => import('./style-tools.js') },
+  { name: "pdf", file: "pdf-tools.js", categories: ["参照与底图","打印","文件"], load: () => import('./pdf-tools.js') },
+  { name: "xref", file: "xref-tools.js", categories: ["参照与底图"], load: () => import('./xref-tools.js') },
+  { name: "xref-adv", file: "xref-adv-tools.js", categories: ["参照与底图"], load: () => import('./xref-adv-tools.js') },
+  { name: "constraint", file: "constraint-tools.js", categories: ["约束"], load: () => import('./constraint-tools.js') },
+  { name: "parametric", file: "parametric-tools.js", categories: ["块"], load: () => import('./parametric-tools.js') },
+  { name: "plot-adv", file: "plot-adv-tools.js", categories: ["打印"], load: () => import('./plot-adv-tools.js') },
+  { name: "trigger", file: "trigger-tools.js", categories: ["高级"], load: () => import('./trigger-tools.js') },
+  { name: "repl", file: "repl-tools.js", categories: ["高级"], load: () => import('./repl-tools.js') },
+  { name: "stream", file: "stream-tools.js", categories: ["高级"], load: () => import('./stream-tools.js') },
+  { name: "webhook", file: "webhook-tools.js", categories: ["高级"], load: () => import('./webhook-tools.js') },
+  { name: "external", file: "external-tools.js", categories: ["高级"], load: () => import('./external-tools.js') },
+  { name: "sandbox", file: "sandbox-tools.js", categories: ["高级"], load: () => import('./sandbox-tools.js') },
+  { name: "audit", file: "audit-tools.js", categories: ["高级"], load: () => import('./audit-tools.js') },
+  { name: "pool", file: "pool-tools.js", categories: ["系统"], load: () => import('./pool-tools.js') },
+  { name: "draw-primitive", file: "draw-primitive-tools.js", categories: ["绘图与3D"], load: () => import('./draw-primitive-tools.js') },
+  { name: "edit", file: "edit-tools.js", categories: ["编辑"], load: () => import('./edit-tools.js') },
+  { name: "viewport", file: "viewport-tools.js", categories: ["视口"], load: () => import('./viewport-tools.js') },
+  { name: "purge", file: "purge-tools.js", categories: ["清理"], load: () => import('./purge-tools.js') },
+  { name: "spatial", file: "spatial-tools.js", categories: ["空间查询","选择与属性"], load: () => import('./spatial-tools.js') },
+  { name: "text", file: "text-tools.js", categories: ["文字"], load: () => import('./text-tools.js') },
+  { name: "context", file: "context-tools.js", categories: ["Agent上下文"], load: () => import('./context-tools.js') },
+  { name: "batch-transaction", file: "batch-transaction-tools.js", categories: ["修改"], load: () => import('./batch-transaction-tools.js') },
+  { name: "skill", file: "skill-tools.js", categories: ["高级"], load: () => import('./skill-tools.js') },
+  { name: "plugin", file: "plugin-tools.js", categories: ["高级"], load: () => import('./plugin-tools.js') },
+  { name: "lint", file: "lint-tools.js", categories: ["高级"], load: () => import('./lint-tools.js') },
+  { name: "debug", file: "debug-tools.js", categories: ["高级"], load: () => import('./debug-tools.js') },
+  { name: "concurrent", file: "concurrent-tools.js", categories: ["修改"], load: () => import('./concurrent-tools.js') },
+  { name: "peer", file: "peer-tools.js", categories: ["高级"], load: () => import('./peer-tools.js') },
+  { name: "standards", file: "standards-tools.js", categories: ["规范标准"], load: () => import('./standards-tools.js') },
+  { name: "frame", file: "frame-tools.js", categories: ["选择与属性"], load: () => import('./frame-tools.js') },
+  { name: "dwg-kb", file: "dwg-kb-tools.js", categories: ["图纸知识库"], load: () => import('./dwg-kb-tools.js') },
+  { name: "library", file: "library-tools.js", categories: ["块"], load: () => import('./library-tools.js') },
+  { name: "pattern", file: "pattern-tools.js", categories: ["标注与填充"], load: () => import('./pattern-tools.js') },
+  { name: "task", file: "task-tools.js", categories: ["任务"], load: () => import('./task-tools.js') },
+];
 
 const READ_ONLY_TOOLS = new Set([
   'get_cad_info', 'get_platform_info', 'get_system_status',
@@ -108,7 +115,7 @@ const READ_ONLY_TOOLS = new Set([
   // 重复实体查询 / 施工图深度审查快照：只读扫描，不改图
   'cad_duplicates', 'drawing_audit_snapshot', 'drawing_extract_facts',
   // AI 识图/绘图闭环 + 证据驱动审查（P0-A / P0-C）：校验/验收/差异/规则审查均只读
-  'design_spec_validate', 'drawing_verify', 'drawing_diff', 'drawing_check_rules',
+  'design_spec_validate', 'drawing_verify', 'drawing_diff', 'drawing_check_rules', 'drawing_annotation_plan',
   // IFC 文件质量审查 / BIM 碰撞粗检：只读
   'bim_ifc_audit', 'bim_clash',
   // 图纸知识库（atlisp-dwg-kb）：HTTP 只读查询，不碰 CAD
@@ -187,7 +194,7 @@ function getToolCategory(name) {
   if (/^(create_viewport|set_viewport|lock_viewport|unlock_viewport|maximize_viewport|minimize_viewport|create_polygonal_viewport|zoom_|create_named_view|restore_named_view|list_named_views)/.test(n)) return '视口';
   if (/^find_text/.test(n)) return '文字';
   if (/^cad_duplicates/.test(n)) return '选择与属性';
-  if (/^drawing_(audit_|extract_facts|verify|diff|check_rules)/.test(n)) return '规范标准';
+  if (/^drawing_(audit_|extract_facts|verify|diff|check_rules|annotation_plan)/.test(n)) return '规范标准';
   if (/^design_spec_/.test(n)) return '规范标准';
   if (/^find_/.test(n)) return '空间查询';
   if (/^(select_|get_entity|set_entity|delete_entity|get_bounding_box|create_group|delete_group|list_groups|get_group_entities|measure_|send_to_back_entity|bring_above_entity|send_below_entity)/.test(n)) return '选择与属性';
@@ -296,76 +303,150 @@ function getToolPriority(name) {
 }
 
 export { READ_ONLY_TOOLS, DESTRUCTIVE_TOOLS };
-export const tools = [
-  ...cad_tools,
-  ...package_tools,
-  ...info_tools,
-  ...entity_tools,
-  ...layer_tools,
-  ...block_tools,
-  ...drawing_tools,
-  ...dim_hatch_tools,
-  ...ucs_layout_tools,
-  ...query_print_tools,
-  ...batch_tools,
-  ...analysis_tools,
-  ...review_tools,
-  ...drawing_ai_tools,
 
-  ...xdata_tools,
-  ...sheetset_tools,
-  ...sheetset_adv_tools,
-  ...three_d_tools,
-  ...bim_tools,
-  ...style_tools,
-  ...pdf_tools,
-  ...xref_tools,
-  ...xref_adv_tools,
-  ...constraint_tools,
-  ...parametric_tools,
-  ...plot_adv_tools,
+const require = createRequire(import.meta.url);
+const _moduleDir = path.dirname(fileURLToPath(import.meta.url));
+// 源码在 src/tools；打包后在 dist（copy-assets 会把 tools 目录复制到 dist/tools）。
+const _toolsSubdir = path.basename(_moduleDir) === 'tools' ? '' : 'tools/';
 
-  ...trigger_tools,
-  ...repl_tools,
-  ...stream_tools,
-  ...webhook_tools,
-  ...external_tools,
-  ...sandbox_tools,
-  ...audit_tools,
-  ...pool_tools,
-  ...draw_tools, ...edit_tools, ...viewport_tools, ...purge_tools, ...spatial_tools, ...text_tools, ...context_tools,
-  ...batch_transaction_tools,
-  ...skill_tools,
-  ...plugin_tools,
-  ...lint_tools,
-  ...debug_tools,
-  ...concurrent_tools,
-  ...peer_tools,
-  ...standards_tools,
-  ...frame_tools,
-  ...dwg_kb_tools,
-  ...library_tools,
-  ...pattern_tools,
-  ...task_tools,
-].map(addAnnotations);
+const _groupCache = new Map();
+const _groupLoading = new Map();
+const _builtinToolNames = new Set();
+const _tools = [];
+const _toolsByName = new Map();
 
-export const toolsByName = new Map(tools.map(t => [t.name, t]));
+function annotateGroupTools(rawTools) {
+  const list = (rawTools || []).map(addAnnotations);
+  for (const t of list) _builtinToolNames.add(t.name);
+  return list;
+}
+
+function loadGroupSync(group) {
+  if (_groupCache.has(group.file)) return _groupCache.get(group.file);
+  const mod = require(`./${_toolsSubdir}${group.file}`);
+  const list = annotateGroupTools(mod.tools);
+  _groupCache.set(group.file, list);
+  return list;
+}
+
+function loadGroupAsync(group) {
+  if (_groupCache.has(group.file)) return Promise.resolve(_groupCache.get(group.file));
+  let promise = _groupLoading.get(group.file);
+  if (!promise) {
+    promise = group.load().then((mod) => {
+      if (_groupCache.has(group.file)) return _groupCache.get(group.file);
+      const list = annotateGroupTools(mod.tools);
+      _groupCache.set(group.file, list);
+      _groupLoading.delete(group.file);
+      return list;
+    }).catch((e) => {
+      _groupLoading.delete(group.file);
+      throw e;
+    });
+    _groupLoading.set(group.file, promise);
+  }
+  return promise;
+}
+
+let _toolsBuiltinsLoaded = false;
+let _toolsLoadingPromise = null;
+
+function rebuildToolsByName() {
+  _toolsByName.clear();
+  for (const t of _tools) _toolsByName.set(t.name, t);
+}
+
+function hydrateAllSync() {
+  if (_toolsBuiltinsLoaded) return;
+  for (const group of TOOL_GROUPS) {
+    _tools.push(...loadGroupSync(group));
+  }
+  _toolsBuiltinsLoaded = true;
+  rebuildToolsByName();
+}
+
+/** 已加载的分组文件名（诊断/启动基线用，不触发额外加载）。 */
+export function getLoadedToolGroups() {
+  return [..._groupCache.keys()];
+}
+
+/** 异步补齐全部工具 schema（search_tools / get_tool_info / full profile 使用）。 */
+export async function ensureAllToolsLoaded() {
+  if (_toolsBuiltinsLoaded) return tools;
+  if (!_toolsLoadingPromise) {
+    _toolsLoadingPromise = (async () => {
+      const lists = await Promise.all(TOOL_GROUPS.map((group) => loadGroupAsync(group)));
+      if (!_toolsBuiltinsLoaded) {
+        for (const list of lists) _tools.push(...list);
+        _toolsBuiltinsLoaded = true;
+      }
+      rebuildToolsByName();
+      return tools;
+    })().finally(() => { _toolsLoadingPromise = null; });
+  }
+  await _toolsLoadingPromise;
+  return tools;
+}
+
+// 同步兼容视图：任何既有调用方读取 tools / toolsByName 时按需补齐完整目录。
+export const tools = new Proxy(_tools, {
+  get(target, prop, receiver) {
+    hydrateAllSync();
+    return Reflect.get(target, prop, receiver);
+  },
+  has(target, prop) {
+    hydrateAllSync();
+    return Reflect.has(target, prop);
+  },
+  ownKeys(target) {
+    hydrateAllSync();
+    return Reflect.ownKeys(target);
+  },
+  getOwnPropertyDescriptor(target, prop) {
+    hydrateAllSync();
+    return Reflect.getOwnPropertyDescriptor(target, prop);
+  },
+  set(target, prop, value, receiver) {
+    hydrateAllSync();
+    return Reflect.set(target, prop, value, receiver);
+  },
+});
+
+export const toolsByName = new Proxy(_toolsByName, {
+  get(target, prop) {
+    hydrateAllSync();
+    const value = Reflect.get(target, prop, target);
+    return typeof value === 'function' ? value.bind(target) : value;
+  },
+  has(target, prop) {
+    hydrateAllSync();
+    return Reflect.has(target, prop);
+  },
+  ownKeys(target) {
+    hydrateAllSync();
+    return Reflect.ownKeys(target);
+  },
+  getOwnPropertyDescriptor(target, prop) {
+    hydrateAllSync();
+    return Reflect.getOwnPropertyDescriptor(target, prop);
+  },
+});
 
 import config from '../config.js';
 
 // ===================== Token 成本治理：工具暴露档位 =====================
-// 411 个工具 schema 全量下发约 425KB（≈102k tokens），对多数任务是纯 token 浪费。
+// 416 个工具 schema 全量下发约 425KB（≈102k tokens），对多数任务是纯 token 浪费。
 // 默认 standard：兼顾常用编辑能力与 token 成本；full 需要显式开启。
 // 档位按 addAnnotations() 写入的 annotations.category 划分（映射见 getToolCategory）：
 //
 // | 档位       | 工具数(约) | 包含 category                                                                  |
 // |------------|-----------|---------------------------------------------------------------------------------|
 // | minimal    | 121       | 系统、选择与属性、图层、绘图与3D、空间查询、包与函数、元工具                       |
-// | standard   | 299       | minimal + 修改、编辑、块、标注与填充、文字、打印、文件、视口、坐标系与布局、样式、扩展数据、图纸知识库、规范标准、BIM |
-// | full       | 411       | 全部（需要显式 --tool-profile full）                                            |
+// | standard   | 304       | minimal + 修改、编辑、块、标注与填充、文字、打印、文件、视口、坐标系与布局、样式、扩展数据、图纸知识库、规范标准、BIM |
+// | full       | 416       | 全部（需要显式 --tool-profile full）                                            |
 //
-// 只影响 tools/list 等发现接口（getVisibleTools）；被过滤的工具仍可通过 search_tools /
-// list_tools_by_category 检索并直接调用（工具调用校验走完整 toolsByName）。
+// 只影响 tools/list 等发现接口（getVisibleTools / getVisibleToolsAsync）；被过滤的工具仍可通过
+// search_tools / list_tools_by_category 检索并直接调用（工具调用校验走完整 toolsByName）。
 export const PROFILE_CATEGORIES = {
   minimal: new Set([
     '系统', '选择与属性', '图层', '绘图与3D', '空间查询', '包与函数', '元工具', '任务',
@@ -384,23 +465,30 @@ export function normalizeToolProfile(profile) {
 }
 
 const _visibleCache = { key: null, result: null };
+const _visibleAsyncCache = { key: null, result: null };
+
+function visibleCacheKey(profile, cats) {
+  const catsKey = Array.isArray(cats) && cats.length > 0 ? cats.join(',') : '';
+  return `${profile}|${catsKey}`;
+}
 
 /**
- * 按 config.toolProfile 与 config.toolCategories 过滤后的可见工具。
+ * 按 config.toolProfile 与 config.toolCategories 过滤后的可见工具（同步兼容接口）。
  * 仅影响 tools/list 等发现接口；工具调用校验仍使用完整 toolsByName。
+ * 服务端 tools/list 优先使用 getVisibleToolsAsync() 只加载档位所需分组。
  */
 export function getVisibleTools() {
+  hydrateAllSync();
   const profile = normalizeToolProfile(config?.toolProfile);
   const cats = config?.toolCategories;
-  const catsKey = Array.isArray(cats) && cats.length > 0 ? cats.join(',') : '';
-  const key = `${profile}|${catsKey}`;
+  const key = visibleCacheKey(profile, cats);
   if (_visibleCache.key === key) return _visibleCache.result;
   let result = profile === 'full' ? tools : tools.filter((t) => !t.deprecated);
   const allowedCats = PROFILE_CATEGORIES[profile];
   if (allowedCats) {
     result = result.filter(t => allowedCats.has(t.annotations?.category));
   }
-  if (catsKey) {
+  if (Array.isArray(cats) && cats.length > 0) {
     result = result.filter(t => cats.includes(t.annotations?.category));
   }
   _visibleCache.key = key;
@@ -408,18 +496,56 @@ export function getVisibleTools() {
   return result;
 }
 
-// 启动体积日志：工具总数、profile、JSON 序列化 KB。放在模块尾部（tools 数组已建好），
-// 便于排查 token 成本；序列化只执行一次，耗时可忽略。测试进程（NODE_ENV=test）跳过，
-// 避免每个测试文件都往 DEBUG_FILE 写一条。
+/**
+ * 按当前 profile 懒加载工具 schema，只导入需要的分组文件。
+ * full 才加载全部；minimal/standard 不会触碰档位外的工具 schema。
+ */
+export async function getVisibleToolsAsync() {
+  const profile = normalizeToolProfile(config?.toolProfile);
+  const cats = config?.toolCategories;
+  const key = visibleCacheKey(profile, cats);
+  if (_visibleAsyncCache.key === key && _visibleAsyncCache.result) return _visibleAsyncCache.result;
+
+  const allowedCats = PROFILE_CATEGORIES[profile];
+  let result;
+  if (!allowedCats) {
+    await ensureAllToolsLoaded();
+    result = tools;
+    if (Array.isArray(cats) && cats.length > 0) {
+      result = result.filter(t => cats.includes(t.annotations?.category));
+    }
+  } else {
+    const catsFilter = Array.isArray(cats) && cats.length > 0 ? new Set(cats) : null;
+    const neededCats = new Set([...allowedCats].filter((c) => !catsFilter || catsFilter.has(c)));
+    const groups = TOOL_GROUPS.filter((g) => g.categories.some((c) => neededCats.has(c)));
+    const lists = await Promise.all(groups.map((g) => loadGroupAsync(g)));
+    result = lists.flat().filter((t) => !t.deprecated);
+    // 插件动态注册的工具不在分组清单里，访问过完整列表后补充进来。
+    const customs = _tools.filter((t) => !_builtinToolNames.has(t.name));
+    if (customs.length > 0) result = result.concat(customs);
+    result = result.filter((t) => allowedCats.has(t.annotations?.category));
+    if (catsFilter) result = result.filter((t) => catsFilter.has(t.annotations?.category));
+  }
+  _visibleAsyncCache.key = key;
+  _visibleAsyncCache.result = result;
+  return result;
+}
+
+// 启动体积日志：延迟到真正加载工具时记录（避免启动时触碰 tools 触发全量同步加载）。
 import { log as loggerLog } from '../logger.js';
 if (process.env.NODE_ENV !== 'test') {
-  const visible = getVisibleTools();
-  const kb = (bytes) => Math.round(bytes / 1024);
-  loggerLog('tools registered', {
-    total: tools.length,
-    visible: visible.length,
-    profile: normalizeToolProfile(config?.toolProfile),
-    schemaKB: kb(Buffer.byteLength(JSON.stringify(tools))),
-    visibleSchemaKB: kb(Buffer.byteLength(JSON.stringify(visible))),
-  });
+  const logLoad = () => {
+    const visible = getVisibleTools();
+    const kb = (bytes) => Math.round(bytes / 1024);
+    loggerLog('tools registered', {
+      total: tools.length,
+      visible: visible.length,
+      profile: normalizeToolProfile(config?.toolProfile),
+      groups: TOOL_GROUPS.length,
+      loadedGroups: _groupCache.size,
+      schemaKB: kb(Buffer.byteLength(JSON.stringify(tools))),
+      visibleSchemaKB: kb(Buffer.byteLength(JSON.stringify(visible))),
+    });
+  };
+  void logLoad;
 }

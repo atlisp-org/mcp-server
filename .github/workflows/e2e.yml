@@ -17,8 +17,7 @@ jobs:
           cache: 'npm'
           cache-dependency-path: package-lock.json
       - run: npm ci
-      - run: docker compose -f docker-compose.test.yml build
-      - run: npx vitest run tests/e2e/
+      - run: npm run test:e2e:docker
 
   live-cad:
     runs-on: ubuntu-latest

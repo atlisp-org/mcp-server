@@ -1,9 +1,12 @@
-import { defineConfig } from 'vitest/config';
+import { defineConfig, defaultExclude } from 'vitest/config';
 
 export default defineConfig({
   test: {
     environment: 'node',
     include: ['tests/**/*.test.{js,mjs}'],
+    // 默认 npm test / test:unit 只跑离线单元与集成测试；
+    // tests/e2e/（Docker E2E、HTTP E2E）用 npm run test:e2e / test:e2e:docker 显式触发。
+    exclude: [...defaultExclude, 'tests/e2e/**'],
     testTimeout: 10000,
     coverage: {
       provider: 'v8',

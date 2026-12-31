@@ -1,8 +1,13 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
 
 vi.mock('../src/config.js', () => ({ default: { metricsEnabled: true } }));
 
-const { metrics, trackRequest, trackToolCall, trackCadCommand, trackError, setActiveSessions, setCadConnected } = await import('../src/metrics.js');
+const {
+  metrics, trackRequest, trackToolCall, trackToolContext, trackPeerForward,
+  setTaskQueueMetrics, trackCadCommand, trackError, setActiveSessions, setCadConnected,
+} = await import('../src/metrics.js');
 
 describe('metrics', () => {
   beforeEach(() => { metrics.reset(); });
@@ -64,5 +69,63 @@ describe('metrics', () => {
     trackToolCall('my_tool', 42, true);
     const out = metrics.getMetrics();
     expect(out).toContain('atlisp_mcp_tool_call_total{result="success",tool="my_tool"} 1');
+  });
+
+  it('trackToolContext records instance, duration and correlationId', () => {
+    trackToolContext({
+      tool: 'drawing_extract_facts',
+      durationMs: 123,
+      success: false,
+      instance: 'inst-a',
+      correlationId: 'corr-123',
+    });
+    const out = metrics.getMetrics();
+    expect(out).toContain('atlisp_mcp_tool_instance_call_total{instance="inst-a",result="error",tool="drawing_extract_facts"} 1');
+    expect(out).toContain('atlisp_mcp_tool_instance_duration_ms_count{instance="inst-a",tool="drawing_extract_facts"} 1');
+    expect(out).toContain('atlisp_mcp_tool_last_call_info{correlationId="corr-123",instance="inst-a",result="error",tool="drawing_extract_facts"} 1');
+    expect(out).toContain('atlisp_mcp_tool_last_call_duration_ms{correlationId="corr-123",instance="inst-a",result="error",tool="drawing_extract_facts"} 123');
+  });
+
+  it('trackToolContext updates last call per tool+instance and escapes labels', () => {
+    trackToolContext({ tool: 'eval_lisp', durationMs: 5, success: true, instance: 'a"b', correlationId: 'c1' });
+    trackToolContext({ tool: 'eval_lisp', durationMs: 9, success: true, instance: 'a"b', correlationId: 'c2' });
+    const out = metrics.getMetrics();
+    expect(out).toContain('correlationId="c2"');
+    expect(out).not.toContain('correlationId="c1"');
+    expect(out).toContain('instance="a\\"b"');
+    expect(out).toContain('atlisp_mcp_tool_instance_call_total{instance="a\\"b",result="success",tool="eval_lisp"} 2');
+  });
+
+  it('trackPeerForward records success rate counters and latency histogram', () => {
+    trackPeerForward('remote-1', true, 40);
+    trackPeerForward('remote-1', false, 100);
+    const out = metrics.getMetrics();
+    expect(out).toContain('atlisp_mcp_peer_forward_total{peer="remote-1",result="error"} 1');
+    expect(out).toContain('atlisp_mcp_peer_forward_total{peer="remote-1",result="success"} 1');
+    expect(out).toContain('atlisp_mcp_peer_forward_duration_ms_count{peer="remote-1"} 2');
+    expect(out).toContain('atlisp_mcp_peer_forward_duration_ms_sum{peer="remote-1"} 140.00');
+  });
+
+  it('setTaskQueueMetrics exposes queue depth gauges', () => {
+    setTaskQueueMetrics({ queued: 3, running: 2, concurrency: 2 });
+    const out = metrics.getMetrics();
+    expect(out).toContain('atlisp_mcp_task_queue_depth{state="queued"} 3');
+    expect(out).toContain('atlisp_mcp_task_queue_depth{state="running"} 2');
+    expect(out).toContain('atlisp_mcp_task_queue_concurrency 2');
+  });
+
+  it('Grafana 看板包含新增可观测性面板', () => {
+    const file = path.resolve(process.cwd(), 'deploy/grafana/atlisp-mcp-dashboard.json');
+    const dashboard = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const exprs = dashboard.panels
+      .flatMap((panel) => panel.targets || [])
+      .map((target) => target.expr || '')
+      .join('\n');
+    expect(dashboard.panels.length).toBeGreaterThanOrEqual(15);
+    expect(exprs).toContain('atlisp_mcp_tool_call_total{result=\"error\"}');
+    expect(exprs).toContain('atlisp_mcp_tool_instance_call_total');
+    expect(exprs).toContain('atlisp_mcp_tool_last_call_info');
+    expect(exprs).toContain('atlisp_mcp_task_queue_depth');
+    expect(exprs).toContain('atlisp_mcp_peer_forward_total');
   });
 });

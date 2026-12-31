@@ -50,6 +50,10 @@ export const tools = [
           type: 'boolean',
           description: '是否调用图框识别（list_frames 同源实现）附带图框/图签信息，默认 true',
         },
+        platform: {
+          type: 'string',
+          description: '可选：覆盖 CAD 平台 profile（AutoCAD/ZWCAD/GStarCAD/BricsCAD），用于按平台输出标准适配结果；省略时取当前连接平台',
+        },
       },
     },
   },
@@ -69,6 +73,7 @@ export const tools = [
         maxInserts: { type: 'number', description: '最多返回块参照明细，默认 200，范围 1-1000' },
         maxPolygons: { type: 'number', description: '最多返回闭合多段线，默认 100，范围 1-500' },
         includeFrames: { type: 'boolean', description: '是否附带图框/图签识别，默认 true' },
+        platform: { type: 'string', description: '可选：覆盖 CAD 平台 profile（AutoCAD/ZWCAD/GStarCAD/BricsCAD）；省略时取当前连接平台' },
       },
     },
   },

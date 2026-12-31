@@ -10,7 +10,7 @@
 //   - drawing_verify       : 确定性验收 checks（只读）
 //   - drawing_diff         : 两个 facts 的差异（纯 JS）
 //   - drawing_check_rules  : 确定性基础规则 + 可选 CAD 内 at-validate（只读）
-//   - design_spec_apply    : 默认 dryRun 生成执行计划；仅基础图元可 entmake 执行
+//   - design_spec_apply    : 默认 dryRun 生成执行计划；基础图元与专业对象适配器可 entmake 执行并含 handle/bbox 证据与失败回滚
 // =============================================================================
 import { cad } from '../cad.js';
 import { log } from '../logger.js';
@@ -18,6 +18,9 @@ import { parseLispRecursive, escapeLispString } from '../handler-utils.js';
 import { validateLispCode } from '../lisp-security.js';
 import { ensureCad } from './resource-utils.js';
 import { drawingExtractFacts } from './review-handlers.js';
+import {
+  insunitsCode, insunitsInfo, parseScaleString, resolveLayerColor, lineweightToDxf,
+} from './drafting-conventions.js';
 
 export const DESIGN_SPEC_SCHEMA = 'atlisp.design-spec.v1';
 export const DRAWING_FACTS_SCHEMA = 'atlisp.drawing-facts.v1';
@@ -425,7 +428,173 @@ export async function designSpecValidate(params = {}) {
 const RULE_IDS = [
   'text-height-min', 'text-height-max', 'allowed-layers',
   'lineweight', 'closed-polygon',
+  // 专业几何/语义/标注/图表规则（P1-8）
+  'boundary-closed', 'bbox-overlap', 'out-of-bounds',
+  'opening-owner', 'pipe-connectivity',
+  'annotation-duplicate', 'annotation-missing', 'table-consistency',
+  // 标注/表格/图框/布局深化规则（P1-9）
+  'annotation-collision', 'dimension-chain', 'axis-number', 'room-area',
+  'opening-number', 'elevation-annotation', 'schedule-completeness',
+  'titleblock-fields', 'drawing-catalog', 'viewport-layout',
 ];
+
+function rectOfBBox(raw) {
+  if (!Array.isArray(raw) || raw.length < 4) return null;
+  const nums = raw.slice(0, 4).map((v) => Number(v));
+  if (!nums.every(Number.isFinite)) return null;
+  const [x1, y1, x2, y2] = nums;
+  return [Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2)];
+}
+
+function pointsOfEntity(e) {
+  const g = asObject(e?.geometry);
+  const raw = Array.isArray(g.points) ? g.points
+    : (Array.isArray(e?.points) ? e.points : null);
+  const pts = [];
+  if (raw) {
+    for (const p of raw) {
+      if (Array.isArray(p) && p.length >= 2) {
+        const x = Number(p[0]);
+        const y = Number(p[1]);
+        if (Number.isFinite(x) && Number.isFinite(y)) pts.push([x, y]);
+      } else if (isPlainObject(p)) {
+        const x = finiteNumber(p.x);
+        const y = finiteNumber(p.y);
+        if (x !== null && y !== null) pts.push([x, y]);
+      }
+    }
+  }
+  const start = Array.isArray(g.start) ? g.start : (Array.isArray(e?.start) ? e.start : null);
+  const end = Array.isArray(g.end) ? g.end : (Array.isArray(e?.end) ? e.end : null);
+  if (pts.length === 0 && start && end) {
+    const s = [Number(start[0]), Number(start[1])];
+    const en = [Number(end[0]), Number(end[1])];
+    if (s.every(Number.isFinite) && en.every(Number.isFinite)) {
+      pts.push(s, en);
+    }
+  }
+  return pts;
+}
+
+function bboxOfEntity(e) {
+  const direct = rectOfBBox(e?.bbox) || rectOfBBox(e?.geometry?.bbox);
+  if (direct) return direct;
+  const pts = pointsOfEntity(e);
+  if (pts.length >= 2) {
+    const xs = pts.map((p) => p[0]);
+    const ys = pts.map((p) => p[1]);
+    return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+  }
+  return null;
+}
+
+function pointOfItem(item) {
+  const bbox = rectOfBBox(item?.bbox);
+  if (bbox) return { x: (bbox[0] + bbox[2]) / 2, y: (bbox[1] + bbox[3]) / 2, bbox };
+  const x = finiteNumber(item?.x);
+  const y = finiteNumber(item?.y);
+  if (x !== null && y !== null) return { x, y, bbox: null };
+  return null;
+}
+
+function overlapArea(a, b) {
+  const ix = Math.min(a[2], b[2]) - Math.max(a[0], b[0]);
+  const iy = Math.min(a[3], b[3]) - Math.max(a[1], b[1]);
+  if (ix <= 0 || iy <= 0) return 0;
+  return ix * iy;
+}
+
+function bboxArea(b) {
+  return Math.max(0, b[2] - b[0]) * Math.max(0, b[3] - b[1]);
+}
+
+function pointInBBox(x, y, b, tol = 0) {
+  return x >= b[0] - tol && x <= b[2] + tol && y >= b[1] - tol && y <= b[3] + tol;
+}
+
+const PIPE_LAYER_RE = /(^|[-_ ])(pipe|piping|plumbing|drain|supply|duct|hvac|mep|pipe_?run|管线|管道|给水|排水|暖通|风管)([-_ ]|$)/i;
+
+const TITLEBLOCK_RULE_FIELDS = [
+  { key: 'number', re: /^(图号|图号\/版本|number|drawing[_ ]?no\.?|drawing[_ ]?number|sheet[_ ]?no\.?)$/i },
+  { key: 'title', re: /^(图名|名称|工程名|title|name|drawing[_ ]?name)$/i },
+  { key: 'scale', re: /^(比例|scale)$/i },
+  { key: 'date', re: /^(日期|设计日期|出图日期|date|drawn[_ ]?date|issue[_ ]?date)$/i },
+  { key: 'designer', re: /^(设计|设计人|制图|制图人|designer|drawn[_ ]?by|design[_ ]?by)$/i },
+  { key: 'checker', re: /^(审核|审核人|校对|校对者|checker|checked[_ ]?by|approved[_ ]?by)$/i },
+];
+
+const SCHEDULE_HEADER_PATTERNS = {
+  door_window: /门窗表|门窗明细|门表|窗表|door.*window|window.*schedule/i,
+  material: /材料表|材料明细|材料汇总|material.*schedule|material.*list/i,
+  equipment: /设备表|设备明细|设备汇总|equipment.*schedule|equipment.*list/i,
+  catalog: /图纸目录|目录|drawing.*list|sheet.*list|sheet.*index/i,
+};
+
+function normalizeTableRows(table) {
+  return asArray(table?.rows)
+    .map((row) => (Array.isArray(row) ? row.map((c) => safeString(c).trim()) : []))
+    .filter((row) => row.length > 0);
+}
+
+function findHeaderRow(rows) {
+  // 优先选择含多个表头单元格的行，跳过仅有一个标题单元格的表格标题行
+  for (let i = 0; i < Math.min(rows.length, 6); i += 1) {
+    if (rows[i].filter((c) => c !== '').length >= 2) return i;
+  }
+  for (let i = 0; i < Math.min(rows.length, 6); i += 1) {
+    if (rows[i].filter((c) => c !== '').length >= 1) return i;
+  }
+  return -1;
+}
+
+function classifyScheduleTable(table) {
+  const rows = normalizeTableRows(table);
+  const headText = rows.slice(0, 2).flat().join(' ');
+  let type = null;
+  for (const [key, re] of Object.entries(SCHEDULE_HEADER_PATTERNS)) {
+    if (re.test(headText)) { type = key; break; }
+  }
+  if (!type) return null;
+  const headerIdx = findHeaderRow(rows);
+  if (headerIdx < 0) {
+    return { type, problems: [{ type: 'EMPTY_TABLE', reason: '表格没有表头/数据行' }], dataRows: [], numberValues: [] };
+  }
+  const headers = rows[headerIdx];
+  const dataRows = rows.slice(headerIdx + 1).filter((r) => r.some((c) => c !== ''));
+  const required = type === 'door_window'
+    ? [
+        { key: 'number', re: /编号|代号|门窗编号|number|no\.?|code|mark/i },
+        { key: 'width', re: /宽|width/i },
+        { key: 'height', re: /高|height/i },
+        { key: 'qty', re: /数量|樘|qty|count/i },
+      ]
+    : type === 'material' || type === 'equipment'
+      ? [
+          { key: 'name', re: /名称|型号|材料|设备|name|model/i },
+          { key: 'qty', re: /数量|qty|count|合计/i },
+        ]
+      : [
+          { key: 'number', re: /图号|编号|序号|no\.?|number/i },
+          { key: 'title', re: /图名|名称|title|name/i },
+        ];
+  const problems = [];
+  const colIndex = {};
+  for (const req of required) {
+    const idx = headers.findIndex((h) => req.re.test(h));
+    if (idx < 0) problems.push({ type: 'MISSING_COLUMN', column: req.key });
+    else colIndex[req.key] = idx;
+  }
+  const numberIdx = colIndex.number;
+  const numberValues = numberIdx !== undefined
+    ? dataRows.map((r) => safeString(r[numberIdx]).trim()).filter(Boolean)
+    : [];
+  if (dataRows.length === 0) problems.push({ type: 'EMPTY_SCHEDULE' });
+  else if (required.every((r) => r.key === 'number' || r.key === 'title')
+    && numberValues.length === 0) {
+    problems.push({ type: 'EMPTY_SCHEDULE' });
+  }
+  return { type, problems, dataRows, numberValues, headers, colIndex };
+}
 
 /**
  * 在 JS 内对 atlisp.drawing-facts.v1 执行确定性基础规则。
@@ -450,7 +619,7 @@ export function runBasicRules(facts, options = {}) {
 
   if (selected) {
     for (const id of selected) {
-      if (!RULE_IDS.includes(id)) skipped.push({ rule_id: id, reason: '未知基础规则（可选: text-height-min/text-height-max/allowed-layers/lineweight/closed-polygon）' });
+      if (!RULE_IDS.includes(id)) skipped.push({ rule_id: id, reason: `未知规则（可选: ${RULE_IDS.join('/')}）` });
     }
   }
 
@@ -611,6 +780,1015 @@ export function runBasicRules(facts, options = {}) {
     }
   }
 
+  // ---- 专业规则：闭合（边界环首尾缺口 / 房间缺少有效边界） ----
+  if (wants('boundary-closed')) {
+    const tol = finiteNumber(options.closureTolerance) ?? 0.001;
+    const polygons = entities.filter((e) => {
+      const pts = pointsOfEntity(e);
+      const closed = isPlainObject(e.geometry) ? e.geometry.closed : undefined;
+      return pts.length >= 3 && closed !== true;
+    });
+    const rooms = asArray(f.rooms).filter(isPlainObject);
+    const badRooms = rooms.filter((r) => {
+      const bbox = rectOfBBox(r.bbox);
+      const area = finiteNumber(r.area);
+      return !bbox || area === null || area <= 0 || bboxArea(bbox) <= 0;
+    });
+    if (polygons.length === 0 && rooms.length === 0) {
+      skipped.push({ rule_id: 'boundary-closed', reason: 'facts 未提供边界点集（geometry.points/closed）或房间边界，跳过' });
+    } else {
+      executed.push('boundary-closed');
+      const gaps = [];
+      for (const e of polygons) {
+        const pts = pointsOfEntity(e);
+        const first = pts[0];
+        const last = pts[pts.length - 1];
+        const gap = Math.hypot(first[0] - last[0], first[1] - last[1]);
+        if (gap > tol) {
+          gaps.push({
+            handle: safeString(e.handle),
+            layer: safeString(e.layer),
+            type: safeString(e.type),
+            gap: Number(gap.toFixed(6)),
+            start: first,
+            end: last,
+          });
+        }
+      }
+      if (gaps.length > 0) {
+        pushIssue({
+          rule_id: 'boundary-closed',
+          severity: 'warning',
+          message: `${gaps.length} 个闭合边界首尾存在缺口（未显式闭合）`,
+          evidence: { count: gaps.length, tolerance: tol, boundaries: gaps.slice(0, 20) },
+          suggestion: '将多段线/边界首尾坐标对齐并设置闭合标记，或补齐缺失顶点',
+          category: 'geometry',
+        });
+      }
+      if (badRooms.length > 0) {
+        pushIssue({
+          rule_id: 'boundary-closed',
+          severity: 'warning',
+          message: `${badRooms.length} 个房间缺少有效闭合边界（bbox/面积无效）`,
+          evidence: {
+            count: badRooms.length,
+            rooms: badRooms.slice(0, 20).map((r) => ({
+              id: safeString(r.id),
+              name: safeString(r.name),
+              handle: safeString(r.handle),
+              bbox: rectOfBBox(r.bbox),
+              area: finiteNumber(r.area),
+            })),
+          },
+          suggestion: '检查房间边界是否闭合/图层是否正确，并补齐有效面积',
+          category: 'geometry',
+        });
+      }
+    }
+  }
+
+  // ---- 专业规则：重叠（房间/同层实体 bbox 重叠） ----
+  if (wants('bbox-overlap')) {
+    const minRatio = finiteNumber(options.minOverlapRatio) ?? 0.01;
+    const rooms = asArray(f.rooms).filter(isPlainObject);
+    const pairs = [];
+    const scanPairs = (items, kind) => {
+      for (let i = 0; i < items.length; i += 1) {
+        const a = items[i];
+        const ab = rectOfBBox(a.bbox);
+        if (!ab) continue;
+        for (let j = i + 1; j < items.length; j += 1) {
+          const b = items[j];
+          if (kind === 'entities' && safeString(a.layer) !== safeString(b.layer)) continue;
+          const bb = rectOfBBox(b.bbox);
+          if (!bb) continue;
+          const inter = overlapArea(ab, bb);
+          if (inter <= 0) continue;
+          const minArea = Math.min(bboxArea(ab), bboxArea(bb));
+          const ratio = minArea > 0 ? inter / minArea : 0;
+          if (ratio < minRatio) continue;
+          pairs.push({
+            kind,
+            a: { handle: safeString(a.handle), layer: safeString(a.layer), name: safeString(a.name || a.id) },
+            b: { handle: safeString(b.handle), layer: safeString(b.layer), name: safeString(b.name || b.id) },
+            overlap_area: Number(inter.toFixed(6)),
+            ratio: Number(ratio.toFixed(4)),
+            bbox_a: ab,
+            bbox_b: bb,
+          });
+        }
+      }
+    };
+    if (rooms.length > 0) scanPairs(rooms, 'rooms');
+    const withBbox = entities.filter((e) => {
+      const t = safeString(e.type).toUpperCase();
+      return t !== 'TEXT' && t !== 'MTEXT' && rectOfBBox(e.bbox) !== null;
+    });
+    if (rooms.length === 0 && withBbox.length < 2) {
+      skipped.push({ rule_id: 'bbox-overlap', reason: 'facts 缺少可比较的多个房间/实体 bbox，跳过' });
+    } else {
+      executed.push('bbox-overlap');
+      if (withBbox.length >= 2) scanPairs(withBbox, 'entities');
+      if (pairs.length > 0) {
+        pushIssue({
+          rule_id: 'bbox-overlap',
+          severity: 'warning',
+          message: `${pairs.length} 对房间/同层图元边界范围重叠`,
+          evidence: { count: pairs.length, min_overlap_ratio: minRatio, pairs: pairs.slice(0, 20) },
+          suggestion: '核对重叠对象是否为重复绘制或空间冲突，必要时调整位置/边界或合并',
+          category: 'geometry',
+        });
+      }
+    }
+  }
+
+  // ---- 专业规则：越界（图元/房间/文字超出图框或指定范围） ----
+  if (wants('out-of-bounds')) {
+    let container = rectOfBBox(options.bounds) || rectOfBBox(options.container);
+    let frameHandle = null;
+    if (!container) {
+      const frame = asArray(f.frames).filter(isPlainObject).find((fr) => rectOfBBox(fr.bbox));
+      if (frame) {
+        container = rectOfBBox(frame.bbox);
+        frameHandle = safeString(frame.handle) || null;
+      }
+    }
+    if (!container) {
+      skipped.push({ rule_id: 'out-of-bounds', reason: 'facts 缺少图框 bbox 且未指定 bounds/container，跳过' });
+    } else {
+      executed.push('out-of-bounds');
+      const tol = finiteNumber(options.boundsTolerance) ?? 0;
+      const outside = [];
+      const insideCheck = (label, id, bbox) => {
+        const b = rectOfBBox(bbox);
+        if (!b) return;
+        if (b[0] < container[0] - tol || b[1] < container[1] - tol
+          || b[2] > container[2] + tol || b[3] > container[3] + tol) {
+          outside.push({ kind: label, handle: id, bbox: b });
+        }
+      };
+      entities.forEach((e) => insideCheck('entity', safeString(e.handle), bboxOfEntity(e)));
+      asArray(f.rooms).filter(isPlainObject).forEach((r) => insideCheck('room', safeString(r.handle || r.id), r.bbox));
+      texts.forEach((t) => {
+        const x = finiteNumber(t.x);
+        const y = finiteNumber(t.y);
+        if (x !== null && y !== null && !pointInBBox(x, y, container, tol)) {
+          outside.push({ kind: 'text', handle: safeString(t.handle), x, y });
+        }
+      });
+      if (outside.length > 0) {
+        pushIssue({
+          rule_id: 'out-of-bounds',
+          severity: 'warning',
+          message: `${outside.length} 个对象超图框/边界范围`,
+          evidence: {
+            count: outside.length,
+            frame_handle: frameHandle,
+            container,
+            tolerance: tol,
+            items: outside.slice(0, 20),
+          },
+          suggestion: '移动越界对象到图框范围内，或确认其是否属于其它布局/图纸',
+          category: 'geometry',
+        });
+      }
+    }
+  }
+
+  // ---- 专业规则：洞口归属（门窗归属房间/是否落在有效房间边界内） ----
+  if (wants('opening-owner')) {
+    const rooms = asArray(f.rooms).filter(isPlainObject).filter((r) => rectOfBBox(r.bbox));
+    const openings = [
+      ...asArray(f.doors).filter(isPlainObject).map((d) => ({ ...d, kind: 'door' })),
+      ...asArray(f.windows).filter(isPlainObject).map((w) => ({ ...w, kind: 'window' })),
+    ];
+    if (rooms.length === 0 || openings.length === 0) {
+      skipped.push({ rule_id: 'opening-owner', reason: 'facts 缺少房间或门窗洞口数据，跳过' });
+    } else {
+      executed.push('opening-owner');
+      const tol = finiteNumber(options.openingTolerance) ?? 1;
+      const located = openings.filter((o) => o.room != null || pointOfItem(o));
+      if (located.length === 0) {
+        skipped.push({ rule_id: 'opening-owner', reason: '门窗洞口缺少定位信息（bbox/x/y）且未指定 room，跳过归属判定' });
+      } else {
+        const roomIdSet = new Set();
+        for (const r of rooms) {
+          for (const key of [r.id, r.name, r.handle]) {
+            if (safeString(key)) roomIdSet.add(safeString(key).toLowerCase());
+          }
+        }
+        const orphan = [];
+        for (const o of located) {
+          const explicit = o.room != null && safeString(o.room) !== '';
+          if (explicit && !roomIdSet.has(safeString(o.room).toLowerCase())) {
+            orphan.push({
+              handle: safeString(o.handle), type: safeString(o.type), kind: o.kind,
+              reason: 'ROOM_NOT_FOUND', room: safeString(o.room),
+            });
+            continue;
+          }
+          if (explicit && roomIdSet.has(safeString(o.room).toLowerCase())) continue;
+          const pos = pointOfItem(o);
+          if (!pos) continue;
+          const hit = rooms.find((r) => {
+            const rb = rectOfBBox(r.bbox);
+            if (pos.bbox) {
+              return overlapArea(pos.bbox, rb) > 0
+                || pointInBBox(pos.x, pos.y, rb, tol);
+            }
+            return pointInBBox(pos.x, pos.y, rb, tol);
+          });
+          if (!hit) {
+            orphan.push({
+              handle: safeString(o.handle), type: safeString(o.type), kind: o.kind,
+              reason: 'NO_ROOM_MATCH', x: pos.x, y: pos.y,
+            });
+          }
+        }
+        if (orphan.length > 0) {
+          pushIssue({
+            rule_id: 'opening-owner',
+            severity: 'warning',
+            message: `${orphan.length} 个门窗洞口未归属到有效房间`,
+            evidence: {
+              count: orphan.length,
+              tolerance: tol,
+              room_count: rooms.length,
+              openings: orphan.slice(0, 20),
+            },
+            suggestion: '将门窗移动到对应房间边界/内部，或补充/修正其房间归属标识',
+            category: 'architecture',
+          });
+        }
+      }
+    }
+  }
+
+  // ---- 专业规则：管线连通（同系统管线应形成连通网络，识别孤立段与断口） ----
+  if (wants('pipe-connectivity')) {
+    const tol = finiteNumber(options.pipeTolerance) ?? 1;
+    const sources = [
+      ...asArray(f.pipes).filter(isPlainObject),
+      ...entities.filter((e) => PIPE_LAYER_RE.test(safeString(e.layer))
+        && /^(PIPE|3DPOLYLINE|LWPOLYLINE|LINE|SPLINE|POLYLINE)$/i.test(safeString(e.type))),
+    ];
+    const pipes = sources.filter((p, i, arr) => arr.indexOf(p) === i)
+      .map((p) => {
+        const bbox = bboxOfEntity(p);
+        return { handle: safeString(p.handle), layer: safeString(p.layer), bbox };
+      })
+      .filter((p) => p.bbox);
+    if (pipes.length === 0) {
+      skipped.push({ rule_id: 'pipe-connectivity', reason: 'facts 缺少管线（pipes 或管线图层带 bbox/端点）数据，跳过' });
+    } else {
+      executed.push('pipe-connectivity');
+      const parent = pipes.map((_, i) => i);
+      const find = (i) => {
+        while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; }
+        return i;
+      };
+      const union = (a, b) => {
+        const ra = find(a);
+        const rb = find(b);
+        if (ra !== rb) parent[ra] = rb;
+      };
+      const boxesClose = (a, b) => {
+        const dx = Math.max(0, Math.max(a[0], b[0]) - Math.min(a[2], b[2]));
+        const dy = Math.max(0, Math.max(a[1], b[1]) - Math.min(a[3], b[3]));
+        return Math.hypot(dx, dy) <= tol;
+      };
+      for (let i = 0; i < pipes.length; i += 1) {
+        for (let j = i + 1; j < pipes.length; j += 1) {
+          if (pipes[i].layer && pipes[j].layer
+            && safeString(pipes[i].layer).toLowerCase() !== safeString(pipes[j].layer).toLowerCase()) continue;
+          if (boxesClose(pipes[i].bbox, pipes[j].bbox)) union(i, j);
+        }
+      }
+      const comps = new Map();
+      pipes.forEach((p, i) => {
+        const root = find(i);
+        if (!comps.has(root)) comps.set(root, []);
+        comps.get(root).push(p);
+      });
+      if (comps.size > 1) {
+        const components = Array.from(comps.values()).map((list) => ({
+          handles: list.map((p) => p.handle).filter(Boolean),
+          layers: Array.from(new Set(list.map((p) => p.layer))).slice(0, 5),
+          count: list.length,
+        })).sort((a, b) => b.count - a.count);
+        pushIssue({
+          rule_id: 'pipe-connectivity',
+          severity: 'warning',
+          message: `管线网络存在 ${comps.size} 个不连通分量`,
+          evidence: {
+            pipeline_count: pipes.length,
+            component_count: comps.size,
+            tolerance: tol,
+            components: components.slice(0, 20),
+          },
+          suggestion: '检查管线断口/未连接端点，调整端点或补充连接段使其连通',
+          category: 'mep',
+        });
+      }
+    }
+  }
+
+  // ---- 专业规则：标注重复（同内容标注在重叠位置重复） ----
+  if (wants('annotation-duplicate')) {
+    const located = texts.filter((t) => finiteNumber(t.x) !== null && finiteNumber(t.y) !== null);
+    if (located.length < 2) {
+      skipped.push({ rule_id: 'annotation-duplicate', reason: 'facts 缺少足够带坐标文字，跳过重复标注判定' });
+    } else {
+      executed.push('annotation-duplicate');
+      const tol = finiteNumber(options.annotationTolerance) ?? 0.5;
+      const dupes = [];
+      for (let i = 0; i < located.length; i += 1) {
+        const a = located[i];
+        const ca = safeString(a.content).trim().toLowerCase();
+        if (!ca) continue;
+        for (let j = i + 1; j < located.length; j += 1) {
+          const b = located[j];
+          if (safeString(b.content).trim().toLowerCase() !== ca) continue;
+          const dx = Math.abs(finiteNumber(a.x) - finiteNumber(b.x));
+          const dy = Math.abs(finiteNumber(a.y) - finiteNumber(b.y));
+          if (dx <= tol && dy <= tol) {
+            dupes.push({
+              content: safeString(a.content).slice(0, 60),
+              a: { handle: safeString(a.handle), x: finiteNumber(a.x), y: finiteNumber(a.y), layer: safeString(a.layer) },
+              b: { handle: safeString(b.handle), x: finiteNumber(b.x), y: finiteNumber(b.y), layer: safeString(b.layer) },
+            });
+          }
+        }
+      }
+      if (dupes.length > 0) {
+        pushIssue({
+          rule_id: 'annotation-duplicate',
+          severity: 'warning',
+          message: `${dupes.length} 处重复标注（内容相同且位置重叠）`,
+          evidence: { count: dupes.length, tolerance: tol, duplicates: dupes.slice(0, 20) },
+          suggestion: '删除重叠的重复标注，或合并为一条清晰标注',
+          category: 'annotation',
+        });
+      }
+    }
+  }
+
+  // ---- 专业规则：标注漏标（房间缺少名称/面积等标注） ----
+  if (wants('annotation-missing')) {
+    const rooms = asArray(f.rooms).filter(isPlainObject);
+    if (rooms.length === 0) {
+      skipped.push({ rule_id: 'annotation-missing', reason: 'facts 缺少房间数据，跳过漏标检查' });
+    } else {
+      executed.push('annotation-missing');
+      const missing = [];
+      for (const r of rooms) {
+        const name = safeString(r.name).trim();
+        const placeholder = !name || /^ROOM-/i.test(name);
+        const bbox = rectOfBBox(r.bbox);
+        const hasAreaLabel = texts.some((t) => {
+          if (!/㎡|m2|m²|area|面积/i.test(safeString(t.content))) return false;
+          const x = finiteNumber(t.x);
+          const y = finiteNumber(t.y);
+          return bbox && x !== null && y !== null && pointInBBox(x, y, bbox);
+        });
+        if (placeholder || !hasAreaLabel) {
+          missing.push({
+            id: safeString(r.id),
+            handle: safeString(r.handle),
+            name,
+            missing: [
+              ...(placeholder ? ['name'] : []),
+              ...(!hasAreaLabel ? ['area'] : []),
+            ],
+            bbox,
+          });
+        }
+      }
+      if (missing.length > 0) {
+        pushIssue({
+          rule_id: 'annotation-missing',
+          severity: 'warning',
+          message: `${missing.length} 个房间缺少名称或面积标注`,
+          evidence: { count: missing.length, rooms: missing.slice(0, 20) },
+          suggestion: '为房间补充房间名称与面积标注，并确保文字位于房间范围内',
+          category: 'annotation',
+        });
+      }
+    }
+  }
+
+  // ---- 专业规则：图表一致性（表格行数与明细/重复行/房间清单一致性） ----
+  if (wants('table-consistency')) {
+    const tables = asArray(f.tables).filter(isPlainObject);
+    if (tables.length === 0) {
+      skipped.push({ rule_id: 'table-consistency', reason: 'facts 不含表格数据，跳过图表一致性检查' });
+    } else {
+      executed.push('table-consistency');
+      const problems = [];
+      const rooms = asArray(f.rooms).filter(isPlainObject);
+      const roomNames = new Set(rooms.map((r) => safeString(r.name).trim().toLowerCase()).filter(Boolean));
+      for (const t of tables) {
+        const handle = safeString(t.handle);
+        const rows = asArray(t.rows).filter(Array.isArray);
+        const rowCount = finiteNumber(t.row_count);
+        const colCount = finiteNumber(t.col_count);
+        if (rowCount !== null && rows.length > 0 && rows.length !== rowCount) {
+          problems.push({
+            handle, type: 'ROW_COUNT_MISMATCH', row_count: rowCount, rows_length: rows.length,
+          });
+        }
+        if (rows.length > 0 && colCount !== null && colCount > 0) {
+          const badCols = rows
+            .map((row, idx) => ({ idx, len: row.length }))
+            .filter((r) => r.len !== colCount);
+          if (badCols.length > 0) {
+            problems.push({
+              handle, type: 'COLUMN_COUNT_MISMATCH', col_count: colCount, rows: badCols.slice(0, 10),
+            });
+          }
+        }
+        const seen = new Map();
+        const duplicates = [];
+        rows.forEach((row, idx) => {
+          const cells = row.map((c) => safeString(c).trim().toLowerCase());
+          if (cells.every((c) => !c)) return;
+          const key = JSON.stringify(cells);
+          if (seen.has(key)) duplicates.push({ first_row: seen.get(key), duplicate_row: idx, cells: row });
+          else seen.set(key, idx);
+        });
+        if (duplicates.length > 0) {
+          problems.push({ handle, type: 'DUPLICATE_ROW', rows: duplicates.slice(0, 10) });
+        }
+        if (rooms.length > 0 && rows.length > 0) {
+          const flat = rows.map((row) => row.map((c) => safeString(c).trim().toLowerCase()));
+          const isRoomTable = flat.some((row) => row.some((c) => /房间|room|空间|space/.test(c)))
+            || flat.some((row) => row.some((c) => roomNames.has(c)));
+          if (isRoomTable) {
+            const listed = new Set();
+            const refsMissing = [];
+            for (let idx = 0; idx < flat.length; idx += 1) {
+              for (const cell of flat[idx]) {
+                if (roomNames.has(cell)) listed.add(cell);
+                else if (/^room[-_]/i.test(cell) && !roomNames.has(cell)) {
+                  refsMissing.push({ row: idx, value: cell });
+                }
+              }
+            }
+            const missingRooms = rooms
+              .map((r) => safeString(r.name).trim())
+              .filter((n) => n && !listed.has(n.toLowerCase()));
+            if (refsMissing.length > 0) {
+              problems.push({ handle, type: 'TABLE_ROOM_NOT_FOUND', rows: refsMissing.slice(0, 10) });
+            }
+            if (listed.size > 0 && missingRooms.length > 0) {
+              problems.push({ handle, type: 'ROOM_MISSING_IN_TABLE', rooms: missingRooms.slice(0, 20) });
+            }
+          }
+        }
+      }
+      if (problems.length > 0) {
+        pushIssue({
+          rule_id: 'table-consistency',
+          severity: 'warning',
+          message: `表格存在 ${problems.length} 处与明细/房间清单不一致`,
+          evidence: { count: problems.length, problems: problems.slice(0, 20) },
+          suggestion: '更新表格行/列数据并补齐或删除与当前图纸不一致的条目',
+          category: 'schedule',
+        });
+      }
+    }
+  }
+
+
+  // ---- P1-9: 标注避让（带坐标文字的估算包围盒重叠） ----
+  if (wants('annotation-collision')) {
+    const located = texts.filter((t) => {
+      const x = finiteNumber(t.x);
+      const y = finiteNumber(t.y);
+      return x !== null && y !== null && safeString(t.content).trim() !== '';
+    });
+    if (located.length < 2) {
+      skipped.push({ rule_id: 'annotation-collision', reason: 'facts 缺少足够带坐标/高度的文字，跳过标注避让判定' });
+    } else {
+      executed.push('annotation-collision');
+      const dupTol = finiteNumber(options.annotationTolerance) ?? 0.5;
+      const minRatio = Math.max(0, finiteNumber(options.annotationOverlapRatio) ?? 0.05);
+      const boxes = located.map((t) => {
+        const h = finiteNumber(t.height);
+        const hh = h !== null && h > 0 ? h : 3;
+        const chars = Array.from(safeString(t.content).trim()).length;
+        const ww = Math.max(hh, chars * hh * 0.65);
+        const x = finiteNumber(t.x);
+        const y = finiteNumber(t.y);
+        return { t, rect: [x, y, x + ww, y + hh] };
+      });
+      const collisions = [];
+      for (let i = 0; i < boxes.length; i += 1) {
+        for (let j = i + 1; j < boxes.length; j += 1) {
+          const a = boxes[i];
+          const b = boxes[j];
+          const ca = safeString(a.t.content).trim().toLowerCase();
+          const cb = safeString(b.t.content).trim().toLowerCase();
+          if (ca === cb) {
+            const dx = Math.abs(finiteNumber(a.t.x) - finiteNumber(b.t.x));
+            const dy = Math.abs(finiteNumber(a.t.y) - finiteNumber(b.t.y));
+            if (dx <= dupTol && dy <= dupTol) continue; // 交给 annotation-duplicate
+          }
+          const ia = overlapArea(a.rect, b.rect);
+          if (ia <= 0) continue;
+          const minArea = Math.min(bboxArea(a.rect), bboxArea(b.rect));
+          const ratio = minArea > 0 ? ia / minArea : 0;
+          if (ratio < minRatio) continue;
+          collisions.push({
+            overlap_ratio: Math.round(ratio * 1000) / 1000,
+            a: {
+              handle: safeString(a.t.handle), layer: safeString(a.t.layer),
+              x: finiteNumber(a.t.x), y: finiteNumber(a.t.y),
+              content: safeString(a.t.content).slice(0, 60),
+            },
+            b: {
+              handle: safeString(b.t.handle), layer: safeString(b.t.layer),
+              x: finiteNumber(b.t.x), y: finiteNumber(b.t.y),
+              content: safeString(b.t.content).slice(0, 60),
+            },
+          });
+        }
+      }
+      if (collisions.length > 0) {
+        pushIssue({
+          rule_id: 'annotation-collision',
+          severity: 'warning',
+          message: `${collisions.length} 处标注文字包围盒重叠，存在遮挡风险`,
+          evidence: { count: collisions.length, min_overlap_ratio: minRatio, collisions: collisions.slice(0, 20) },
+          suggestion: '移动/偏移重叠标注或调整引线位置，保持文字间距',
+          category: 'annotation',
+        });
+      }
+    }
+  }
+
+  // ---- P1-9: 尺寸链校验（零值/无效测量、重复尺寸线段） ----
+  if (wants('dimension-chain')) {
+    const dims = asArray(f.dimensions).filter(isPlainObject);
+    if (dims.length === 0) {
+      skipped.push({ rule_id: 'dimension-chain', reason: 'facts 不含尺寸标注明细，跳过尺寸链校验' });
+    } else {
+      executed.push('dimension-chain');
+      const problems = [];
+      const spanTol = finiteNumber(options.dimensionTolerance) ?? 0.5;
+      const spans = [];
+      for (const d of dims) {
+        const handle = safeString(d.handle);
+        const measured = finiteNumber(d.measured);
+        const textOverride = safeString(d.text).trim();
+        if (measured === null || measured <= 0) {
+          if (!textOverride) {
+            problems.push({ handle, type: 'INVALID_MEASUREMENT', measured, text: textOverride || null });
+          }
+        }
+        const g = asObject(d.geometry);
+        const start = Array.isArray(d.start) ? d.start : (Array.isArray(g.start) ? g.start : null);
+        const end = Array.isArray(d.end) ? d.end : (Array.isArray(g.end) ? g.end : null);
+        if (start && end && start.length >= 2 && end.length >= 2) {
+          const x1 = finiteNumber(start[0]); const y1 = finiteNumber(start[1]);
+          const x2 = finiteNumber(end[0]); const y2 = finiteNumber(end[1]);
+          if ([x1, y1, x2, y2].every((v) => v !== null)) {
+            const horizontal = Math.abs(x2 - x1) >= Math.abs(y2 - y1);
+            spans.push({
+              handle, layer: safeString(d.layer), horizontal,
+              min: horizontal ? Math.min(x1, x2) : Math.min(y1, y2),
+              max: horizontal ? Math.max(x1, x2) : Math.max(y1, y2),
+              coord: horizontal ? y1 : x1,
+            });
+          }
+        }
+      }
+      for (let i = 0; i < spans.length; i += 1) {
+        for (let j = i + 1; j < spans.length; j += 1) {
+          const a = spans[i];
+          const b = spans[j];
+          if (a.horizontal !== b.horizontal || a.layer !== b.layer) continue;
+          if (Math.abs(a.min - b.min) <= spanTol && Math.abs(a.max - b.max) <= spanTol
+            && Math.abs(a.coord - b.coord) <= spanTol) {
+            problems.push({ type: 'DUPLICATE_SPAN', a: a.handle, b: b.handle, min: a.min, max: a.max });
+          }
+        }
+      }
+      if (problems.length > 0) {
+        pushIssue({
+          rule_id: 'dimension-chain',
+          severity: 'warning',
+          message: `尺寸链存在 ${problems.length} 处无效/重复标注`,
+          evidence: { count: problems.length, problems: problems.slice(0, 20) },
+          suggestion: '核对尺寸链数值与起止点，删除重复或零值尺寸标注',
+          category: 'annotation',
+        });
+      }
+    }
+  }
+
+  // ---- P1-9: 轴号完整性（编号/字母连续、无重复） ----
+  if (wants('axis-number')) {
+    const grids = asArray(f.grids).filter(isPlainObject);
+    if (grids.length === 0) {
+      skipped.push({ rule_id: 'axis-number', reason: 'facts 缺少轴网数据，跳过轴号校验' });
+    } else {
+      executed.push('axis-number');
+      const problems = [];
+      const seenNames = new Set();
+      for (const g of grids) {
+        const name = safeString(g.name).trim().toUpperCase();
+        if (!name) continue;
+        if (seenNames.has(name)) problems.push({ type: 'DUPLICATE_AXIS', name });
+        else seenNames.add(name);
+      }
+      const numeric = grids.filter((g) => /^\d+$/.test(safeString(g.name).trim())).map((g) => Number(safeString(g.name).trim()));
+      if (numeric.length > 0) {
+        const set = new Set(numeric);
+        const min = Math.min(...numeric);
+        const max = Math.max(...numeric);
+        const missing = [];
+        for (let n = Math.max(1, min); n <= max; n += 1) if (!set.has(n)) missing.push(String(n));
+        if (missing.length > 0) problems.push({ type: 'MISSING_NUMERIC_AXIS', missing, range: [min, max] });
+      }
+      const letters = grids.filter((g) => /^[A-Z]+$/.test(safeString(g.name).trim().toUpperCase()));
+      if (letters.length > 0) {
+        const idx = (s) => {
+          let n = 0;
+          for (const ch of s) n = n * 26 + (ch.charCodeAt(0) - 64);
+          return n;
+        };
+        const toLetters = (n) => {
+          let out = '';
+          while (n > 0) { const r = (n - 1) % 26; out = String.fromCharCode(65 + r) + out; n = Math.floor((n - 1) / 26); }
+          return out;
+        };
+        const vals = letters.map((g) => idx(safeString(g.name).trim().toUpperCase()));
+        const set = new Set(vals);
+        const min = Math.min(...vals);
+        const max = Math.max(...vals);
+        if (max - min <= 200) {
+          const missing = [];
+          for (let n = min; n <= max; n += 1) if (!set.has(n)) missing.push(toLetters(n));
+          if (missing.length > 0) problems.push({ type: 'MISSING_LETTER_AXIS', missing, range: [toLetters(min), toLetters(max)] });
+        }
+      }
+      // 同方向坐标重叠（同位置重复轴号）
+      const byDir = new Map();
+      for (const g of grids) {
+        const dir = safeString(g.direction);
+        const coord = finiteNumber(g.coordinate);
+        if (!dir || coord === null) continue;
+        const key = dir;
+        if (!byDir.has(key)) byDir.set(key, []);
+        byDir.get(key).push({ name: safeString(g.name), coord });
+      }
+      for (const [dir, list] of byDir.entries()) {
+        const tol = finiteNumber(options.axisTolerance) ?? 0.5;
+        for (let i = 0; i < list.length; i += 1) {
+          for (let j = i + 1; j < list.length; j += 1) {
+            if (Math.abs(list[i].coord - list[j].coord) <= tol) {
+              problems.push({ type: 'DUPLICATE_AXIS_COORD', direction: dir, a: list[i].name, b: list[j].name, coordinate: list[i].coord });
+            }
+          }
+        }
+      }
+      if (problems.length > 0) {
+        pushIssue({
+          rule_id: 'axis-number',
+          severity: 'warning',
+          message: `轴号存在 ${problems.length} 处断号/重复`,
+          evidence: { count: problems.length, axis_count: grids.length, problems: problems.slice(0, 20) },
+          suggestion: '补齐缺失轴号或修正重复轴号，保持数字/字母连续',
+          category: 'annotation',
+        });
+      }
+    }
+  }
+
+  // ---- P1-9: 房间名称与面积标注（面积文字与轮廓面积一致性） ----
+  if (wants('room-area')) {
+    const rooms = asArray(f.rooms).filter(isPlainObject);
+    if (rooms.length === 0) {
+      skipped.push({ rule_id: 'room-area', reason: 'facts 缺少房间数据，跳过房间名称/面积一致性检查' });
+    } else {
+      executed.push('room-area');
+      const sourceObj = asObject(f.source);
+      const mmPerUnit = finiteNumber(sourceObj.mm_per_unit);
+      const units = safeString(sourceObj.units);
+      const areaTol = finiteNumber(options.roomAreaTolerance);
+      const problems = [];
+      const areaTextRe = /(?:面积|area)?\s*[:：]?\s*(\d+(?:\.\d+)?)\s*(?:㎡|m²|m2|平方米)/i;
+      for (const r of rooms) {
+        const area = finiteNumber(r.area);
+        if (area === null || area <= 0) {
+          problems.push({ handle: safeString(r.handle), type: 'INVALID_ROOM_AREA', area });
+          continue;
+        }
+        const expectedM2 = mmPerUnit !== null && mmPerUnit > 0
+          ? (area * mmPerUnit * mmPerUnit) / 1e6
+          : (units === 'm' ? area : null);
+        const bbox = rectOfBBox(r.bbox);
+        const labels = texts.filter((t) => {
+          if (!/㎡|m²|m2|面积/i.test(safeString(t.content))) return false;
+          if (!bbox) return false;
+          const x = finiteNumber(t.x); const y = finiteNumber(t.y);
+          return x !== null && y !== null && pointInBBox(x, y, bbox);
+        });
+        for (const t of labels) {
+          const m = safeString(t.content).match(areaTextRe);
+          if (!m) continue;
+          const labelVal = Number(m[1]);
+          if (!Number.isFinite(labelVal)) continue;
+          if (expectedM2 === null) continue;
+          const tol = areaTol !== null ? areaTol : Math.max(0.2, Math.abs(expectedM2) * 0.05);
+          if (Math.abs(labelVal - expectedM2) > tol) {
+            problems.push({
+              handle: safeString(r.handle),
+              type: 'ROOM_AREA_MISMATCH',
+              room: safeString(r.name),
+              label_text: safeString(t.content).slice(0, 60),
+              label_area: labelVal,
+              polygon_area_m2: Math.round(expectedM2 * 100) / 100,
+              tolerance: tol,
+            });
+          }
+        }
+      }
+      if (problems.length > 0) {
+        pushIssue({
+          rule_id: 'room-area',
+          severity: 'warning',
+          message: `房间面积标注存在 ${problems.length} 处异常或不一致`,
+          evidence: { count: problems.length, problems: problems.slice(0, 20) },
+          suggestion: '按房间闭合边界重新计算面积并更新房间名/面积标注',
+          category: 'annotation',
+        });
+      }
+    }
+  }
+
+  // ---- P1-9: 门窗编号（缺失/重复） ----
+  if (wants('opening-number')) {
+    const openings = [
+      ...asArray(f.doors).filter(isPlainObject).map((d) => ({ ...d, kind: 'door' })),
+      ...asArray(f.windows).filter(isPlainObject).map((w) => ({ ...w, kind: 'window' })),
+    ];
+    if (openings.length === 0) {
+      skipped.push({ rule_id: 'opening-number', reason: 'facts 缺少门窗数据，跳过门窗编号校验' });
+    } else {
+      executed.push('opening-number');
+      const missing = [];
+      const byNo = new Map();
+      for (const o of openings) {
+        const no = safeString(o.number).trim();
+        if (!no) {
+          missing.push({ handle: safeString(o.handle), kind: o.kind, type: safeString(o.type), layer: safeString(o.layer) });
+          continue;
+        }
+        const key = no.toUpperCase();
+        if (!byNo.has(key)) byNo.set(key, []);
+        byNo.get(key).push(safeString(o.handle));
+      }
+      const duplicates = [];
+      for (const [number, handles] of byNo.entries()) {
+        if (handles.length > 1) duplicates.push({ number, handles });
+      }
+      if (missing.length > 0 || duplicates.length > 0) {
+        pushIssue({
+          rule_id: 'opening-number',
+          severity: 'warning',
+          message: `门窗编号缺失 ${missing.length} 个、重复 ${duplicates.length} 组`,
+          evidence: { missing: missing.slice(0, 20), duplicates: duplicates.slice(0, 20) },
+          suggestion: '为每个门窗块补充唯一编号（编号/型号属性或 M####/C#### 块名）',
+          category: 'annotation',
+        });
+      }
+    }
+  }
+
+  // ---- P1-9: 标高标注（非法/重复） ----
+  if (wants('elevation-annotation')) {
+    const elevations = asArray(f.elevations).filter(isPlainObject);
+    const elevTexts = texts.filter((t) => /(elev|标高|level)/i.test(safeString(t.layer))
+      || /^[±+]?\s*\d+\.\d{2,3}\s*m?$/.test(safeString(t.content).trim())
+      || safeString(t.content).includes('%%p'));
+    if (elevations.length === 0 && elevTexts.length === 0) {
+      skipped.push({ rule_id: 'elevation-annotation', reason: 'facts 缺少标高数据，跳过标高标注校验' });
+    } else {
+      executed.push('elevation-annotation');
+      const problems = [];
+      for (const el of elevations) {
+        const value = finiteNumber(el.value);
+        if (value === null) {
+          problems.push({ handle: safeString(el.handle), type: 'INVALID_ELEVATION', text: safeString(el.text) });
+        }
+      }
+      const malformed = elevTexts.filter((t) => {
+        const raw = safeString(t.content).trim();
+        const hasHint = /(elev|标高|level)/i.test(safeString(t.layer)) || /标高|±|%%p/i.test(raw);
+        if (!hasHint) return false;
+        const m = raw.replace(/%%[pP]/g, '+').match(/(?:±|\+|-)?\s*\d+\.\d{2,3}/);
+        return !m;
+      });
+      for (const t of malformed) {
+        problems.push({ handle: safeString(t.handle), type: 'MALFORMED_ELEVATION', text: safeString(t.content).slice(0, 60) });
+      }
+      const locTol = finiteNumber(options.annotationTolerance) ?? 0.5;
+      for (let i = 0; i < elevations.length; i += 1) {
+        for (let j = i + 1; j < elevations.length; j += 1) {
+          const a = elevations[i]; const b = elevations[j];
+          const ax = finiteNumber(a.x); const ay = finiteNumber(a.y);
+          const bx = finiteNumber(b.x); const by = finiteNumber(b.y);
+          if (ax === null || ay === null || bx === null || by === null) continue;
+          if (Math.abs(ax - bx) <= locTol && Math.abs(ay - by) <= locTol
+            && Math.abs((finiteNumber(a.value) ?? 0) - (finiteNumber(b.value) ?? 0)) > 1e-6) {
+            problems.push({
+              handle: safeString(a.handle), type: 'CONFLICTING_ELEVATION',
+              a: finiteNumber(a.value), b: finiteNumber(b.value), b_handle: safeString(b.handle),
+            });
+          }
+        }
+      }
+      if (problems.length > 0) {
+        pushIssue({
+          rule_id: 'elevation-annotation',
+          severity: 'warning',
+          message: `标高标注存在 ${problems.length} 处异常`,
+          evidence: { count: problems.length, problems: problems.slice(0, 20) },
+          suggestion: '核对标高文字格式（如 ±0.000）并消除同位置冲突标高',
+          category: 'annotation',
+        });
+      }
+    }
+  }
+
+  // ---- P1-9: 材料表/门窗表/设备表/目录完整性 ----
+  if (wants('schedule-completeness')) {
+    const tables = asArray(f.tables).filter(isPlainObject);
+    if (tables.length === 0) {
+      skipped.push({ rule_id: 'schedule-completeness', reason: 'facts 不含表格数据，跳过材料表/门窗表/设备表完整性检查' });
+    } else {
+      executed.push('schedule-completeness');
+      const problems = [];
+      const classified = tables.map((t) => ({ table: t, cls: classifyScheduleTable(t) })).filter((x) => x.cls);
+      const openingNumbers = new Set([
+        ...asArray(f.doors).map((d) => safeString(d.number).trim().toUpperCase()),
+        ...asArray(f.windows).map((w) => safeString(w.number).trim().toUpperCase()),
+      ].filter(Boolean));
+      for (const { table, cls } of classified) {
+        const handle = safeString(table.handle);
+        if (cls.problems.length > 0) {
+          for (const p of cls.problems) problems.push({ handle, schedule_type: cls.type, ...p });
+        }
+        if (cls.type === 'door_window' && cls.dataRows.length > 0 && openingNumbers.size > 0) {
+          const listed = new Set(cls.numberValues.map((s) => s.toUpperCase()).filter(Boolean));
+          const missingInSchedule = Array.from(openingNumbers).filter((n) => !listed.has(n));
+          const notFound = Array.from(listed).filter((n) => !openingNumbers.has(n));
+          if (missingInSchedule.length > 0) {
+            problems.push({ handle, schedule_type: cls.type, type: 'OPENING_MISSING_IN_SCHEDULE', numbers: missingInSchedule.slice(0, 20) });
+          }
+          if (notFound.length > 0) {
+            problems.push({ handle, schedule_type: cls.type, type: 'SCHEDULE_OPENING_NOT_FOUND', numbers: notFound.slice(0, 20) });
+          }
+        }
+      }
+      if (problems.length > 0) {
+        pushIssue({
+          rule_id: 'schedule-completeness',
+          severity: 'warning',
+          message: `专业表格存在 ${problems.length} 处完整性/一致性问题`,
+          evidence: { count: problems.length, classified_tables: classified.map((x) => ({ handle: safeString(x.table.handle), type: x.cls.type })), problems: problems.slice(0, 20) },
+          suggestion: '补齐表头字段/数据行，并确保门窗表编号与图中门窗一致',
+          category: 'schedule',
+        });
+      }
+    }
+  }
+
+  // ---- P1-9: 图签字段完整性 ----
+  if (wants('titleblock-fields')) {
+    const frames = asArray(f.frames).filter(isPlainObject);
+    const withTb = frames.filter((fr) => isPlainObject(fr.titleblock) && Object.keys(fr.titleblock).length > 0);
+    if (withTb.length === 0) {
+      skipped.push({ rule_id: 'titleblock-fields', reason: 'facts 缺少图签字段（titleblock），跳过图签字段校验' });
+    } else {
+      executed.push('titleblock-fields');
+      const groups = Array.isArray(options.titleblockRequiredFields) && options.titleblockRequiredFields.length > 0
+        ? options.titleblockRequiredFields.map((k) => ({ key: String(k), re: TITLEBLOCK_RULE_FIELDS.find((g) => g.key === String(k))?.re || new RegExp(String(k), 'i') }))
+        : TITLEBLOCK_RULE_FIELDS;
+      const problems = [];
+      for (const fr of withTb) {
+        const entries = Object.entries(asObject(fr.titleblock));
+        const missing = groups.filter((g) => !entries.some(([k, v]) => g.re.test(k) && safeString(v).trim() !== ''))
+          .map((g) => g.key);
+        if (missing.length > 0) {
+          problems.push({
+            frame_handle: safeString(fr.handle) || safeString(fr.name),
+            frame_name: safeString(fr.name),
+            missing,
+          });
+        }
+      }
+      if (problems.length > 0) {
+        pushIssue({
+          rule_id: 'titleblock-fields',
+          severity: 'warning',
+          message: `${problems.length} 个图框图签缺少必填字段`,
+          evidence: { count: problems.length, frames: problems.slice(0, 20) },
+          suggestion: '补齐图签的图名/图号/比例/日期/设计/审核等字段',
+          category: 'titleblock',
+        });
+      }
+    }
+  }
+
+  // ---- P1-9: 图纸目录与图框一致性 ----
+  if (wants('drawing-catalog')) {
+    const tables = asArray(f.tables).filter(isPlainObject);
+    const catalogs = tables.map((t) => ({ table: t, cls: classifyScheduleTable(t) }))
+      .filter((x) => x.cls && x.cls.type === 'catalog');
+    if (catalogs.length === 0) {
+      skipped.push({ rule_id: 'drawing-catalog', reason: 'facts 未识别到图纸目录表，跳过目录校验' });
+    } else {
+      executed.push('drawing-catalog');
+      const problems = [];
+      const frameNumbers = new Set(asArray(f.frames).filter(isPlainObject)
+        .map((fr) => safeString(asObject(fr.titleblock).number).trim().toUpperCase()).filter(Boolean));
+      for (const { table, cls } of catalogs) {
+        const handle = safeString(table.handle);
+        for (const p of cls.problems) problems.push({ handle, ...p });
+        const seen = new Set();
+        for (const val of cls.numberValues) {
+          const key = val.trim().toUpperCase();
+          if (!key) continue;
+          if (seen.has(key)) problems.push({ handle, type: 'DUPLICATE_CATALOG_NUMBER', number: key });
+          else seen.add(key);
+        }
+        if (frameNumbers.size > 0 && cls.numberValues.length > 0) {
+          const listed = new Set(cls.numberValues.map((s) => s.trim().toUpperCase()).filter(Boolean));
+          const listedNotFramed = Array.from(listed).filter((n) => !frameNumbers.has(n));
+          const framedNotListed = Array.from(frameNumbers).filter((n) => !listed.has(n));
+          if (listedNotFramed.length > 0) problems.push({ handle, type: 'CATALOG_NOT_IN_FRAMES', numbers: listedNotFramed.slice(0, 20) });
+          if (framedNotListed.length > 0) problems.push({ handle, type: 'FRAME_MISSING_IN_CATALOG', numbers: framedNotListed.slice(0, 20) });
+        }
+      }
+      if (problems.length > 0) {
+        pushIssue({
+          rule_id: 'drawing-catalog',
+          severity: 'warning',
+          message: `图纸目录存在 ${problems.length} 处不完整/不一致`,
+          evidence: { count: problems.length, problems: problems.slice(0, 20) },
+          suggestion: '补齐目录表图号/图名，并与各图框图号保持一致',
+          category: 'schedule',
+        });
+      }
+    }
+  }
+
+  // ---- P1-9: 视口布局（布局视口存在性/尺寸/锁定） ----
+  if (wants('viewport-layout')) {
+    const layoutList = asArray(f.layouts).map((l) => (typeof l === 'string' ? { name: l } : asObject(l)))
+      .filter((l) => safeString(l.name) !== '');
+    const viewports = asArray(f.viewports).filter(isPlainObject);
+    if (layoutList.length === 0 && viewports.length === 0) {
+      skipped.push({ rule_id: 'viewport-layout', reason: 'facts 缺少布局/视口数据，跳过视口布局校验' });
+    } else {
+      executed.push('viewport-layout');
+      const problems = [];
+      const paperViewports = viewports.filter((v) => Math.round(finiteNumber(v.id) ?? 0) !== 1);
+      for (const l of layoutList) {
+        const name = safeString(l.name);
+        if (name.toLowerCase() === 'model') continue;
+        const vps = paperViewports.filter((v) => safeString(v.layout).toLowerCase() === name.toLowerCase());
+        if (vps.length === 0) {
+          problems.push({ layout: name, type: 'LAYOUT_NO_VIEWPORT' });
+        }
+      }
+      for (const v of paperViewports) {
+        const layout = safeString(v.layout);
+        const w = finiteNumber(v.width) ?? 0;
+        const h = finiteNumber(v.height) ?? 0;
+        if (w <= 0 || h <= 0) {
+          problems.push({ layout, handle: safeString(v.handle), type: 'INVALID_VIEWPORT_SIZE', width: w, height: h });
+        }
+        if (v.locked === false) {
+          problems.push({ layout, handle: safeString(v.handle), type: 'VIEWPORT_UNLOCKED' });
+        }
+      }
+      if (problems.length > 0) {
+        pushIssue({
+          rule_id: 'viewport-layout',
+          severity: 'warning',
+          message: `视口布局存在 ${problems.length} 处缺失/未锁定/尺寸异常`,
+          evidence: { count: problems.length, layouts: layoutList.map((l) => safeString(l.name)), problems: problems.slice(0, 20) },
+          suggestion: '为出图布局创建视口、设置比例并锁定；复核视口尺寸',
+          category: 'layout',
+        });
+      }
+    }
+  }
+
   return {
     issues,
     summary: { ...summarizeIssues(issues), rules_executed: executed, skipped },
@@ -718,6 +1896,19 @@ export async function drawingCheckRules(params = {}) {
     allowedLayers: params.allowedLayers,
     minLineweight: params.minLineweight,
     maxLineweight: params.maxLineweight,
+    closureTolerance: params.closureTolerance,
+    minOverlapRatio: params.minOverlapRatio,
+    bounds: params.bounds,
+    container: params.container,
+    boundsTolerance: params.boundsTolerance,
+    openingTolerance: params.openingTolerance,
+    pipeTolerance: params.pipeTolerance,
+    annotationTolerance: params.annotationTolerance,
+    annotationOverlapRatio: params.annotationOverlapRatio,
+    roomAreaTolerance: params.roomAreaTolerance,
+    dimensionTolerance: params.dimensionTolerance,
+    axisTolerance: params.axisTolerance,
+    titleblockRequiredFields: params.titleblockRequiredFields,
   });
   const issues = [...basic.issues];
   let atValidate = { available: false, reason: '未请求（includeAtValidate=false）' };
@@ -752,6 +1943,393 @@ export async function drawingCheckRules(params = {}) {
     note: '内置基础规则为确定性 JS 实现；专业规则包（at-validate profile）需 includeAtValidate=true 或外部规则引擎',
   };
   return structuredResult(payload);
+}
+
+// =============================================================================
+// 3b) drawing_annotation_plan — 标注/表格/图框/布局出图深化计划（纯 JS，只读）
+// =============================================================================
+
+function formatElevation(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return null;
+  const abs = Math.abs(n).toFixed(3);
+  if (Math.abs(n) < 0.0005) return `±${abs}`;
+  return `${n > 0 ? '+' : '-'}${abs}`;
+}
+
+function roomAreaM2(area, source) {
+  const n = finiteNumber(area);
+  if (n === null || n <= 0) return null;
+  const mmPerUnit = finiteNumber(asObject(source).mm_per_unit);
+  if (mmPerUnit !== null && mmPerUnit > 0) return (n * mmPerUnit * mmPerUnit) / 1e6;
+  if (safeString(asObject(source).units) === 'm') return n;
+  return null;
+}
+
+/**
+ * 基于 facts 生成标注/图框/表格/视口出图深化计划，并给出避让后的标注位置。
+ * 仅返回确定性计划与校验结果，不修改图纸、不执行 LISP。
+ */
+export function planDrawingAnnotations(facts, options = {}) {
+  const f = asObject(facts);
+  const source = asObject(f.source);
+  const texts = asArray(f.texts).filter(isPlainObject);
+  const frames = asArray(f.frames).filter(isPlainObject);
+  const rooms = asArray(f.rooms).filter(isPlainObject);
+  const doors = asArray(f.doors).filter(isPlainObject);
+  const windows = asArray(f.windows).filter(isPlainObject);
+  const grids = asArray(f.grids).filter(isPlainObject);
+  const defaultHeight = finiteNumber(options.textHeight) ?? finiteNumber(options.labelHeight) ?? 3.5;
+  const occupancy = [];
+  const placements = [];
+
+  const rectFor = (x, y, content, height) => {
+    const hh = height > 0 ? height : defaultHeight;
+    const chars = Math.max(1, Array.from(String(content || '')).length);
+    const ww = Math.max(hh, chars * hh * 0.65);
+    return [x, y, x + ww, y + hh];
+  };
+  for (const t of texts) {
+    const x = finiteNumber(t.x);
+    const y = finiteNumber(t.y);
+    if (x === null || y === null) continue;
+    occupancy.push({
+      handle: safeString(t.handle),
+      rect: rectFor(x, y, safeString(t.content), finiteNumber(t.height) ?? defaultHeight),
+    });
+  }
+  const frameBBox = (() => {
+    for (const fr of frames) {
+      const b = rectOfBBox(fr.bbox);
+      if (b) return b;
+    }
+    if (rooms.length > 0) {
+      const rects = rooms.map((r) => rectOfBBox(r.bbox)).filter(Boolean);
+      if (rects.length > 0) {
+        return [
+          Math.min(...rects.map((r) => r[0])), Math.min(...rects.map((r) => r[1])),
+          Math.max(...rects.map((r) => r[2])), Math.max(...rects.map((r) => r[3])),
+        ];
+      }
+    }
+    return null;
+  })();
+
+  const place = (kind, content, anchor, meta = {}) => {
+    if (!anchor || !content) return null;
+    const h = finiteNumber(meta.height) ?? defaultHeight;
+    const ax = finiteNumber(anchor.x);
+    const ay = finiteNumber(anchor.y);
+    if (ax === null || ay === null) return null;
+    const base = rectFor(ax, ay, content, h);
+    const w = base[2] - base[0];
+    const hh = base[3] - base[1];
+    const offsets = [
+      [0, 0], [0, hh * 2], [0, -hh * 2], [w + hh, 0], [-w - hh, 0],
+      [0, hh * 4], [0, -hh * 4], [w + hh, hh * 2], [-w - hh, hh * 2],
+    ];
+    let best = null;
+    let originalHits = [];
+    for (const [dx, dy] of offsets) {
+      const rect = [base[0] + dx, base[1] + dy, base[2] + dx, base[3] + dy];
+      const hits = occupancy.filter((o) => overlapArea(rect, o.rect) > 0);
+      if (dx === 0 && dy === 0) originalHits = hits;
+      const overlap = hits.reduce((sum, o) => sum + overlapArea(rect, o.rect), 0);
+      const outside = frameBBox && (rect[0] < frameBBox[0] || rect[1] < frameBBox[1]
+        || rect[2] > frameBBox[2] || rect[3] > frameBBox[3]) ? 1 : 0;
+      const score = overlap * 1000 + outside;
+      if (!best || score < best.score) {
+        best = { dx, dy, rect, hits, score };
+      }
+      if (score === 0) break;
+    }
+    const avoided = Array.from(new Set([
+      ...originalHits.map((o) => o.handle),
+      ...best.hits.map((o) => o.handle),
+    ])).filter(Boolean);
+    occupancy.push({ handle: `planned:${kind}:${placements.length + 1}`, rect: best.rect });
+    const item = {
+      kind,
+      text: String(content),
+      layer: safeString(meta.layer) || null,
+      target_handle: safeString(meta.target_handle) || null,
+      position: [Math.round((ax + best.dx) * 1e6) / 1e6, Math.round((ay + best.dy) * 1e6) / 1e6],
+      bbox: best.rect.map((n) => Math.round(n * 1e6) / 1e6),
+      text_height: h,
+      shift: [Math.round(best.dx * 1e6) / 1e6, Math.round(best.dy * 1e6) / 1e6],
+      avoided_handles: avoided,
+      collision: originalHits.length > 0 || best.hits.length > 0,
+      status: (best.dx !== 0 || best.dy !== 0) ? 'shifted' : 'planned',
+      ...meta.extra,
+    };
+    placements.push(item);
+    return item;
+  };
+
+  // 房间名 + 面积
+  for (const r of rooms) {
+    const b = rectOfBBox(r.bbox);
+    if (!b) continue;
+    const name = safeString(r.name).trim();
+    const baseName = !name || /^ROOM-/i.test(name) ? '房间' : name.replace(/\s*\d+(?:\.\d+)?\s*(?:㎡|m²|m2|平方米)\s*$/i, '').trim();
+    const m2 = roomAreaM2(r.area, source);
+    const content = m2 !== null ? `${baseName || '房间'} ${m2.toFixed(2)}㎡` : (baseName || '房间');
+    place('room_label', content, { x: (b[0] + b[2]) / 2, y: (b[1] + b[3]) / 2 }, {
+      layer: safeString(r.layer) || 'ROOM-TEXT',
+      target_handle: safeString(r.handle),
+      extra: { room_id: safeString(r.id), area_m2: m2 === null ? null : Math.round(m2 * 100) / 100 },
+    });
+    // 尺寸链：水平宽度 + 垂直高度
+    const width = b[2] - b[0];
+    const height = b[3] - b[1];
+    place('dimension_chain', fmtNum(width) ?? '', { x: b[0], y: b[1] - defaultHeight * 3 }, {
+      layer: 'DIM', target_handle: safeString(r.handle), extra: { axis: 'horizontal', value: width },
+    });
+    place('dimension_chain', fmtNum(height) ?? '', { x: b[0] - defaultHeight * 6, y: b[1] }, {
+      layer: 'DIM', target_handle: safeString(r.handle), extra: { axis: 'vertical', value: height },
+    });
+  }
+
+  // 轴号
+  for (const g of grids) {
+    const name = safeString(g.name).trim();
+    if (!name) continue;
+    const coord = finiteNumber(g.coordinate);
+    const base = frameBBox || [0, 0, 0, 0];
+    let anchor;
+    if (safeString(g.direction) === 'vertical') {
+      anchor = { x: coord ?? base[1], y: base[3] + defaultHeight * 3 };
+    } else if (safeString(g.direction) === 'horizontal') {
+      anchor = { x: base[0] - defaultHeight * 8, y: coord ?? base[1] };
+    } else {
+      anchor = { x: coord ?? base[0], y: base[3] + defaultHeight * 3 };
+    }
+    place('axis_number', name, anchor, {
+      layer: safeString(g.layer) || 'AXIS',
+      target_handle: safeString(g.handle),
+      extra: { direction: safeString(g.direction) || null, coordinate: coord },
+    });
+  }
+
+  // 门窗编号
+  const openingSeq = { door: 0, window: 0 };
+  for (const [kind, list] of [['door', doors], ['window', windows]]) {
+    for (const o of list) {
+      const idx = openingSeq[kind] + 1;
+      openingSeq[kind] = idx;
+      const width = finiteNumber(o.width);
+      const existing = safeString(o.number).trim();
+      const auto = kind === 'door'
+        ? `M${String(Math.round(width ?? 900)).padStart(4, '0')}`
+        : `C${String(Math.round(width ?? 900)).padStart(4, '0')}`;
+      const content = existing || `${auto}${idx > 1 ? `-${idx}` : ''}`;
+      const p = pointOfItem(o);
+      if (!p) continue;
+      const anchor = { x: p.x, y: p.y };
+      place('opening_number', content, anchor, {
+        layer: kind === 'door' ? 'DOOR-TEXT' : 'WINDOW-TEXT',
+        target_handle: safeString(o.handle),
+        extra: { opening_kind: kind, auto_generated: !existing, width: width ?? null },
+      });
+    }
+  }
+
+  // 标高
+  const elevSources = [];
+  for (const el of asArray(f.elevations).filter(isPlainObject)) {
+    elevSources.push({ value: finiteNumber(el.value), x: finiteNumber(el.x), y: finiteNumber(el.y), handle: safeString(el.handle), existing: true });
+  }
+  if (Array.isArray(options.elevations)) {
+    for (const raw of options.elevations) {
+      const obj = isPlainObject(raw) ? raw : { value: raw };
+      elevSources.push({
+        value: finiteNumber(obj.value ?? obj.elevation),
+        x: finiteNumber(obj.x),
+        y: finiteNumber(obj.y),
+        handle: safeString(obj.handle),
+        existing: false,
+      });
+    }
+  }
+  const elevBase = frameBBox ? { x: frameBBox[0] + defaultHeight * 6, y: frameBBox[1] + frameBBox[3] / 2 } : { x: 0, y: 0 };
+  const seenElev = new Set();
+  for (const el of elevSources) {
+    const text = formatElevation(el.value);
+    if (!text || seenElev.has(text)) continue;
+    seenElev.add(text);
+    const anchor = (el.x !== null && el.y !== null) ? { x: el.x, y: el.y } : elevBase;
+    place('elevation_mark', text, anchor, {
+      layer: 'ELEV',
+      target_handle: el.handle,
+      extra: { elevation: el.value, existing: el.existing },
+    });
+  }
+
+  // 表格：材料表/门窗表/设备表/目录
+  const tables = asArray(f.tables).filter(isPlainObject);
+  const classified = tables.map((t) => ({ table: t, cls: classifyScheduleTable(t) })).filter((x) => x.cls);
+  const scheduleTypes = ['material', 'door_window', 'equipment'];
+  const requested = Array.isArray(options.schedules) ? new Set(options.schedules.map(String)) : new Set();
+  const schedules = [];
+  for (const { table, cls } of classified) {
+    schedules.push({
+      schedule_type: cls.type,
+      handle: safeString(table.handle),
+      row_count: asArray(table.rows).length,
+      data_row_count: cls.dataRows.length,
+      columns: cls.headers || [],
+      problems: cls.problems,
+      status: cls.problems.length > 0 ? 'needs_fix' : 'ok',
+    });
+  }
+  for (const type of scheduleTypes) {
+    if (requested.has(type) && !classified.some((x) => x.cls.type === type)) {
+      const suggestedColumns = type === 'door_window'
+        ? ['编号', '宽', '高', '数量']
+        : ['名称', '型号/规格', '单位', '数量'];
+      schedules.push({ schedule_type: type, handle: null, row_count: 0, data_row_count: 0, columns: [], problems: [{ type: 'EMPTY_SCHEDULE' }], status: 'missing', suggested_columns: suggestedColumns });
+    }
+  }
+
+  // 图签字段
+  const titleblockRequired = Array.isArray(options.titleblockRequiredFields) && options.titleblockRequiredFields.length > 0
+    ? options.titleblockRequiredFields.map(String)
+    : TITLEBLOCK_RULE_FIELDS.map((g) => g.key);
+  const titleblock = frames.map((fr) => {
+    const tb = asObject(fr.titleblock);
+    const entries = Object.entries(tb);
+    const present = {};
+    for (const [k, v] of entries) present[k] = safeString(v);
+    const missing = titleblockRequired.filter((key) => {
+      const g = TITLEBLOCK_RULE_FIELDS.find((x) => x.key === key);
+      const re = g ? g.re : new RegExp(key, 'i');
+      return !entries.some(([k, v]) => re.test(k) && safeString(v).trim() !== '');
+    });
+    return {
+      frame_handle: safeString(fr.handle) || safeString(fr.name),
+      frame_name: safeString(fr.name),
+      layout: safeString(fr.layout),
+      scale: fr.scale ?? null,
+      fields: present,
+      missing_fields: missing,
+      status: missing.length > 0 ? 'needs_fix' : 'ok',
+    };
+  });
+
+  // 图纸目录
+  const catalogs = classified.filter((x) => x.cls.type === 'catalog').map(({ table, cls }) => {
+    const seen = new Set();
+    const duplicates = [];
+    for (const val of cls.numberValues) {
+      const key = val.trim().toUpperCase();
+      if (!key) continue;
+      if (seen.has(key)) duplicates.push(key);
+      else seen.add(key);
+    }
+    const frameNumbers = new Set(frames.map((fr) => safeString(asObject(fr.titleblock).number).trim().toUpperCase()).filter(Boolean));
+    const listed = new Set(cls.numberValues.map((s) => s.trim().toUpperCase()).filter(Boolean));
+    return {
+      handle: safeString(table.handle),
+      rows: cls.dataRows,
+      numbers: cls.numberValues,
+      problems: cls.problems,
+      duplicate_numbers: duplicates,
+      missing_in_catalog: Array.from(frameNumbers).filter((n) => !listed.has(n)),
+      not_in_frames: Array.from(listed).filter((n) => !frameNumbers.has(n)),
+      status: (cls.problems.length > 0 || duplicates.length > 0) ? 'needs_fix' : 'ok',
+    };
+  });
+
+  // 视口布局
+  const layoutList = asArray(f.layouts).map((l) => (typeof l === 'string' ? { name: l } : asObject(l))).filter((l) => safeString(l.name));
+  const viewportList = asArray(f.viewports).filter(isPlainObject);
+  const layouts = layoutList.map((l) => {
+    const name = safeString(l.name);
+    const vps = viewportList.filter((v) => safeString(v.layout).toLowerCase() === name.toLowerCase()
+      && Math.round(finiteNumber(v.id) ?? 0) !== 1);
+    const paper = name.toLowerCase() !== 'model';
+    return {
+      layout: name,
+      current: Boolean(l.current),
+      viewport_count: vps.length,
+      locked_count: vps.filter((v) => v.locked === true).length,
+      status: paper && vps.length === 0 ? 'needs_fix' : 'ok',
+    };
+  });
+
+  // 标注碰撞与完整性校验
+  const checkRules = [
+    'annotation-collision', 'annotation-duplicate', 'annotation-missing',
+    'dimension-chain', 'axis-number', 'room-area', 'opening-number',
+    'elevation-annotation', 'schedule-completeness', 'table-consistency',
+    'titleblock-fields', 'drawing-catalog', 'viewport-layout',
+  ];
+  const check = runBasicRules(f, { ...options, rules: checkRules });
+  const collisions = check.issues.filter((i) => i.rule_id === 'annotation-collision');
+
+  const summary = {
+    placement_count: placements.length,
+    shifted_count: placements.filter((p) => p.collision).length,
+    room_label_count: placements.filter((p) => p.kind === 'room_label').length,
+    dimension_chain_count: placements.filter((p) => p.kind === 'dimension_chain').length,
+    axis_number_count: placements.filter((p) => p.kind === 'axis_number').length,
+    opening_number_count: placements.filter((p) => p.kind === 'opening_number').length,
+    elevation_count: placements.filter((p) => p.kind === 'elevation_mark').length,
+    schedule_count: schedules.length,
+    titleblock_missing_count: titleblock.filter((t) => t.missing_fields.length > 0).length,
+    catalog_count: catalogs.length,
+    layout_count: layouts.length,
+    collision_issue_count: collisions.length,
+    check_issue_count: check.issues.length,
+  };
+
+  return {
+    dryRun: true,
+    summary,
+    placements,
+    schedules,
+    titleblock,
+    catalogs,
+    layouts,
+    collisions,
+    completeness: {
+      issues: check.issues,
+      summary: check.summary,
+      complete: check.issues.length === 0,
+    },
+  };
+}
+
+export async function drawingAnnotationPlan(params = {}) {
+  const loaded = await loadFacts(params);
+  if (loaded.error) {
+    return structuredResult({
+      ok: false,
+      error: { code: 'FACTS_UNAVAILABLE', message: loaded.error },
+      disclaimer: DISCLAIMER,
+    }, { isError: true });
+  }
+  const facts = loaded.facts;
+  const plan = planDrawingAnnotations(facts, {
+    textHeight: params.textHeight,
+    elevations: params.elevations,
+    schedules: params.schedules,
+    titleblockRequiredFields: params.titleblockRequiredFields,
+    annotationTolerance: params.annotationTolerance,
+    annotationOverlapRatio: params.annotationOverlapRatio,
+    roomAreaTolerance: params.roomAreaTolerance,
+    dimensionTolerance: params.dimensionTolerance,
+    axisTolerance: params.axisTolerance,
+  });
+  return structuredResult({
+    ok: true,
+    facts_source: loaded.source,
+    drawing: safeString(asObject(facts.source).drawing),
+    ...plan,
+    generated: new Date().toISOString(),
+    disclaimer: DISCLAIMER,
+    note: '仅生成确定性标注/表格/图框/布局出图计划与完整性校验，不修改图纸；实际写图需由调用方确认后使用专业包/绘图工具执行',
+  });
 }
 
 // =============================================================================
@@ -985,6 +2563,19 @@ function verifyRuleSet(f, params) {
     allowedLayers: params.allowedLayers,
     minLineweight: params.minLineweight,
     maxLineweight: params.maxLineweight,
+    closureTolerance: params.closureTolerance,
+    minOverlapRatio: params.minOverlapRatio,
+    bounds: params.bounds,
+    container: params.container,
+    boundsTolerance: params.boundsTolerance,
+    openingTolerance: params.openingTolerance,
+    pipeTolerance: params.pipeTolerance,
+    annotationTolerance: params.annotationTolerance,
+    annotationOverlapRatio: params.annotationOverlapRatio,
+    roomAreaTolerance: params.roomAreaTolerance,
+    dimensionTolerance: params.dimensionTolerance,
+    axisTolerance: params.axisTolerance,
+    titleblockRequiredFields: params.titleblockRequiredFields,
   });
   const errors = result.issues.filter((i) => i.severity === 'error' || i.severity === 'critical');
   const pass = errors.length === 0;
@@ -1021,12 +2612,10 @@ function verifyOne(f, kind, params) {
     case 'rule_set':
       return verifyRuleSet(f, params);
     case 'screenshot':
-      return {
-        pass: false,
-        status: 'unsupported',
-        evidence: { kind: 'screenshot' },
-        message: '截图视觉检查需要 export_bmp + VLM，本工具不执行（确定性检查优先）',
-      };
+      return degradedScreenshot(params, {
+        reason: 'VISUAL_PROVIDER_UNAVAILABLE',
+        message: '未配置视觉提供方（visualProvider/screenshotProvider），截图视觉检查降级为 unsupported；确定性检查仍可正常执行',
+      });
     default:
       return {
         pass: false,
@@ -1037,31 +2626,267 @@ function verifyOne(f, kind, params) {
   }
 }
 
-export function runVerifyChecks(facts, checks) {
-  const f = asObject(facts);
-  const list = asArray(checks);
-  const results = [];
-  for (let i = 0; i < list.length; i += 1) {
-    const ck = isPlainObject(list[i]) ? list[i] : {};
-    const {
-      id: rawId,
-      kind: rawKind,
-      required: rawRequired,
-      description: rawDescription,
-      params: rawParams,
-      ...restParams
-    } = ck;
-    const kind = safeString(rawKind);
-    const params = { ...restParams, ...(isPlainObject(rawParams) ? rawParams : {}) };
-    const result = verifyOne(f, kind, params);
-    results.push({
+// =============================================================================
+// 4.1) screenshot 视觉检查适配层（可注入、可降级；确定性检查优先）
+//
+// 视觉提供方（visualProvider / screenshotProvider / setScreenshotProvider）：
+//   - 函数：async (ctx) => result，或对象 { name?, inspect(ctx)/analyze(ctx)/check(ctx) }
+//   - ctx: { facts, kind: 'screenshot', params, prompt, screenshot, check }
+//   - result: { pass: boolean, message?, evidence?, confidence?, verdict? }
+//     verdict 支持 pass/fail/uncertain/unsupported；uncertain/unsupported 会降级。
+// 视觉结论仅作为 screenshot 检查项，标记 advisory=true，不覆盖其它确定性检查。
+// =============================================================================
+
+let defaultVisualProvider = null;
+
+/**
+ * 配置全局默认视觉提供方（可注入，用于嵌入/测试；传 null 清除）。
+ * 优先级：单次调用的 options/params.visualProvider > 全局默认。
+ */
+export function setScreenshotProvider(provider) {
+  defaultVisualProvider = provider || null;
+  return defaultVisualProvider;
+}
+
+function resolveVisualProvider(options = {}) {
+  const supplied = options.visualProvider !== undefined
+    ? options.visualProvider
+    : (options.screenshotProvider !== undefined ? options.screenshotProvider : defaultVisualProvider);
+  if (supplied === null || supplied === undefined) return { provider: null, invalid: false };
+  if (typeof supplied === 'function') {
+    return {
+      provider: { name: safeString(supplied.providerName) || 'visual-provider', invoke: supplied },
+      invalid: false,
+    };
+  }
+  if (isPlainObject(supplied)) {
+    const fn = typeof supplied.inspect === 'function' ? supplied.inspect
+      : (typeof supplied.analyze === 'function' ? supplied.analyze
+        : (typeof supplied.check === 'function' ? supplied.check : null));
+    if (fn) {
+      return {
+        provider: {
+          name: safeString(supplied.name) || safeString(supplied.id) || 'visual-provider',
+          invoke: fn.bind(supplied),
+        },
+        invalid: false,
+      };
+    }
+  }
+  return { provider: null, invalid: true };
+}
+
+function screenshotPrompt(params) {
+  return safeString(params.prompt ?? params.expect ?? params.expected ?? params.criteria ?? '').slice(0, 2000);
+}
+
+function degradedScreenshot(params, {
+  reason, message, status = 'unsupported', providerName = null, extra = {},
+} = {}) {
+  return {
+    pass: false,
+    status,
+    degraded: true,
+    reason,
+    advisory: true,
+    evidence: {
+      kind: 'screenshot',
+      provider: providerName,
+      prompt: screenshotPrompt(params) || null,
+      advisory: true,
+      deterministic: false,
+      ...extra,
+    },
+    message,
+  };
+}
+
+function buildScreenshotContext(f, params, check) {
+  return {
+    facts: f,
+    kind: 'screenshot',
+    params,
+    prompt: screenshotPrompt(params),
+    screenshot: params.screenshot ?? asObject(f).screenshot ?? null,
+    check: check || null,
+  };
+}
+
+function normalizeVisualResult(raw, { params, providerName }) {
+  if (!isPlainObject(raw)) {
+    return degradedScreenshot(params, {
+      status: 'error',
+      reason: 'VISUAL_PROVIDER_INVALID_RESULT',
+      providerName,
+      message: '视觉提供方返回值无效：必须是包含 pass/verdict 的结果对象',
+    });
+  }
+  if (raw.error) {
+    return degradedScreenshot(params, {
+      status: 'error',
+      reason: 'VISUAL_PROVIDER_ERROR',
+      providerName,
+      extra: { error: safeString(raw.error).slice(0, 500) },
+      message: `视觉提供方返回错误: ${safeString(raw.error).slice(0, 500)}`,
+    });
+  }
+  let pass;
+  let forcedStatus = null;
+  if (raw.uncertain === true || raw.supported === false) {
+    forcedStatus = 'unsupported';
+  } else if (typeof raw.pass === 'boolean') {
+    pass = raw.pass;
+  } else {
+    const verdict = safeString(raw.verdict ?? raw.status).toLowerCase();
+    if (verdict === 'pass' || verdict === 'ok') pass = true;
+    else if (verdict === 'fail' || verdict === 'failed') pass = false;
+    else if (verdict === 'uncertain' || verdict === 'unsupported') forcedStatus = 'unsupported';
+  }
+  if (forcedStatus) {
+    const isUncertain = safeString(raw.verdict ?? raw.status).toLowerCase() === 'uncertain' || raw.uncertain === true;
+    return degradedScreenshot(params, {
+      status: 'unsupported',
+      reason: isUncertain ? 'VISUAL_PROVIDER_UNCERTAIN' : 'VISUAL_PROVIDER_UNSUPPORTED',
+      providerName,
+      message: safeString(raw.message)
+        || (isUncertain ? '视觉提供方无法确定结论，已降级为 unsupported' : '视觉提供方不支持该截图检查'),
+    });
+  }
+  if (typeof pass !== 'boolean') {
+    return degradedScreenshot(params, {
+      status: 'error',
+      reason: 'VISUAL_PROVIDER_INVALID_RESULT',
+      providerName,
+      message: '视觉提供方返回值无效：缺少布尔 pass 或 verdict(pass/fail/uncertain/unsupported)',
+    });
+  }
+  const rawEvidence = isPlainObject(raw.evidence) ? raw.evidence : {};
+  const evidence = {
+    ...rawEvidence,
+    kind: 'screenshot',
+    provider: providerName,
+    prompt: screenshotPrompt(params) || null,
+    advisory: true,
+    deterministic: false,
+  };
+  const confidence = finiteNumber(raw.confidence);
+  if (confidence !== null) {
+    evidence.confidence = Math.max(0, Math.min(1, confidence));
+  }
+  return {
+    pass,
+    status: pass ? 'pass' : 'fail',
+    degraded: false,
+    advisory: true,
+    evidence,
+    message: safeString(raw.message) || (pass ? '视觉检查通过' : '视觉检查未通过'),
+  };
+}
+
+function withTimeout(promise, timeoutMs) {
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`视觉提供方超时（${timeoutMs}ms）`)), timeoutMs);
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+function verifyScreenshotSync(f, params, options = {}) {
+  const resolved = resolveVisualProvider(options);
+  if (resolved.invalid) {
+    return degradedScreenshot(params, {
+      reason: 'VISUAL_PROVIDER_INVALID',
+      message: '视觉提供方无效：必须是函数或含 inspect(ctx)/analyze(ctx)/check(ctx) 的对象',
+    });
+  }
+  if (!resolved.provider) {
+    return degradedScreenshot(params, {
+      reason: 'VISUAL_PROVIDER_UNAVAILABLE',
+      message: '未配置视觉提供方（visualProvider/screenshotProvider），截图视觉检查降级为 unsupported；确定性检查仍可正常执行',
+    });
+  }
+  const { provider } = resolved;
+  try {
+    const raw = provider.invoke(buildScreenshotContext(f, params, options.check));
+    if (raw && typeof raw.then === 'function') {
+      return degradedScreenshot(params, {
+        reason: 'VISUAL_PROVIDER_ASYNC_REQUIRED',
+        providerName: provider.name,
+        message: '视觉提供方为异步实现，请通过 drawing_verify 或 runVerifyChecksAsync 执行截图检查',
+      });
+    }
+    return normalizeVisualResult(raw, { params, providerName: provider.name });
+  } catch (e) {
+    return degradedScreenshot(params, {
+      status: 'error',
+      reason: 'VISUAL_PROVIDER_ERROR',
+      providerName: provider.name,
+      extra: { error: safeString(e?.message).slice(0, 500) },
+      message: `视觉提供方执行失败: ${safeString(e?.message) || String(e)}`,
+    });
+  }
+}
+
+async function verifyScreenshotAsync(f, params, options = {}) {
+  const resolved = resolveVisualProvider(options);
+  if (resolved.invalid) {
+    return degradedScreenshot(params, {
+      reason: 'VISUAL_PROVIDER_INVALID',
+      message: '视觉提供方无效：必须是函数或含 inspect(ctx)/analyze(ctx)/check(ctx) 的对象',
+    });
+  }
+  if (!resolved.provider) {
+    return degradedScreenshot(params, {
+      reason: 'VISUAL_PROVIDER_UNAVAILABLE',
+      message: '未配置视觉提供方（visualProvider/screenshotProvider），截图视觉检查降级为 unsupported；确定性检查仍可正常执行',
+    });
+  }
+  const { provider } = resolved;
+  try {
+    const ctx = buildScreenshotContext(f, params, options.check);
+    const timeoutMs = finiteNumber(params.timeoutMs);
+    const call = () => Promise.resolve().then(() => provider.invoke(ctx));
+    const raw = timeoutMs !== null && timeoutMs > 0
+      ? await withTimeout(call(), timeoutMs)
+      : await call();
+    return normalizeVisualResult(raw, { params, providerName: provider.name });
+  } catch (e) {
+    return degradedScreenshot(params, {
+      status: 'error',
+      reason: 'VISUAL_PROVIDER_ERROR',
+      providerName: provider.name,
+      extra: { error: safeString(e?.message).slice(0, 500) },
+      message: `视觉提供方执行失败: ${safeString(e?.message) || String(e)}`,
+    });
+  }
+}
+
+function normalizeCheckEntry(ck, i) {
+  const {
+    id: rawId,
+    kind: rawKind,
+    required: rawRequired,
+    description: rawDescription,
+    params: rawParams,
+    ...restParams
+  } = isPlainObject(ck) ? ck : {};
+  const kind = safeString(rawKind);
+  const params = { ...restParams, ...(isPlainObject(rawParams) ? rawParams : {}) };
+  return {
+    kind,
+    params,
+    meta: {
       id: safeString(rawId) || `check-${i + 1}`,
       kind: kind || '(missing)',
       required: rawRequired !== false,
       ...(rawDescription ? { description: safeString(rawDescription) } : {}),
-      ...result,
-    });
-  }
+    },
+  };
+}
+
+function finalizeVerifyResults(results) {
   const total = results.length;
   const passed = results.filter((r) => r.pass).length;
   return {
@@ -1071,6 +2896,37 @@ export function runVerifyChecks(facts, checks) {
     failed: total - passed,
     checks: results,
   };
+}
+
+export function runVerifyChecks(facts, checks, options = {}) {
+  const f = asObject(facts);
+  const list = asArray(checks);
+  const results = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const { kind, params, meta } = normalizeCheckEntry(list[i], i);
+    const result = kind === 'screenshot'
+      ? verifyScreenshotSync(f, params, { ...options, check: meta })
+      : verifyOne(f, kind, params);
+    results.push({ ...meta, ...result });
+  }
+  return finalizeVerifyResults(results);
+}
+
+export async function runVerifyChecksAsync(facts, checks, options = {}) {
+  const f = asObject(facts);
+  const list = asArray(checks);
+  const results = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const { kind, params, meta } = normalizeCheckEntry(list[i], i);
+    let result;
+    if (kind === 'screenshot') {
+      result = await verifyScreenshotAsync(f, params, { ...options, check: meta });
+    } else {
+      result = verifyOne(f, kind, params);
+    }
+    results.push({ ...meta, ...result });
+  }
+  return finalizeVerifyResults(results);
 }
 
 export async function drawingVerify(params = {}) {
@@ -1097,7 +2953,8 @@ export async function drawingVerify(params = {}) {
     }, { isError: true });
   }
   const facts = loaded.facts;
-  const result = runVerifyChecks(facts, checks);
+  const visualProvider = params.visualProvider ?? params.screenshotProvider;
+  const result = await runVerifyChecksAsync(facts, checks, { visualProvider });
   return structuredResult({
     ok: result.ok,
     facts_source: loaded.source,
@@ -1325,35 +3182,492 @@ function lispStr(s) {
   return `"${escapeLispString(flat)}"`;
 }
 
-function layerSnippet(layer) {
+function layerSnippetDetailed(layer) {
   const name = safeString(layer?.name).slice(0, 200);
   if (!name) return null;
-  const rawColor = Number(layer.color);
-  const color = Number.isFinite(rawColor) ? Math.round(rawColor) : 7;
-  const lt = safeString(layer.linetype, 'Continuous').slice(0, 100) || 'Continuous';
-  return `(if (not (tblsearch "LAYER" ${lispStr(name)})) (entmake (list '(0 . "LAYER") '(100 . "AcDbSymbolTableRecord") '(100 . "AcDbLayerTableRecord") (cons 2 ${lispStr(name)}) '(70 . 0) (cons 62 ${color}) (cons 6 ${lispStr(lt)}))))`;
+  const parts = [
+    `'(0 . "LAYER")`,
+    `'(100 . "AcDbSymbolTableRecord")`,
+    `'(100 . "AcDbLayerTableRecord")`,
+    `(cons 2 ${lispStr(name)})`,
+    `'(70 . 0)`,
+  ];
+  const omitted = [];
+  if (layer?.color !== undefined && layer?.color !== null && layer?.color !== '') {
+    const color = resolveLayerColor(layer.color);
+    if (color === null) omitted.push('color');
+    else parts.push(`(cons 62 ${color})`);
+  }
+  if (layer?.linetype !== undefined && layer?.linetype !== null && String(layer.linetype).trim() !== '') {
+    parts.push(`(cons 6 ${lispStr(safeString(layer.linetype).slice(0, 100))})`);
+  }
+  if (layer?.lineweight !== undefined && layer?.lineweight !== null && layer?.lineweight !== '') {
+    const lw = lineweightToDxf(layer.lineweight);
+    if (lw === null) omitted.push('lineweight');
+    else parts.push(`(cons 370 ${lw})`);
+  }
+  return {
+    lisp: `(if (not (tblsearch "LAYER" ${lispStr(name)})) (entmake (list ${parts.join(' ')})))`,
+    omitted,
+  };
+}
+
+function normalizeType(type) {
+  const t = safeString(type).toLowerCase();
+  if (t === 'sheet') return 'frame';
+  if (t === 'titleblock') return 'frame';
+  return t;
 }
 
 function suggestPackage(type, el) {
   const map = {
-    wall: 'at-bim/at-arch 墙体模板（或 create_line/偏移）',
-    column: 'at-bim 柱模板（或 insert_block）',
-    door: 'at-bim 门窗模板或 insert_block',
-    window: 'at-bim 门窗模板或 insert_block',
-    grid: 'at-bim 轴网模板',
-    room: 'at-bim 房间/边界模板',
+    table: 'at-pm 表格模板（table:make）',
     insert: 'insert_block',
     block: 'insert_block',
     dimension: 'create_dimension',
     dim: 'create_dimension',
     hatch: 'create_hatch',
+    mep_pipe: 'at-wsad/at-hvac 管线模板',
   };
   if (map[type]) return map[type];
   if (el && safeString(el.ref)) return `library_insert(ref=${safeString(el.ref)})`;
   return null;
 }
 
-function buildElementSnippet(el, type, layer) {
+function bboxOfPoints(pts) {
+  if (!Array.isArray(pts) || pts.length === 0) return null;
+  let x1 = Infinity; let y1 = Infinity; let x2 = -Infinity; let y2 = -Infinity;
+  for (const p of pts) {
+    if (!p) continue;
+    if (p[0] < x1) x1 = p[0];
+    if (p[1] < y1) y1 = p[1];
+    if (p[0] > x2) x2 = p[0];
+    if (p[1] > y2) y2 = p[1];
+  }
+  if (![x1, y1, x2, y2].every(Number.isFinite)) return null;
+  return [x1, y1, x2, y2];
+}
+
+function expandBBox(bb, pad) {
+  if (!isBBox4(bb)) return null;
+  const d = Math.abs(Number(pad) || 0);
+  return [bb[0] - d, bb[1] - d, bb[2] + d, bb[3] + d];
+}
+
+function rectPoints(center, width, height, rotationDeg = 0) {
+  const hw = width / 2; const hh = height / 2;
+  const rad = (Number(rotationDeg) || 0) * Math.PI / 180;
+  const cos = Math.cos(rad); const sin = Math.sin(rad);
+  const corners = [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]];
+  return corners.map(([dx, dy]) => [
+    center[0] + dx * cos - dy * sin,
+    center[1] + dx * sin + dy * cos,
+  ]);
+}
+
+function bboxPoints(bb) {
+  if (!isBBox4(bb)) return null;
+  return [[bb[0], bb[1]], [bb[2], bb[1]], [bb[2], bb[3]], [bb[0], bb[3]]];
+}
+
+function pointsFromGeometry(el, keys = ['points', 'boundary']) {
+  const g = asObject(el.geometry);
+  const p = asObject(el.params);
+  for (const k of keys) {
+    const pts = asArray(g[k]).map(pt2).filter(Boolean);
+    if (pts.length >= 2) return pts;
+    const ppts = asArray(p[k]).map(pt2).filter(Boolean);
+    if (ppts.length >= 2) return ppts;
+  }
+  return [];
+}
+
+function parseSectionSize(el) {
+  const p = asObject(el.params);
+  const g = asObject(el.geometry);
+  const directW = finiteNumber(p.width) ?? finiteNumber(g.width);
+  const directH = finiteNumber(p.height) ?? finiteNumber(g.height);
+  if (directW !== null && directW > 0 && directH !== null && directH > 0) {
+    return { width: directW, height: directH };
+  }
+  const rawSize = p.size ?? g.size ?? p['截面'] ?? p.section;
+  if (Array.isArray(rawSize) && rawSize.length >= 2) {
+    const w = finiteNumber(rawSize[0]); const h = finiteNumber(rawSize[1]);
+    if (w !== null && w > 0 && h !== null && h > 0) return { width: w, height: h };
+  }
+  if (typeof rawSize === 'string') {
+    const m = rawSize.trim().match(/^(\d+(?:\.\d+)?)\s*[xX×*]\s*(\d+(?:\.\d+)?)$/);
+    if (m) {
+      const w = Number(m[1]); const h = Number(m[2]);
+      if (w > 0 && h > 0) return { width: w, height: h };
+    }
+  }
+  return null;
+}
+
+function closedPolylineLisp(layer, pts, { width = null } = {}) {
+  const pairs = pts.map((p) => `(cons 10 '(${fmtNum(p[0])} ${fmtNum(p[1])}))`).join(' ');
+  const widthPart = width !== null && width > 0 ? ` (cons 43 ${fmtNum(width)})` : '';
+  return `(entmake (list '(0 . "LWPOLYLINE") '(100 . "AcDbEntity") (cons 8 ${lispStr(layer)}) '(100 . "AcDbPolyline") (cons 90 ${pts.length}) (cons 70 1)${widthPart} ${pairs}))`;
+}
+
+function openPolylineLisp(layer, pts, { width = null } = {}) {
+  const pairs = pts.map((p) => `(cons 10 '(${fmtNum(p[0])} ${fmtNum(p[1])}))`).join(' ');
+  const widthPart = width !== null && width > 0 ? ` (cons 43 ${fmtNum(width)})` : '';
+  return `(entmake (list '(0 . "LWPOLYLINE") '(100 . "AcDbEntity") (cons 8 ${lispStr(layer)}) '(100 . "AcDbPolyline") (cons 90 ${pts.length}) (cons 70 0)${widthPart} ${pairs}))`;
+}
+
+function insertOrFallbackLisp(blockName, layer, pos, rotationDeg, fallbackLisp) {
+  const blk = safeString(blockName).trim();
+  const rad = (Number(rotationDeg) || 0) * Math.PI / 180;
+  const call = `(if (entmake (list '(0 . "INSERT") (cons 2 ${lispStr(blk)}) (cons 8 ${lispStr(layer)}) (cons 10 ${lispPoint(pos)}) (cons 41 1.0) (cons 42 1.0) (cons 43 1.0) (cons 50 ${fmtNum(rad)}))) (entlast))`;
+  if (!blk) return fallbackLisp;
+  return `(if (tblsearch "BLOCK" ${lispStr(blk)}) ${call} ${fallbackLisp})`;
+}
+
+function sheetFrameBBox(sheet, params, geometry) {
+  if (isBBox4(params.bbox)) return params.bbox;
+  if (isBBox4(geometry.bbox)) return geometry.bbox;
+  if (isBBox4(params.frame)) return params.frame;
+  const sizeRaw = safeString(params.size) || safeString(sheet.size);
+  let w = null; let h = null;
+  const m = sizeRaw.trim().match(/^(\d+(?:\.\d+)?)\s*[xX×*]\s*(\d+(?:\.\d+)?)$/);
+  if (m) {
+    w = Number(m[1]); h = Number(m[2]);
+  } else {
+    const paper = {
+      A0: [1189, 841], A1: [841, 594], A2: [594, 420], A3: [420, 297], A4: [297, 210],
+    };
+    const found = paper[sizeRaw.trim().toUpperCase()];
+    if (found) [w, h] = found;
+  }
+  if (w === null || h === null || w <= 0 || h <= 0) return null;
+  if (safeString(sheet.orientation) === 'portrait' && w > h) [w, h] = [h, w];
+  const pos = pt2(geometry.position) || pt2(asObject(geometry).position) || pt2(params.position) || [0, 0];
+  return [pos[0], pos[1], pos[0] + w, pos[1] + h];
+}
+
+function unitsToMm(units) {
+  const u = safeString(units).toLowerCase();
+  if (u === 'm' || u === 'meter' || u === 'metre') return 1000;
+  if (u === 'cm') return 10;
+  return 1;
+}
+
+function computePlanContext(spec, elements) {
+  const pts = [];
+  for (const el of elements) {
+    const type = normalizeType(el.type);
+    if (type === 'grid') continue;
+    const g = asObject(el.geometry);
+    const p = asObject(el.params);
+    for (const k of ['start', 'end', 'position', 'center']) {
+      const q = pt2(g[k]); if (q) pts.push(q);
+      const pq = pt2(p[k]); if (pq) pts.push(pq);
+    }
+    for (const k of ['points', 'boundary']) {
+      for (const q of asArray(g[k]).map(pt2)) if (q) pts.push(q);
+      for (const q of asArray(p[k]).map(pt2)) if (q) pts.push(q);
+    }
+    for (const bb of [g.bbox, p.bbox]) {
+      if (isBBox4(bb)) pts.push([bb[0], bb[1]], [bb[2], bb[3]]);
+    }
+  }
+  const drawingBounds = bboxOfPoints(pts);
+  let roomBounds = null;
+  for (const el of elements) {
+    if (normalizeType(el.type) !== 'wall') continue;
+    const g = asObject(el.geometry);
+    const p = asObject(el.params);
+    if (!(g.closed === true || p.closed === true)) continue;
+    const ptsWall = pointsFromGeometry(el);
+    if (ptsWall.length >= 3) { roomBounds = bboxOfPoints(ptsWall); break; }
+  }
+  return {
+    drawing_bounds: drawingBounds,
+    room_bounds: roomBounds || drawingBounds,
+    units: safeString(spec.units),
+  };
+}
+
+function buildProfessionalSnippet(el, type, layer, options = {}) {
+  const geometry = asObject(el.geometry);
+  const params = asObject(el.params);
+  const lyr = lispStr(layer);
+  const notes = [];
+  const ctx = options.context || {};
+
+  switch (type) {
+    case 'wall': {
+      const pts = pointsFromGeometry(el);
+      let drawPts = pts;
+      if (drawPts.length < 2) {
+        const p1 = pt2(geometry.start) || pt2(geometry.p1);
+        const p2 = pt2(geometry.end) || pt2(geometry.p2);
+        if (p1 && p2) drawPts = [p1, p2];
+      }
+      if (drawPts.length < 2) {
+        return { ok: false, reason: 'wall 需要 geometry.points（至少 2 点）或 geometry.start/end', suggested: 'create_line/at-bim 墙体模板' };
+      }
+      const closed = geometry.closed === true || params.closed === true || drawPts.length >= 3;
+      const thickness = finiteNumber(params.thickness) ?? finiteNumber(geometry.thickness);
+      if (thickness !== null && thickness > 0) notes.push(`墙厚 ${thickness} 以多段线全局宽度表达`);
+      if (drawPts.length === 2 && !closed) {
+        const lisp = `(if (entmake (list '(0 . "LINE") (cons 8 ${lyr}) (cons 10 ${lispPoint(drawPts[0])}) (cons 11 ${lispPoint(drawPts[1])}))) (entlast))`;
+        return { ok: true, dxfType: 'LINE', executor: 'entmake:LINE', lisp, notes, bbox: bboxOfPoints(drawPts) };
+      }
+      const usePts = closed && drawPts.length < 3 ? [...drawPts, drawPts[0]] : drawPts;
+      const width = thickness !== null && thickness > 0 ? thickness : null;
+      const lisp = `(progn ${closed ? closedPolylineLisp(layer, usePts, { width }) : openPolylineLisp(layer, usePts, { width })} (entlast))`;
+      return {
+        ok: true,
+        dxfType: 'LWPOLYLINE',
+        executor: 'entmake:LWPOLYLINE',
+        lisp,
+        notes,
+        bbox: bboxOfPoints(usePts),
+      };
+    }
+    case 'grid': {
+      const directionRaw = (safeString(params.direction) || safeString(geometry.direction) || 'vertical').toLowerCase();
+      const vertical = !['horizontal', 'h', 'y'].includes(directionRaw);
+      const coord = finiteNumber(params.coordinate) ?? finiteNumber(geometry.coordinate)
+        ?? (vertical ? finiteNumber(geometry.x) : finiteNumber(geometry.y));
+      if (coord === null) {
+        return { ok: false, reason: 'grid 需要 params.coordinate（或 geometry.coordinate）', suggested: 'at-bim 轴网模板' };
+      }
+      let p1 = pt2(geometry.start) || pt2(params.start);
+      let p2 = pt2(geometry.end) || pt2(params.end);
+      if (!p1 || !p2) {
+        const bounds = ctx.drawing_bounds;
+        const length = finiteNumber(params.length) ?? finiteNumber(geometry.length) ?? 10000;
+        if (bounds) {
+          if (vertical) { p1 = [coord, bounds[1]]; p2 = [coord, bounds[3]]; }
+          else { p1 = [bounds[0], coord]; p2 = [bounds[2], coord]; }
+        } else if (vertical) {
+          p1 = [coord, 0]; p2 = [coord, length];
+        } else {
+          p1 = [0, coord]; p2 = [length, coord];
+        }
+        notes.push('轴网范围取图纸几何包围盒（缺失时默认 0~10000 或 params.length）');
+      }
+      const lisp = `(if (entmake (list '(0 . "LINE") (cons 8 ${lyr}) (cons 10 ${lispPoint(p1)}) (cons 11 ${lispPoint(p2)}))) (entlast))`;
+      const label = safeString(params.name) || safeString(geometry.name);
+      if (label) notes.push(`轴号 ${label} 未附加文字，仅绘制轴线`);
+      return {
+        ok: true,
+        dxfType: 'LINE',
+        executor: 'entmake:LINE',
+        lisp,
+        notes,
+        bbox: bboxOfPoints([p1, p2]),
+      };
+    }
+    case 'door':
+    case 'window': {
+      const pos = pt2(geometry.position) || pt2(params.position) || pt2(geometry.insert);
+      const rotation = finiteNumber(geometry.rotation) ?? finiteNumber(params.rotation) ?? 0;
+      const widthRaw = finiteNumber(params.width) ?? finiteNumber(geometry.width);
+      const width = widthRaw !== null && widthRaw > 0 ? widthRaw : (type === 'door' ? 900 : 1500);
+      if (widthRaw === null) notes.push(`未提供 width，按默认 ${width} 绘制`);
+      if (!pos) notes.push('未提供 position，使用默认原点 [0,0]');
+      const center = pos || [0, 0];
+      const depth = finiteNumber(params.depth) ?? finiteNumber(params.thickness) ?? 200;
+      const pts = rectPoints(center, width, depth, rotation);
+      const fallback = `(progn ${closedPolylineLisp(layer, pts)} (entlast))`;
+      const block = safeString(params.block);
+      const expr = insertOrFallbackLisp(block, layer, center, rotation, fallback);
+      const lisp = `(progn ${expr})`;
+      if (block) notes.push(`优先插入块 ${block}，块不存在时回退为洞口矩形`);
+      return {
+        ok: true,
+        dxfType: block ? 'INSERT' : 'LWPOLYLINE',
+        executor: block ? 'entmake:INSERT|LWPOLYLINE' : 'entmake:LWPOLYLINE',
+        lisp,
+        notes,
+        bbox: bboxOfPoints(pts),
+      };
+    }
+    case 'room': {
+      let pts = pointsFromGeometry(el);
+      if (pts.length < 3) {
+        const bb = isBBox4(params.bbox) ? params.bbox : (isBBox4(geometry.bbox) ? geometry.bbox : null);
+        if (bb) pts = bboxPoints(bb);
+      }
+      if (pts.length < 3 && isBBox4(ctx.room_bounds)) {
+        pts = bboxPoints(ctx.room_bounds);
+        notes.push('房间未提供边界，取闭合墙体/图纸包围盒');
+      }
+      if (pts.length < 3 && finiteNumber(params.area) !== null && finiteNumber(params.area) > 0) {
+        const side = Math.sqrt(finiteNumber(params.area)) * unitsToMm(ctx.units);
+        const pos = pt2(geometry.position) || pt2(params.position) || [0, 0];
+        pts = rectPoints(pos, side, side);
+        notes.push(`房间未提供边界，按面积 ${params.area} 推算方形边界`);
+      }
+      const name = safeString(params.name);
+      const area = finiteNumber(params.area);
+      if (pts.length >= 3) {
+        const closedPts = pts;
+        const polyLisp = closedPolylineLisp(layer, closedPts);
+        const bbox = bboxOfPoints(closedPts);
+        const center = [(bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2];
+        const textContent = name ? `${name}${area !== null ? ` ${area}㎡` : ''}` : '';
+        const textHeightRaw = finiteNumber(params.textHeight) ?? finiteNumber(params.text_height)
+          ?? finiteNumber(params.height) ?? 300;
+        const textHeight = textHeightRaw > 0 ? textHeightRaw : 300;
+        const textLisp = textContent
+          ? `(entmake (list '(0 . "TEXT") (cons 8 ${lyr}) (cons 10 ${lispPoint(center)}) (cons 40 ${fmtNum(textHeight)}) (cons 1 ${lispStr(textContent)}) (cons 72 1) (cons 73 2) (cons 11 ${lispPoint(center)})))`
+          : null;
+        const lisp = `(if ${polyLisp} (progn (setq @ds:poly (entlast))${textLisp ? ` ${textLisp}` : ''} @ds:poly))`;
+        if (textLisp) notes.push(`房间标注 ${textContent}`);
+        return {
+          ok: true,
+          dxfType: 'LWPOLYLINE',
+          executor: textLisp ? 'entmake:LWPOLYLINE+TEXT' : 'entmake:LWPOLYLINE',
+          lisp,
+          notes,
+          bbox,
+        };
+      }
+      if (name) {
+        const pos = pt2(geometry.position) || pt2(params.position) || [0, 0];
+        const heightRaw = finiteNumber(params.textHeight) ?? finiteNumber(params.text_height)
+          ?? finiteNumber(params.height) ?? 300;
+        const height = heightRaw > 0 ? heightRaw : 300;
+        const content = `${name}${area !== null ? ` ${area}㎡` : ''}`;
+        const lisp = `(if (entmake (list '(0 . "TEXT") (cons 8 ${lyr}) (cons 10 ${lispPoint(pos)}) (cons 40 ${fmtNum(height)}) (cons 1 ${lispStr(content)}))) (entlast))`;
+        notes.push('房间无边界几何，仅绘制房间名标注');
+        return {
+          ok: true,
+          dxfType: 'TEXT',
+          executor: 'entmake:TEXT',
+          lisp,
+          notes,
+          bbox: [pos[0], pos[1], pos[0] + content.length * height * 0.6, pos[1] + height],
+        };
+      }
+      return { ok: false, reason: 'room 需要边界 points/bbox、params.area 或 params.name', suggested: 'at-bim 房间/边界模板' };
+    }
+    case 'column': {
+      const pos = pt2(geometry.position) || pt2(geometry.center) || pt2(params.position) || pt2(params.center) || [0, 0];
+      const rotation = finiteNumber(geometry.rotation) ?? finiteNumber(params.rotation) ?? 0;
+      const size = parseSectionSize(el);
+      const width = size?.width ?? 400;
+      const height = size?.height ?? 400;
+      if (!size) notes.push('未提供截面尺寸，按默认 400x400 绘制');
+      const radius = finiteNumber(params.radius) ?? finiteNumber(geometry.radius);
+      const isCircle = (radius !== null && radius > 0)
+        || String(params.shape || geometry.shape || '').toLowerCase() === 'circle';
+      const block = safeString(params.block);
+      let fallback; let bbox;
+      if (isCircle) {
+        const r = radius !== null && radius > 0 ? radius : Math.max(width, height) / 2;
+        fallback = `(if (entmake (list '(0 . "CIRCLE") (cons 8 ${lyr}) (cons 10 ${lispPoint(pos)}) (cons 40 ${fmtNum(r)}))) (entlast))`;
+        bbox = [pos[0] - r, pos[1] - r, pos[0] + r, pos[1] + r];
+      } else {
+        const pts = rectPoints(pos, width, height, rotation);
+        fallback = `(progn ${closedPolylineLisp(layer, pts)} (entlast))`;
+        bbox = bboxOfPoints(pts);
+      }
+      const expr = insertOrFallbackLisp(block, layer, pos, rotation, fallback);
+      const lisp = `(progn ${expr})`;
+      if (block) notes.push(`优先插入柱块 ${block}，块不存在时回退为截面图形`);
+      return {
+        ok: true,
+        dxfType: block ? 'INSERT' : (isCircle ? 'CIRCLE' : 'LWPOLYLINE'),
+        executor: block ? 'entmake:INSERT|ENTMAKE-FALLBACK' : (isCircle ? 'entmake:CIRCLE' : 'entmake:LWPOLYLINE'),
+        lisp,
+        notes,
+        bbox,
+      };
+    }
+    case 'beam': {
+      let pts = pointsFromGeometry(el, ['points']);
+      if (pts.length < 2) {
+        const p1 = pt2(geometry.start) || pt2(params.start) || pt2(geometry.p1);
+        const p2 = pt2(geometry.end) || pt2(params.end) || pt2(geometry.p2);
+        if (p1 && p2) pts = [p1, p2];
+      }
+      if (pts.length < 2) {
+        return { ok: false, reason: 'beam 需要 geometry.points 或 geometry.start/end（至少 2 点）', suggested: 'at-bim/at-arch 梁模板' };
+      }
+      const size = parseSectionSize(el);
+      const widthRaw = finiteNumber(params.width) ?? size?.width ?? null;
+      const width = widthRaw !== null && widthRaw > 0 ? widthRaw : null;
+      let lisp; let bbox; let dxfType; let executor;
+      if (width !== null && pts.length === 2) {
+        lisp = `(progn ${openPolylineLisp(layer, pts, { width })} (entlast))`;
+        bbox = expandBBox(bboxOfPoints(pts), width / 2);
+        dxfType = 'LWPOLYLINE';
+        executor = 'entmake:LWPOLYLINE';
+        notes.push(`梁宽 ${width} 以多段线全局宽度表达`);
+      } else if (pts.length > 2) {
+        lisp = `(progn ${openPolylineLisp(layer, pts, { width })} (entlast))`;
+        bbox = expandBBox(bboxOfPoints(pts), (width || 0) / 2);
+        dxfType = 'LWPOLYLINE';
+        executor = 'entmake:LWPOLYLINE';
+      } else {
+        lisp = `(if (entmake (list '(0 . "LINE") (cons 8 ${lyr}) (cons 10 ${lispPoint(pts[0])}) (cons 11 ${lispPoint(pts[1])}))) (entlast))`;
+        bbox = bboxOfPoints(pts);
+        dxfType = 'LINE';
+        executor = 'entmake:LINE';
+      }
+      return { ok: true, dxfType, executor, lisp, notes, bbox };
+    }
+    case 'slab': {
+      let pts = pointsFromGeometry(el);
+      if (pts.length < 3) {
+        const bb = isBBox4(params.bbox) ? params.bbox : (isBBox4(geometry.bbox) ? geometry.bbox : null);
+        if (bb) pts = bboxPoints(bb);
+      }
+      if (pts.length < 3) {
+        return { ok: false, reason: 'slab 需要 geometry.points（至少 3 点）或 bbox', suggested: 'at-bim 楼板模板' };
+      }
+      const thickness = finiteNumber(params.thickness) ?? finiteNumber(geometry.thickness);
+      if (thickness !== null && thickness > 0) notes.push(`板厚 ${thickness} 仅记录于计划，2D 以边界多段线表达`);
+      const lisp = `(progn ${closedPolylineLisp(layer, pts)} (entlast))`;
+      return {
+        ok: true,
+        dxfType: 'LWPOLYLINE',
+        executor: 'entmake:LWPOLYLINE',
+        lisp,
+        notes,
+        bbox: bboxOfPoints(pts),
+      };
+    }
+    case 'frame': {
+      const bb = sheetFrameBBox(ctx.sheet || {}, params, geometry);
+      if (!bb) {
+        return { ok: false, reason: 'frame 需要 params.bbox/geometry.bbox，或可通过 sheet.size 推导尺寸', suggested: 'CD-P0-3B 图框/布局工具' };
+      }
+      const pts = bboxPoints(bb);
+      const lisp = `(progn ${closedPolylineLisp(layer, pts)} (entlast))`;
+      return {
+        ok: true,
+        dxfType: 'LWPOLYLINE',
+        executor: 'entmake:LWPOLYLINE',
+        lisp,
+        notes,
+        bbox: bb,
+      };
+    }
+    default:
+      return { ok: false, reason: null, suggested: suggestPackage(type, el) };
+  }
+}
+
+function buildElementSnippet(el, type, layer, options = {}) {
+  const baseTypes = new Set(['line', 'circle', 'point', 'lwpolyline', 'polyline', 'text']);
+  if (!baseTypes.has(type)) {
+    const prof = buildProfessionalSnippet(el, normalizeType(type), layer, options);
+    if (prof.ok) return prof;
+    if (prof.reason) return prof;
+    return {
+      ok: false,
+      reason: `类型 ${type || '(空)'} 不在可执行范围（基础图元 line/circle/lwpolyline/text/point；专业对象 wall/grid/door/window/room/column/beam/slab/frame）`,
+      suggested: prof.suggested || suggestPackage(type, el),
+    };
+  }
   const geometry = asObject(el.geometry);
   const params = asObject(el.params);
   const lyr = lispStr(layer);
@@ -1371,8 +3685,9 @@ function buildElementSnippet(el, type, layer) {
       return {
         ok: true,
         dxfType: 'LINE',
-        lisp: `(entmake (list '(0 . "LINE") (cons 8 ${lyr}) (cons 10 ${lispPoint(p1)}) (cons 11 ${lispPoint(p2)})))`,
+        lisp: `(if (entmake (list '(0 . "LINE") (cons 8 ${lyr}) (cons 10 ${lispPoint(p1)}) (cons 11 ${lispPoint(p2)}))) (entlast))`,
         notes: [],
+        bbox: bboxOfPoints([p1, p2]),
       };
     }
     case 'circle': {
@@ -1385,8 +3700,9 @@ function buildElementSnippet(el, type, layer) {
       return {
         ok: true,
         dxfType: 'CIRCLE',
-        lisp: `(entmake (list '(0 . "CIRCLE") (cons 8 ${lyr}) (cons 10 ${lispPoint(center)}) (cons 40 ${fmtNum(radius)})))`,
+        lisp: `(if (entmake (list '(0 . "CIRCLE") (cons 8 ${lyr}) (cons 10 ${lispPoint(center)}) (cons 40 ${fmtNum(radius)}))) (entlast))`,
         notes: [],
+        bbox: [center[0] - radius, center[1] - radius, center[0] + radius, center[1] + radius],
       };
     }
     case 'point': {
@@ -1395,8 +3711,9 @@ function buildElementSnippet(el, type, layer) {
       return {
         ok: true,
         dxfType: 'POINT',
-        lisp: `(entmake (list '(0 . "POINT") (cons 8 ${lyr}) (cons 10 ${lispPoint(pos)})))`,
+        lisp: `(if (entmake (list '(0 . "POINT") (cons 8 ${lyr}) (cons 10 ${lispPoint(pos)}))) (entlast))`,
         notes: [],
+        bbox: [pos[0], pos[1], pos[0], pos[1]],
       };
     }
     case 'lwpolyline':
@@ -1418,8 +3735,9 @@ function buildElementSnippet(el, type, layer) {
       return {
         ok: true,
         dxfType: 'LWPOLYLINE',
-        lisp: `(entmake (list '(0 . "LWPOLYLINE") '(100 . "AcDbEntity") (cons 8 ${lyr}) '(100 . "AcDbPolyline") (cons 90 ${pts.length}) (cons 70 ${closed ? 1 : 0}) ${pairs}))`,
+        lisp: `(if (entmake (list '(0 . "LWPOLYLINE") '(100 . "AcDbEntity") (cons 8 ${lyr}) '(100 . "AcDbPolyline") (cons 90 ${pts.length}) (cons 70 ${closed ? 1 : 0}) ${pairs})) (entlast))`,
         notes: [],
+        bbox: bboxOfPoints(pts),
       };
     }
     case 'text': {
@@ -1439,11 +3757,15 @@ function buildElementSnippet(el, type, layer) {
       if (geometry.rotation !== undefined || params.rotation !== undefined) {
         notes.push('rotation 暂不执行（角度单位歧义）');
       }
+      const style = safeString(params.style) || safeString(geometry.style);
+      const stylePart = style ? ` (cons 7 ${lispStr(style)})` : '';
+      if (style) notes.push(`使用显式文字样式 ${style}`);
       return {
         ok: true,
         dxfType: 'TEXT',
-        lisp: `(entmake (list '(0 . "TEXT") (cons 8 ${lyr}) (cons 10 ${lispPoint(pos)}) (cons 40 ${fmtNum(height)}) (cons 1 ${lispStr(content)})))`,
+        lisp: `(if (entmake (list '(0 . "TEXT") (cons 8 ${lyr})${stylePart} (cons 10 ${lispPoint(pos)}) (cons 40 ${fmtNum(height)}) (cons 1 ${lispStr(content)}))) (entlast))`,
         notes,
+        bbox: [pos[0], pos[1], pos[0] + content.length * height * 0.6, pos[1] + height],
       };
     }
     default:
@@ -1461,27 +3783,35 @@ export function buildApplyPlan(spec) {
   const layers = [];
   const elements = [];
   const unsupported = [];
+  const specElements = asArray(s.elements).filter(isPlainObject);
+  const context = computePlanContext(s, specElements);
 
   for (const layer of asArray(s.layers).filter(isPlainObject)) {
-    const lisp = layerSnippet(layer);
-    if (!lisp) continue;
-    layers.push({ name: safeString(layer.name), action: 'create_if_missing', lisp });
+    const built = layerSnippetDetailed(layer);
+    if (!built) continue;
+    const row = { name: safeString(layer.name), action: 'create_if_missing', lisp: built.lisp };
+    if (built.omitted.length > 0) {
+      row.omitted_fields = built.omitted;
+      row.default_source = 'CAD';
+    }
+    layers.push(row);
   }
 
-  asArray(s.elements).filter(isPlainObject).forEach((el, i) => {
+  specElements.forEach((el, i) => {
     const id = safeString(el.id) || `${safeString(el.type) || 'element'}-${i + 1}`;
-    const type = safeString(el.type).toLowerCase();
+    const type = normalizeType(el.type);
     const layer = safeString(el.layer) || '0';
-    const built = buildElementSnippet(el, type, layer);
+    const built = buildElementSnippet(el, type, layer, { context });
     if (built.ok) {
       elements.push({
         id,
         type,
         layer,
         action: 'create',
-        executor: `entmake:${built.dxfType}`,
+        executor: built.executor || `entmake:${built.dxfType}`,
         lisp: built.lisp,
         notes: built.notes || [],
+        bbox: built.bbox || null,
       });
     } else {
       const item = {
@@ -1523,9 +3853,11 @@ export function buildApplyPlan(spec) {
       order,
       kind: 'element',
       id: el.id,
+      type: el.type,
       action: 'create',
       executor: el.executor,
       lisp: el.lisp,
+      bbox: el.bbox,
     });
   }
   for (const ck of checks) {
@@ -1539,10 +3871,22 @@ export function buildApplyPlan(spec) {
     });
   }
 
+  const declaredUnits = safeString(s.units);
+  const unitCode = insunitsCode(declaredUnits);
+  const unitInfo = insunitsInfo(unitCode);
+  const scaleInfo = parseScaleString(s.scale);
   const plan = {
     schema: DESIGN_SPEC_SCHEMA,
     mode: safeString(s.mode, 'create'),
-    units: safeString(s.units),
+    units: declaredUnits,
+    units_info: {
+      declared: declaredUnits,
+      insunits: unitCode,
+      name: unitInfo.name,
+      mm_per_unit: unitInfo.mm_per_unit,
+      source: 'design_spec',
+    },
+    scale_info: scaleInfo ? { ...scaleInfo, source: 'design_spec' } : null,
     valid: validation.valid,
     layers,
     elements,
@@ -1554,28 +3898,72 @@ export function buildApplyPlan(spec) {
 }
 
 const APPLY_RESULT_VAR = '@ds:res';
-const APPLY_ERR_VAR = '@ds:e';
-
-function buildApplyProgram(plan) {
-  const lines = ['(progn', '  (vl-load-com)', `  (setq ${APPLY_RESULT_VAR} nil)`];
-  const wrap = (id, body) => {
-    lines.push(
-      `  (setq ${APPLY_RESULT_VAR} (cons `
-      + `(list ${lispStr(id)} `
-      + `(if (vl-catch-all-error-p (setq ${APPLY_ERR_VAR} (vl-catch-all-apply '(lambda () ${body})))) `
-      + `(list "error" (vl-catch-all-error-message ${APPLY_ERR_VAR})) `
-      + `${APPLY_ERR_VAR})) ${APPLY_RESULT_VAR}))`,
-    );
-  };
+export function buildApplyProgram(plan) {
+  const lines = [
+    '(progn',
+    '  (vl-load-com)',
+    `  (setq ${APPLY_RESULT_VAR} nil @ds:created nil @ds:newlayers nil @ds:rb_count 0 @ds:rb_layers 0 @ds:failed nil @ds:rb_ok 0)`,
+    '  (defun @ds:getbbox (en / obj r mn mx b)',
+    '    (setq b nil)',
+    '    (if en',
+    "      (progn (setq obj (vl-catch-all-apply 'vlax-ename->vla-object (list en)))",
+    '        (if (not (vl-catch-all-error-p obj))',
+    "          (progn (setq r (vl-catch-all-apply 'vla-getboundingbox (list obj 'mn 'mx)))",
+    '            (if (not (vl-catch-all-error-p r))',
+    '              (setq b (list (car (vlax-safearray->list mn)) (cadr (vlax-safearray->list mn)) (car (vlax-safearray->list mx)) (cadr (vlax-safearray->list mx)))))))))',
+    '    b)',
+  ];
   for (const layer of plan.layers) {
-    wrap(`layer:${layer.name}`, `(if (tblsearch "LAYER" ${lispStr(layer.name)}) 1 (if ${layer.lisp} 1 0))`);
+    const name = lispStr(layer.name);
+    lines.push(
+      `  (setq @ds:r (vl-catch-all-apply '(lambda () (if (tblsearch "LAYER" ${name}) 1 (if ${layer.lisp} (progn (setq @ds:newlayers (cons ${name} @ds:newlayers)) 1) 0)))))`,
+      '  (setq @ds:status "error" @ds:handle "" @ds:bbox nil @ds:err "")',
+      '  (if (vl-catch-all-error-p @ds:r)',
+      `    (setq @ds:err (vl-catch-all-error-message @ds:r))`,
+      '    (if (and (numberp @ds:r) (= @ds:r 1))',
+      '      (progn (setq @ds:status "ok")',
+      `        (if (setq @ds:te (tblobjname "LAYER" ${name})) (setq @ds:handle (cdr (assoc 5 (entget @ds:te))))))`,
+      '      (setq @ds:err "图层创建失败")))',
+      `  (setq ${APPLY_RESULT_VAR} (cons (list ${lispStr(`layer:${layer.name}`)} @ds:status @ds:handle @ds:bbox @ds:err) ${APPLY_RESULT_VAR}))`,
+    );
   }
   for (const el of plan.elements) {
     if (el.action !== 'create') continue;
-    wrap(`element:${el.id}`, `(if ${el.lisp} 1 0)`);
+    lines.push(
+      `  (setq @ds:r (vl-catch-all-apply '(lambda () ${el.lisp})))`,
+      '  (setq @ds:status "error" @ds:handle "" @ds:bbox nil @ds:err "")',
+      '  (if (vl-catch-all-error-p @ds:r)',
+      '    (setq @ds:err (vl-catch-all-error-message @ds:r))',
+      '    (if @ds:r',
+      '      (progn',
+      "        (setq @ds:ent (if (= (type @ds:r) 'ENAME) @ds:r (entlast)))",
+      '        (if (and @ds:ent (setq @ds:h (cdr (assoc 5 (entget @ds:ent)))))',
+      '          (progn (setq @ds:status "ok" @ds:handle @ds:h @ds:bbox (@ds:getbbox @ds:ent))',
+      '            (setq @ds:created (cons @ds:ent @ds:created)))',
+      '          (setq @ds:err "entmake 未返回有效实体/句柄")))',
+      '      (setq @ds:err "entmake 未创建实体")))',
+      `  (setq ${APPLY_RESULT_VAR} (cons (list ${lispStr(`element:${el.id}`)} @ds:status @ds:handle @ds:bbox @ds:err) ${APPLY_RESULT_VAR}))`,
+    );
   }
-  lines.push(`  (vl-prin1-to-string (reverse ${APPLY_RESULT_VAR})))`);
+  lines.push(
+    `  (foreach @ds:row ${APPLY_RESULT_VAR} (if (/= (cadr @ds:row) "ok") (setq @ds:failed 1)))`,
+    '  (if @ds:failed',
+    '    (progn',
+    '      (foreach @ds:e @ds:created',
+    '        (if (and @ds:e (entget @ds:e) (entdel @ds:e)) (setq @ds:rb_count (1+ @ds:rb_count))))',
+    '      (foreach @ds:ln @ds:newlayers',
+    '        (if (and (tblsearch "LAYER" @ds:ln) (entdel (tblobjname "LAYER" @ds:ln))) (setq @ds:rb_layers (1+ @ds:rb_layers))))',
+    '      (if (and (= @ds:rb_count (length @ds:created)) (= @ds:rb_layers (length @ds:newlayers))) (setq @ds:rb_ok 1) (setq @ds:rb_ok 0))))',
+    `  (setq ${APPLY_RESULT_VAR} (reverse ${APPLY_RESULT_VAR}))`,
+    `  (vl-prin1-to-string (append ${APPLY_RESULT_VAR} (list (list "__rollback__" (if @ds:failed (list @ds:rb_ok @ds:rb_count @ds:rb_layers (length @ds:created) (length @ds:newlayers)) nil)))))`,
+    ')',
+  );
   return lines.join('\n');
+}
+
+function normalizeBBox4(v) {
+  if (!isBBox4(v)) return null;
+  return v.map((n) => Number(n));
 }
 
 async function executeApplyPlan(plan) {
@@ -1587,6 +3975,7 @@ async function executeApplyPlan(plan) {
       stage: 'security',
       error: { code: 'LISP_BLOCKED', message: security.summary || '生成的 LISP 被安全规则拦截' },
       results: [],
+      rolled_back: false,
     };
   }
   try {
@@ -1597,6 +3986,7 @@ async function executeApplyPlan(plan) {
       stage: 'connect',
       error: { code: e.code || 'CAD_NOT_CONNECTED', message: e.message },
       results: [],
+      rolled_back: false,
     };
   }
   try {
@@ -1611,21 +4001,78 @@ async function executeApplyPlan(plan) {
           message: `CAD 执行结果无法解析: ${safeString(raw).slice(0, 200)}`,
         },
         results: [],
+        rolled_back: false,
       };
     }
-    const results = parsed.map((row) => {
+    const planById = new Map();
+    for (const el of plan.elements) {
+      if (el && safeString(el.id)) planById.set(`element:${el.id}`, el);
+    }
+    let rollbackMeta = null;
+    const results = [];
+    for (const row of parsed) {
       if (!Array.isArray(row) || row.length < 2) {
-        return { id: '', ok: false, detail: row };
+        results.push({ id: '', ok: false, detail: row, handle: null, bbox: null });
+        continue;
       }
       const id = safeString(row[0]);
-      const value = row[1];
-      if (Array.isArray(value) && safeString(value[0]) === 'error') {
-        return { id, ok: false, detail: safeString(value[1]) };
+      if (id === '__rollback__') {
+        const v = row[1];
+        rollbackMeta = Array.isArray(v)
+          ? {
+            ok: Number(v[0]) === 1,
+            removed_entities: Number(v[1]) || 0,
+            removed_layers: Number(v[2]) || 0,
+            created_entities: Number(v[3]) || 0,
+            created_layers: Number(v[4]) || 0,
+          }
+          : null;
+        continue;
       }
-      return { id, ok: Number(value) === 1, detail: value };
-    });
+      const planEntry = planById.get(id);
+      if (Array.isArray(row[1]) && safeString(row[1][0]) === 'error') {
+        results.push({ id, ok: false, detail: safeString(row[1][1]), handle: null, bbox: null });
+        continue;
+      }
+      if (row.length >= 3 && typeof row[1] === 'string') {
+        const ok = row[1] === 'ok';
+        const handle = safeString(row[2]) || null;
+        const bbox = normalizeBBox4(row[3]) || (ok && planEntry?.bbox ? planEntry.bbox : null);
+        const err = safeString(row[4]);
+        const entry = { id, ok, handle, bbox, detail: ok ? 1 : (err || row[1]) };
+        if (!ok) entry.error = err || row[1];
+        results.push(entry);
+        continue;
+      }
+      const value = row[1];
+      const ok = Number(value) === 1;
+      results.push({
+        id,
+        ok,
+        handle: null,
+        bbox: ok && planEntry?.bbox ? planEntry.bbox : null,
+        detail: value,
+      });
+    }
     const failed = results.filter((r) => !r.ok);
-    return { ok: failed.length === 0, stage: 'execute', results, failed_count: failed.length };
+    const rolledBack = failed.length > 0 && Boolean(rollbackMeta && rollbackMeta.ok);
+    if (failed.length > 0 && rollbackMeta) {
+      for (const r of results) {
+        if (r.ok && r.id.startsWith('element:')) r.rolled_back = true;
+      }
+    }
+    const evidence = results
+      .filter((r) => r.id.startsWith('element:'))
+      .map((r) => ({ id: r.id, handle: r.handle, bbox: r.bbox, ok: r.ok, rolled_back: Boolean(r.rolled_back) }));
+    return {
+      ok: failed.length === 0,
+      stage: 'execute',
+      results,
+      failed_count: failed.length,
+      rolled_back: rolledBack,
+      rollback: rollbackMeta,
+      evidence,
+    };
   } catch (e) {
     log(`designSpecApply execute error: ${e.message}`);
     return {
@@ -1633,6 +4080,7 @@ async function executeApplyPlan(plan) {
       stage: 'execute',
       error: { code: e.code || 'CAD_EXEC_FAILED', message: e.message },
       results: [],
+      rolled_back: false,
     };
   }
 }
@@ -1674,7 +4122,7 @@ export async function designSpecApply(params = {}) {
   if (dryRun) {
     return structuredResult({
       ...base,
-      note: 'dryRun=true（默认）：仅生成确定性执行计划，不修改图纸；显式传 dryRun=false 才会通过 entmake 执行 line/circle/lwpolyline/text/point',
+      note: 'dryRun=true（默认）：仅生成确定性执行计划，不修改图纸；显式传 dryRun=false 才会通过 entmake 执行基础图元与专业对象适配器（wall/grid/door/window/room/column/beam/slab/frame）',
     });
   }
 
@@ -1685,9 +4133,9 @@ export async function designSpecApply(params = {}) {
       ok: false,
       error: {
         code: 'NOTHING_TO_APPLY',
-        message: '没有可安全执行的基础图元（全部 unsupported 或元素为空）',
+        message: '没有可安全执行的元素（全部 unsupported 或元素为空）',
       },
-      note: '仅 line/circle/lwpolyline/text/point 会通过 entmake 执行；墙/门窗/轴网/房间等专业对象需 at-bim/at-arch/at-library 模板',
+      note: '支持基础图元与专业对象（wall/grid/door/window/room/column/beam/slab/frame）；其余类型请在 plan.unsupported 查看原因与建议',
     });
   }
 
@@ -1699,7 +4147,9 @@ export async function designSpecApply(params = {}) {
     partial: execution.ok && plan.unsupported.length > 0,
     execution,
     note: complete
-      ? '已按计划执行基础图元；建议再调用 drawing_extract_facts + drawing_verify 验证'
-      : '执行未完全成功或存在 unsupported 元素，请检查 execution.results / plan.unsupported',
+      ? '已按计划执行；建议再调用 drawing_extract_facts + drawing_verify 验证'
+      : (execution.rolled_back
+        ? '执行失败，已回滚本次新建的实体/图层；请检查 execution.results 与 rollback'
+        : '执行未完全成功或存在 unsupported 元素，请检查 execution.results / plan.unsupported'),
   });
 }
