@@ -18,7 +18,7 @@
       "environment": {
         "layer": "offline",
         "node": "v24.19.0",
-        "packageVersion": "1.13.12",
+        "packageVersion": "1.13.13",
         "fingerprint": "b4fa7daa36661f07"
       },
       "unverified": [
@@ -32,7 +32,7 @@
       "environment": {
         "layer": "ci",
         "node": "v24.19.0",
-        "packageVersion": "1.13.12",
+        "packageVersion": "1.13.13",
         "fingerprint": "e9fdad637f3828d5"
       },
       "reason": "本地改进任务未执行完整 GitHub Actions 三 Node 版本矩阵与签名构建；命令已固化，待 CI 跑完后回填 verifiedAt"
@@ -45,7 +45,7 @@
         "layer": "live",
         "platform": "AutoCAD",
         "node": "v24.19.0",
-        "packageVersion": "1.13.12",
+        "packageVersion": "1.13.13",
         "fingerprint": "a8d33c06937e95fc"
       },
       "reason": "AutoCAD 实机端点可达：new_document/绘图/清理通过；但远端运行的是旧版服务，stream_entities 仍含 prog1（AutoLISP 无此函数）报 no function definition: PROG1，需部署新版后重跑完整冒烟；本地已修复并用真机 eval_lisp_with_result 验证等价分页 LISP 正常",
@@ -66,7 +66,7 @@
         "platform": "AutoCAD",
         "version": "24.1s (LMS Tech)",
         "node": "v24.19.0",
-        "packageVersion": "1.13.12",
+        "packageVersion": "1.13.13",
         "fingerprint": "3081dfbdb007fd05"
       },
       "reason": "AutoCAD 24.1s 真机：new_document 成功（存在约 1s 文档初始化延迟），绘 25 条直线、close_dwg(save=\"false\") 清理成功；远端旧版 stream_entities 生成 (prog1 ...) 导致 no function definition: PROG1，分页链路未完成。本地已将 streaming/command-queue 改为 progn 清理并用真机 eval_lisp_with_result 验证等价 LISP 返回 (3 (LINE ...)) 正常，待部署新版后回填完整冒烟",
@@ -82,7 +82,7 @@
         "layer": "live",
         "platform": "ZWCAD",
         "node": "v24.19.0",
-        "packageVersion": "1.13.12",
+        "packageVersion": "1.13.13",
         "fingerprint": "7a6409d4f4066a5e"
       },
       "reason": "当前任务环境无 ZWCAD 实机端点",
@@ -96,7 +96,7 @@
         "layer": "live",
         "platform": "GStarCAD",
         "node": "v24.19.0",
-        "packageVersion": "1.13.12",
+        "packageVersion": "1.13.13",
         "fingerprint": "d162f5e5bac0199e"
       },
       "reason": "当前任务环境无 GStarCAD 实机端点",
@@ -110,7 +110,7 @@
         "layer": "live",
         "platform": "BricsCAD",
         "node": "v24.19.0",
-        "packageVersion": "1.13.12",
+        "packageVersion": "1.13.13",
         "fingerprint": "ab9bb3df57613935"
       },
       "reason": "当前任务环境无 BricsCAD 实机端点",

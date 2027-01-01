@@ -156,9 +156,13 @@ export async function bimFloor(level = null, thickness = 100, mode = 'whole') {
 }
 
 function resolveBimAuditScript() {
+    const explicit = String(process.env.ATLISP_BIM_AUDIT_SCRIPT || '').trim();
+    if (explicit) {
+        // 显式覆盖时严格按指定路径，不存在即报错，不静默回退到仓库默认脚本
+        return fs.existsSync(explicit) ? explicit : null;
+    }
     const here = path.dirname(fileURLToPath(import.meta.url));
     const candidates = [
-        process.env.ATLISP_BIM_AUDIT_SCRIPT,
         path.resolve(here, '../../../packages/at-bim/scripts/ifc_quality_audit.py'),
         path.resolve(here, '../../packages/at-bim/scripts/ifc_quality_audit.py'),
         path.resolve(process.cwd(), 'packages/at-bim/scripts/ifc_quality_audit.py'),
