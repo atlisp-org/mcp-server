@@ -485,6 +485,19 @@ const RULE_IDS = [
   'annotation-collision', 'dimension-chain', 'axis-number', 'room-area',
   'opening-number', 'elevation-annotation', 'schedule-completeness',
   'titleblock-fields', 'drawing-catalog', 'viewport-layout',
+  // 几何质量门控规则（EQ-P0-1：压字/压线/越界/残留/断链）
+  'text-overlap', 'text-line-collision', 'bbox-out-of-frame',
+  'text-residue-blacklist', 'unresolved-image',
+];
+
+const DEFAULT_TEXT_LINE_IGNORE_LAYERS = ['DEFPOINTS', 'GRID', 'FRAME', 'TITLE'];
+const DEFAULT_RESIDUE_BLACKLIST = [
+  '/\\bAI\\b/',
+  '/\\bAIGC\\b/',
+  '/\\bLLM\\b/',
+  'ChatGPT', 'Claude', 'DeepSeek', 'Gemini', 'Copilot', 'Midjourney',
+  'Stable Diffusion', 'DALL-E', 'DALL·E',
+  '人工智能', '大模型', '生成器', '自动生成', 'AI生成', 'AI 生成',
 ];
 
 function rectOfBBox(raw) {
@@ -643,6 +656,376 @@ function classifyScheduleTable(table) {
     problems.push({ type: 'EMPTY_SCHEDULE' });
   }
   return { type, problems, dataRows, numberValues, headers, colIndex };
+}
+
+
+// ---- EQ-P0-1 几何质量门控辅助：文字包围盒/旋转、多边形相交、线段与引用判定 ----
+
+function signedPolygonArea(poly) {
+  let sum = 0;
+  for (let i = 0; i < poly.length; i += 1) {
+    const a = poly[i];
+    const b = poly[(i + 1) % poly.length];
+    sum += a[0] * b[1] - b[0] * a[1];
+  }
+  return sum / 2;
+}
+
+function ensureCcwPolygon(poly) {
+  return signedPolygonArea(poly) < 0 ? [...poly].reverse() : poly;
+}
+
+function polygonBBox(poly) {
+  if (!Array.isArray(poly) || poly.length === 0) return null;
+  const xs = poly.map((pt) => pt[0]);
+  const ys = poly.map((pt) => pt[1]);
+  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+}
+
+function polygonAreaAbs(poly) {
+  return Math.abs(signedPolygonArea(poly));
+}
+
+function clipConvexPolygons(subjectPoly, clipPoly) {
+  const clip = ensureCcwPolygon(clipPoly);
+  let output = [...subjectPoly];
+  for (let i = 0; i < clip.length && output.length > 0; i += 1) {
+    const a = clip[i];
+    const b = clip[(i + 1) % clip.length];
+    const input = output;
+    output = [];
+    const side = (p) => (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+    const intersect = (p, q) => {
+      const sp = side(p);
+      const sq = side(q);
+      const denom = sp - sq;
+      if (Math.abs(denom) < 1e-12) return [p[0], p[1]];
+      const t = sp / denom;
+      return [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
+    };
+    for (let j = 0; j < input.length; j += 1) {
+      const cur = input[j];
+      const prev = input[(j + input.length - 1) % input.length];
+      const curIn = side(cur) >= -1e-9;
+      const prevIn = side(prev) >= -1e-9;
+      if (curIn) {
+        if (!prevIn) output.push(intersect(prev, cur));
+        output.push(cur);
+      } else if (prevIn) {
+        output.push(intersect(prev, cur));
+      }
+    }
+  }
+  return output;
+}
+
+function polygonOverlapArea(a, b) {
+  if (!a || !b || a.length < 3 || b.length < 3) return 0;
+  const ba = polygonBBox(a);
+  const bb = polygonBBox(b);
+  if (!ba || !bb || overlapArea(ba, bb) <= 0) return 0;
+  const inter = clipConvexPolygons(a, b);
+  if (!inter || inter.length < 3) return 0;
+  return polygonAreaAbs(inter);
+}
+
+function pointInConvexPolygon(pt, poly) {
+  const ccw = ensureCcwPolygon(poly);
+  for (let i = 0; i < ccw.length; i += 1) {
+    const a = ccw[i];
+    const b = ccw[(i + 1) % ccw.length];
+    const cross = (b[0] - a[0]) * (pt[1] - a[1]) - (b[1] - a[1]) * (pt[0] - a[0]);
+    if (cross < -1e-9) return false;
+  }
+  return true;
+}
+
+function segmentsIntersect(a, b, c, d) {
+  const cross = (p, q, r) => (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+  const d1 = cross(c, d, a);
+  const d2 = cross(c, d, b);
+  const d3 = cross(a, b, c);
+  const d4 = cross(a, b, d);
+  if (((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0))
+    && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))) return true;
+  const onSeg = (p, q, r) => Math.min(p[0], q[0]) - 1e-9 <= r[0] && r[0] <= Math.max(p[0], q[0]) + 1e-9
+    && Math.min(p[1], q[1]) - 1e-9 <= r[1] && r[1] <= Math.max(p[1], q[1]) + 1e-9;
+  if (Math.abs(d1) <= 1e-9 && onSeg(c, d, a)) return true;
+  if (Math.abs(d2) <= 1e-9 && onSeg(c, d, b)) return true;
+  if (Math.abs(d3) <= 1e-9 && onSeg(a, b, c)) return true;
+  if (Math.abs(d4) <= 1e-9 && onSeg(a, b, d)) return true;
+  return false;
+}
+
+function segmentIntersectsPolygon(seg, poly) {
+  if (!seg || !poly || poly.length < 3) return false;
+  const [a, b] = seg;
+  if (pointInConvexPolygon(a, poly) || pointInConvexPolygon(b, poly)) return true;
+  for (let i = 0; i < poly.length; i += 1) {
+    const c = poly[i];
+    const d = poly[(i + 1) % poly.length];
+    if (segmentsIntersect(a, b, c, d)) return true;
+  }
+  return false;
+}
+
+function textContentForBox(t) {
+  return safeString(t?.content ?? t?.text ?? t?.value);
+}
+
+function textAnchorOf(t) {
+  const g = asObject(t?.geometry);
+  const x = finiteNumber(t?.x ?? g.x ?? t?.position?.[0]);
+  const y = finiteNumber(t?.y ?? g.y ?? t?.position?.[1]);
+  if (x === null || y === null) return null;
+  return { x, y };
+}
+
+function normalizeHAlign(raw) {
+  if (raw === null || raw === undefined || raw === '') return 'left';
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    if (raw === 1) return 'center';
+    if (raw === 2) return 'right';
+    return 'left';
+  }
+  const s = safeString(raw).trim().toLowerCase();
+  if (/^(center|centre|middle|mc|c|tc|bc|居中|中心)$/.test(s)) return 'center';
+  if (/^(right|r|mr|tr|br|右|靠右)$/.test(s)) return 'right';
+  if (/^(left|l|ml|tl|bl|左|靠左)$/.test(s)) return 'left';
+  if (/center|居中|中心/.test(s)) return 'center';
+  if (/right|靠右|右/.test(s)) return 'right';
+  return 'left';
+}
+
+function normalizeVAlign(raw) {
+  if (raw === null || raw === undefined || raw === '') return 'baseline';
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    if (raw === 2 || raw === 1) return 'middle';
+    if (raw === 3) return 'top';
+    return 'baseline';
+  }
+  const s = safeString(raw).trim().toLowerCase();
+  if (/^(middle|mid|m|mc|center|centre|居中|中间)$/.test(s)) return 'middle';
+  if (/^(top|t|tc|上|顶部)$/.test(s)) return 'top';
+  if (/^(bottom|b|bc|下|底部)$/.test(s)) return 'bottom';
+  if (/middle|mid|中间/.test(s)) return 'middle';
+  if (/top|顶部/.test(s)) return 'top';
+  return 'baseline';
+}
+
+function textBoxOf(t, { defaultHeight = 3 } = {}) {
+  const explicit = rectOfBBox(t?.bbox) || rectOfBBox(t?.geometry?.bbox);
+  if (explicit) {
+    const poly = [
+      [explicit[0], explicit[1]], [explicit[2], explicit[1]],
+      [explicit[2], explicit[3]], [explicit[0], explicit[3]],
+    ];
+    return {
+      bbox: explicit,
+      poly,
+      explicit_bbox: true,
+      height: Math.max(0, explicit[3] - explicit[1]),
+      content: textContentForBox(t),
+      anchor: null,
+      rotation: 0,
+      align: { h: 'left', v: 'baseline' },
+    };
+  }
+  const anchor = textAnchorOf(t);
+  if (!anchor) return null;
+  const content = textContentForBox(t);
+  const g = asObject(t?.geometry);
+  const rawHeight = finiteNumber(t?.height ?? g.height ?? t?.text_height);
+  const h = rawHeight !== null && rawHeight > 0 ? rawHeight : defaultHeight;
+  const explicitWidth = finiteNumber(t?.width ?? g.width ?? t?.box_width);
+  const chars = Array.from(content.trim()).length;
+  const w = explicitWidth !== null && explicitWidth > 0
+    ? explicitWidth
+    : Math.max(h, Math.max(1, chars) * h * 0.65);
+
+  const alignRaw = t?.align ?? t?.alignment ?? g.align ?? g.alignment;
+  let hRaw = t?.halign ?? t?.horizontal_alignment ?? t?.align_h ?? g.halign;
+  let vRaw = t?.valign ?? t?.vertical_alignment ?? t?.align_v ?? g.valign;
+  if (isPlainObject(alignRaw)) {
+    if (hRaw === undefined || hRaw === null) hRaw = alignRaw.horizontal ?? alignRaw.h ?? alignRaw.x;
+    if (vRaw === undefined || vRaw === null) vRaw = alignRaw.vertical ?? alignRaw.v ?? alignRaw.y;
+  } else if (typeof alignRaw === 'string') {
+    const s = alignRaw.trim().toLowerCase();
+    if (hRaw === undefined || hRaw === null) hRaw = alignRaw;
+    if ((vRaw === undefined || vRaw === null) && /^(middle|mid|mc|center_middle)$/.test(s)) vRaw = 'middle';
+  }
+  const hAlign = normalizeHAlign(hRaw);
+  const vAlign = normalizeVAlign(vRaw);
+  let x0 = 0;
+  let x1 = w;
+  if (hAlign === 'center') { x0 = -w / 2; x1 = w / 2; } else if (hAlign === 'right') { x0 = -w; x1 = 0; }
+  let y0 = 0;
+  let y1 = h;
+  if (vAlign === 'middle') { y0 = -h / 2; y1 = h / 2; } else if (vAlign === 'top') { y0 = -h; y1 = 0; }
+
+  const rotation = finiteNumber(t?.rotation ?? g.rotation ?? t?.angle) ?? 0;
+  const rad = rotation * Math.PI / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const local = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+  const poly = local.map(([lx, ly]) => [
+    anchor.x + lx * cos - ly * sin,
+    anchor.y + lx * sin + ly * cos,
+  ]);
+  return {
+    bbox: polygonBBox(poly),
+    poly,
+    explicit_bbox: false,
+    height: h,
+    width: w,
+    content,
+    anchor,
+    rotation,
+    align: { h: hAlign, v: vAlign },
+  };
+}
+
+function textBoxRecord(t, box) {
+  return {
+    handle: safeString(t?.handle),
+    layer: safeString(t?.layer),
+    content: textContentForBox(t).slice(0, 60),
+    x: finiteNumber(t?.x ?? t?.geometry?.x),
+    y: finiteNumber(t?.y ?? t?.geometry?.y),
+    height: box.height,
+    rotation: box.rotation,
+    align: box.align,
+    bbox: box.bbox,
+  };
+}
+
+function matchesIgnoredLayer(layer, ignoreList) {
+  const l = safeString(layer).trim().toLowerCase();
+  if (!l) return false;
+  return ignoreList.some((raw) => {
+    const n = safeString(raw).trim().toLowerCase();
+    if (!n) return false;
+    return l === n || l.startsWith(`${n}-`) || l.startsWith(`${n}_`) || l.startsWith(`${n}:`);
+  });
+}
+
+function explicitSegmentList(e) {
+  const g = asObject(e?.geometry);
+  const raw = Array.isArray(e?.segments) ? e.segments
+    : (Array.isArray(g.segments) ? g.segments : null);
+  if (!raw) return [];
+  const out = [];
+  for (const seg of raw) {
+    if (Array.isArray(seg) && seg.length >= 2) {
+      if (seg.length === 4 && seg.every((v) => Number.isFinite(Number(v)))) {
+        out.push([[Number(seg[0]), Number(seg[1])], [Number(seg[2]), Number(seg[3])]]);
+      } else {
+        const p1 = Array.isArray(seg[0]) ? seg[0] : null;
+        const p2 = Array.isArray(seg[1]) ? seg[1] : null;
+        if (p1 && p2) {
+          const a = [Number(p1[0]), Number(p1[1])];
+          const b = [Number(p2[0]), Number(p2[1])];
+          if ([...a, ...b].every(Number.isFinite)) out.push([a, b]);
+        }
+      }
+    } else if (isPlainObject(seg)) {
+      const s = Array.isArray(seg.start) ? seg.start : null;
+      const en = Array.isArray(seg.end) ? seg.end : null;
+      if (s && en) {
+        const a = [Number(s[0]), Number(s[1])];
+        const b = [Number(en[0]), Number(en[1])];
+        if ([...a, ...b].every(Number.isFinite)) out.push([a, b]);
+      }
+    }
+  }
+  return out;
+}
+
+function lineSegmentsOfEntity(e) {
+  const segs = explicitSegmentList(e);
+  const type = safeString(e?.type).toUpperCase();
+  const g = asObject(e?.geometry);
+  const x1 = finiteNumber(g.x1 ?? e?.x1);
+  const y1 = finiteNumber(g.y1 ?? e?.y1);
+  const x2 = finiteNumber(g.x2 ?? e?.x2);
+  const y2 = finiteNumber(g.y2 ?? e?.y2);
+  if (segs.length === 0 && [x1, y1, x2, y2].every((v) => v !== null)) {
+    segs.push([[x1, y1], [x2, y2]]);
+  }
+  if (segs.length > 0) return segs;
+  const isLine = type === 'LINE';
+  const isPoly = /^(LWPOLYLINE|POLYLINE|SPLINE)$/.test(type);
+  if (!isLine && !isPoly) return [];
+  const pts = pointsOfEntity(e);
+  if (isLine) {
+    return pts.length >= 2 ? [[pts[0], pts[1]]] : [];
+  }
+  if (pts.length < 2) return [];
+  for (let i = 0; i < pts.length - 1; i += 1) segs.push([pts[i], pts[i + 1]]);
+  const closed = g.closed ?? e?.closed;
+  if (closed === true && pts.length >= 3) segs.push([pts[pts.length - 1], pts[0]]);
+  return segs;
+}
+
+function referenceArray(value) {
+  if (Array.isArray(value)) return value;
+  if (isPlainObject(value) && Array.isArray(value.items)) return value.items;
+  return [];
+}
+
+function collectReferenceItems(f) {
+  const items = [];
+  const pushList = (source, kind) => {
+    for (const raw of referenceArray(f[source])) {
+      if (!isPlainObject(raw)) continue;
+      const itemKind = safeString(raw.kind || raw.type || kind) || kind;
+      items.push({ source, kind: itemKind, item: raw });
+    }
+  };
+  pushList('images', 'image');
+  pushList('xrefs', 'xref');
+  pushList('external_references', 'xref');
+  pushList('references', 'reference');
+  for (const blk of asArray(f.blocks).filter(isPlainObject)) {
+    const type = safeString(blk.type || blk.kind);
+    if (blk.is_xref === true || blk.xref === true || /xref/i.test(type)) {
+      items.push({ source: 'blocks', kind: 'xref', item: blk });
+    }
+  }
+  for (const ent of asArray(f.entities).filter(isPlainObject)) {
+    const type = safeString(ent.type).toUpperCase();
+    const isRefEntity = /^(IMAGE|IMAGEDEF|XREF|XREF_?INSTANCE)$/.test(type)
+      || /UNDERLAY$/.test(type)
+      || ent.is_xref === true || ent.xref === true;
+    if (isRefEntity) {
+      const kind = /^(IMAGE|IMAGEDEF)$/.test(type) ? 'image' : 'xref';
+      items.push({ source: 'entities', kind, item: ent });
+    }
+  }
+  return items;
+}
+
+function unresolvedReferenceReason(item) {
+  const flagTrue = ['unresolved', 'missing', 'broken', 'file_missing', 'not_found', 'disconnected', 'detached', 'lost'];
+  for (const key of flagTrue) {
+    if (item[key] === true) return `${key}=true`;
+  }
+  const flagFalse = ['resolved', 'exists', 'file_exists', 'found', 'available', 'valid'];
+  for (const key of flagFalse) {
+    const v = item[key];
+    if (v === false || (typeof v === 'string' && /^(false|0|no)$/i.test(v.trim()))) return `${key}=${String(v)}`;
+  }
+  const statusKeys = ['status', 'state', 'link_status', 'xref_status', 'image_status', 'load_status', 'reference_status'];
+  for (const key of statusKeys) {
+    const raw = item[key];
+    const status = safeString(raw).trim();
+    if (!status) continue;
+    if (/^(ok|resolved|loaded|valid|found|linked|正常|已解析|已加载)$/i.test(status)) continue;
+    if (/(unresolved|missing|not[\s_-]?found|broken|unlinked|lost|断链|缺失|未找到|丢失|断开)/i.test(status)) {
+      return `${key}=${status}`;
+    }
+  }
+  return null;
 }
 
 /**
@@ -1838,6 +2221,333 @@ export function runBasicRules(facts, options = {}) {
     }
   }
 
+
+  // ---- EQ-P0-1: 压字（文字包围盒重叠） ----
+  if (wants('text-overlap')) {
+    const boxes = [];
+    texts.forEach((t) => {
+      const content = textContentForBox(t).trim();
+      const hasExplicit = rectOfBBox(t.bbox) || rectOfBBox(t.geometry?.bbox);
+      if (!content && !hasExplicit) return;
+      const box = textBoxOf(t);
+      if (!box) return;
+      boxes.push({ t, box });
+    });
+    if (boxes.length < 2) {
+      skipped.push({ rule_id: 'text-overlap', reason: 'facts 缺少足够带坐标/bbox 的文字，跳过压字检查' });
+    } else {
+      executed.push('text-overlap');
+      const threshold = Math.max(0, finiteNumber(options.overlapThreshold)
+        ?? finiteNumber(options.textOverlapThreshold) ?? 0.18);
+      const pairs = [];
+      for (let i = 0; i < boxes.length; i += 1) {
+        for (let j = i + 1; j < boxes.length; j += 1) {
+          const a = boxes[i];
+          const b = boxes[j];
+          const ha = safeString(a.t.handle);
+          const hb = safeString(b.t.handle);
+          if (ha && hb && ha === hb) continue;
+          const ia = polygonOverlapArea(a.box.poly, b.box.poly);
+          if (ia <= 0) continue;
+          const minArea = Math.min(polygonAreaAbs(a.box.poly), polygonAreaAbs(b.box.poly));
+          const ratio = minArea > 0 ? ia / minArea : 0;
+          if (ratio < threshold) continue;
+          pairs.push({
+            overlap_ratio: Math.round(ratio * 1000) / 1000,
+            overlap_area: Number(ia.toFixed(6)),
+            a: textBoxRecord(a.t, a.box),
+            b: textBoxRecord(b.t, b.box),
+          });
+        }
+      }
+      if (pairs.length > 0) {
+        pushIssue({
+          rule_id: 'text-overlap',
+          severity: 'warning',
+          message: `${pairs.length} 对文字包围盒重叠（压字，阈值 ${threshold}）`,
+          evidence: {
+            count: pairs.length,
+            overlap_threshold: threshold,
+            pairs: pairs.slice(0, 20),
+          },
+          suggestion: '移动/缩小重叠文字，或调整对齐与旋转角度避免文字相互遮挡',
+          category: 'text',
+        });
+      }
+    }
+  }
+
+  // ---- EQ-P0-1: 压线（线段穿过文字包围盒） ----
+  if (wants('text-line-collision')) {
+    const ignoreRaw = Array.isArray(options.ignoreLayers)
+      ? options.ignoreLayers
+      : (Array.isArray(options.textLineIgnoreLayers)
+        ? options.textLineIgnoreLayers
+        : DEFAULT_TEXT_LINE_IGNORE_LAYERS);
+    const ignoreList = ignoreRaw.map((s) => safeString(s).trim()).filter(Boolean);
+    const boxes = [];
+    texts.forEach((t) => {
+      const content = textContentForBox(t).trim();
+      const hasExplicit = rectOfBBox(t.bbox) || rectOfBBox(t.geometry?.bbox);
+      if (!content && !hasExplicit) return;
+      const box = textBoxOf(t);
+      if (!box) return;
+      boxes.push({ t, box });
+    });
+    const segments = [];
+    entities.forEach((e, idx) => {
+      if (matchesIgnoredLayer(e.layer, ignoreList)) return;
+      const segs = lineSegmentsOfEntity(e);
+      segs.forEach((seg, segIdx) => {
+        segments.push({
+          handle: safeString(e.handle),
+          layer: safeString(e.layer),
+          type: safeString(e.type),
+          segment: seg,
+          key: `${safeString(e.handle) || `e${idx}`}#${segIdx}`,
+        });
+      });
+    });
+    if (boxes.length === 0 || segments.length === 0) {
+      skipped.push({
+        rule_id: 'text-line-collision',
+        reason: segments.length === 0
+          ? 'facts 缺少可解析的线段（LINE/多段线端点/geometry.start-end），跳过压线检查'
+          : 'facts 缺少带坐标/bbox 的文字，跳过压线检查',
+      });
+    } else {
+      executed.push('text-line-collision');
+      const collisions = [];
+      const seenPairs = new Set();
+      for (const { t, box } of boxes) {
+        const textKey = safeString(t.handle) || safeString(t.content).slice(0, 30);
+        for (const seg of segments) {
+          const pairKey = `${textKey}|${seg.key}`;
+          if (seenPairs.has(pairKey)) continue;
+          if (!segmentIntersectsPolygon(seg.segment, box.poly)) continue;
+          seenPairs.add(pairKey);
+          collisions.push({
+            text: textBoxRecord(t, box),
+            line: {
+              handle: seg.handle,
+              layer: seg.layer,
+              type: seg.type,
+              start: seg.segment[0],
+              end: seg.segment[1],
+            },
+          });
+        }
+      }
+      if (collisions.length > 0) {
+        pushIssue({
+          rule_id: 'text-line-collision',
+          severity: 'warning',
+          message: `${collisions.length} 处线段穿过文字包围盒（压线）`,
+          evidence: {
+            count: collisions.length,
+            ignored_layers: ignoreList,
+            collisions: collisions.slice(0, 20),
+          },
+          suggestion: '移动文字或断开/调整穿越文字的线段，确保文字清晰可读',
+          category: 'text',
+        });
+      }
+    }
+  }
+
+  // ---- EQ-P0-1: 越界（对象 bbox 超出所有图框范围） ----
+  if (wants('bbox-out-of-frame')) {
+    const frameList = asArray(f.frames).filter(isPlainObject).map((fr) => {
+      const bbox = rectOfBBox(fr.bbox);
+      return bbox ? { bbox, handle: safeString(fr.handle), name: safeString(fr.name) } : null;
+    }).filter(Boolean);
+    if (frameList.length === 0) {
+      skipped.push({ rule_id: 'bbox-out-of-frame', reason: 'facts 缺少有效图框 bbox（frames[].bbox），跳过图框越界检查' });
+    } else {
+      const tol = Math.max(0, finiteNumber(options.frameTolerance) ?? 0);
+      const candidates = [];
+      const textHandles = new Set(texts.map((t) => safeString(t.handle)).filter(Boolean));
+      entities.forEach((e) => {
+        const type = safeString(e.type).toUpperCase();
+        const handle = safeString(e.handle);
+        if (handle && textHandles.has(handle) && /^(TEXT|MTEXT|ATTRIB|TCH_TEXT|TCH_MTEXT)$/.test(type)) return;
+        const bbox = bboxOfEntity(e);
+        if (!bbox) return;
+        candidates.push({ kind: 'entity', handle, layer: safeString(e.layer), type: safeString(e.type), bbox });
+      });
+      texts.forEach((t) => {
+        const box = textBoxOf(t);
+        if (!box) return;
+        candidates.push({
+          kind: 'text',
+          handle: safeString(t.handle),
+          layer: safeString(t.layer),
+          type: safeString(t.type, 'TEXT'),
+          bbox: box.bbox,
+          text: textContentForBox(t).slice(0, 60),
+        });
+      });
+      asArray(f.rooms).filter(isPlainObject).forEach((r) => {
+        const bbox = rectOfBBox(r.bbox);
+        if (!bbox) return;
+        candidates.push({
+          kind: 'room',
+          handle: safeString(r.handle || r.id),
+          layer: safeString(r.layer),
+          name: safeString(r.name),
+          bbox,
+        });
+      });
+      if (candidates.length === 0) {
+        skipped.push({ rule_id: 'bbox-out-of-frame', reason: 'facts 缺少可校验 bbox 的对象，跳过图框越界检查' });
+      } else {
+        executed.push('bbox-out-of-frame');
+        const insideAnyFrame = (bbox) => frameList.some((fr) => (
+          bbox[0] >= fr.bbox[0] - tol && bbox[1] >= fr.bbox[1] - tol
+          && bbox[2] <= fr.bbox[2] + tol && bbox[3] <= fr.bbox[3] + tol
+        ));
+        const outside = candidates.filter((c) => !insideAnyFrame(c.bbox));
+        if (outside.length > 0) {
+          pushIssue({
+            rule_id: 'bbox-out-of-frame',
+            severity: 'warning',
+            message: `${outside.length} 个对象超出图框范围（容差 ${tol}）`,
+            evidence: {
+              count: outside.length,
+              tolerance: tol,
+              frame_count: frameList.length,
+              frames: frameList.slice(0, 10).map((fr) => ({ handle: fr.handle, name: fr.name, bbox: fr.bbox })),
+              items: outside.slice(0, 20),
+            },
+            suggestion: '将越界对象移入图框内，或确认其是否属于其它图框/布局',
+            category: 'geometry',
+          });
+        }
+      }
+    }
+  }
+
+  // ---- EQ-P0-1: 残留文字/属性黑名单 ----
+  if (wants('text-residue-blacklist')) {
+    const terms = options.blacklist !== undefined && options.blacklist !== null
+      ? normalizeBlacklist(options.blacklist)
+      : DEFAULT_RESIDUE_BLACKLIST;
+    const candidates = [];
+    const seen = new Set();
+    const addCandidate = (kind, ref, value, dedupeKey) => {
+      const text = safeString(value);
+      if (!text.trim()) return;
+      const key = dedupeKey || `${kind}|${ref.handle || ''}|${text}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      candidates.push({ kind, ...ref, value: text });
+    };
+    texts.forEach((t) => {
+      const handle = safeString(t.handle);
+      const content = safeString(t.content ?? t.text);
+      addCandidate('text', { field: 'content', handle, layer: safeString(t.layer), type: safeString(t.type, 'TEXT') },
+        content, `text|${handle}|${content}`);
+    });
+    entities.forEach((e) => {
+      const handle = safeString(e.handle);
+      const layer = safeString(e.layer);
+      const type = safeString(e.type);
+      const textLike = /^(TEXT|MTEXT|ATTRIB|TCH_TEXT|TCH_MTEXT)$/i.test(type) || e.text !== undefined || e.content !== undefined;
+      if (textLike) {
+        const content = safeString(e.text ?? e.content);
+        addCandidate('text', { field: 'text', handle, layer, type }, content, `text|${handle}|${content}`);
+      }
+      const attrs = normalizeAttributes(e);
+      for (const [tag, value] of Object.entries(attrs)) {
+        addCandidate('attribute', {
+          field: `attribs.${tag}`, tag, handle, layer, type,
+        }, value, `attr|${handle}|${tag}|${safeString(value)}`);
+      }
+    });
+    if (terms.length === 0) {
+      skipped.push({ rule_id: 'text-residue-blacklist', reason: 'blacklist 为空，跳过残留关键词检查' });
+    } else if (candidates.length === 0) {
+      skipped.push({ rule_id: 'text-residue-blacklist', reason: 'facts 不含可扫描的文字/属性，跳过残留关键词检查' });
+    } else {
+      executed.push('text-residue-blacklist');
+      const matchers = terms.map((term) => ({ term, test: blacklistMatcher(term) })).filter((m) => m.test);
+      const hits = [];
+      const byTerm = {};
+      for (const term of terms) byTerm[term] = 0;
+      for (const candidate of candidates) {
+        for (const { term, test } of matchers) {
+          if (!test(candidate.value)) continue;
+          byTerm[term] += 1;
+          hits.push({
+            term,
+            kind: candidate.kind,
+            field: candidate.field,
+            handle: candidate.handle,
+            layer: candidate.layer,
+            type: candidate.type || null,
+            tag: candidate.tag || null,
+            value: candidate.value.slice(0, 120),
+          });
+          break;
+        }
+      }
+      if (hits.length > 0) {
+        pushIssue({
+          rule_id: 'text-residue-blacklist',
+          severity: 'warning',
+          message: `${hits.length} 处文字/属性命中残留关键词黑名单`,
+          evidence: {
+            count: hits.length,
+            terms,
+            by_term: byTerm,
+            hits: hits.slice(0, 50),
+          },
+          suggestion: '清理或替换残留的 AI/生成器占位文字与块属性，改为正式图纸内容',
+          category: 'text',
+        });
+      }
+    }
+  }
+
+  // ---- EQ-P0-1: 图片/外部参照断链 ----
+  if (wants('unresolved-image')) {
+    const refs = collectReferenceItems(f);
+    if (refs.length === 0) {
+      skipped.push({ rule_id: 'unresolved-image', reason: 'facts 不含图片/外部参照数据（images/xrefs/IMAGE/XREF 实体），跳过断链检查' });
+    } else {
+      executed.push('unresolved-image');
+      const unresolved = [];
+      for (const { source, kind, item } of refs) {
+        const reason = unresolvedReferenceReason(item);
+        if (!reason) continue;
+        unresolved.push({
+          kind,
+          source,
+          handle: safeString(item.handle),
+          layer: safeString(item.layer),
+          name: safeString(item.name || item.block || item.xref_name || item.image_name || item.definition || item.id),
+          path: safeString(item.path || item.file || item.filename || item.file_path || item.source_path),
+          status: safeString(item.status || item.state || item.xref_status || item.image_status || item.link_status),
+          reason,
+        });
+      }
+      if (unresolved.length > 0) {
+        pushIssue({
+          rule_id: 'unresolved-image',
+          severity: 'warning',
+          message: `${unresolved.length} 个图片/外部参照断链（无法解析引用）`,
+          evidence: {
+            count: unresolved.length,
+            reference_count: refs.length,
+            references: unresolved.slice(0, 50),
+          },
+          suggestion: '重新指定图片/外部参照文件路径，或移除失效引用后重新加载图纸',
+          category: 'reference',
+        });
+      }
+    }
+  }
+
   return {
     issues,
     summary: { ...summarizeIssues(issues), rules_executed: executed, skipped },
@@ -1958,6 +2668,10 @@ export async function drawingCheckRules(params = {}) {
     dimensionTolerance: params.dimensionTolerance,
     axisTolerance: params.axisTolerance,
     titleblockRequiredFields: params.titleblockRequiredFields,
+    overlapThreshold: params.overlapThreshold,
+    frameTolerance: params.frameTolerance,
+    blacklist: params.blacklist,
+    ignoreLayers: params.ignoreLayers,
   });
   const issues = [...basic.issues];
   let atValidate = { available: false, reason: '未请求（includeAtValidate=false）' };
@@ -2625,6 +3339,10 @@ function verifyRuleSet(f, params) {
     dimensionTolerance: params.dimensionTolerance,
     axisTolerance: params.axisTolerance,
     titleblockRequiredFields: params.titleblockRequiredFields,
+    overlapThreshold: params.overlapThreshold,
+    frameTolerance: params.frameTolerance,
+    blacklist: params.blacklist,
+    ignoreLayers: params.ignoreLayers,
   });
   const errors = result.issues.filter((i) => i.severity === 'error' || i.severity === 'critical');
   const pass = errors.length === 0;

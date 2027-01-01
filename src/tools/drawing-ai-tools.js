@@ -86,7 +86,7 @@ export const tools = [
   {
     name: 'drawing_check_rules',
     description:
-      '确定性规则审查入口（只读）：优先复用传入的 atlisp.drawing-facts.v1，未传则自动调用 drawing_extract_facts 读取当前图；在 JS 内执行基础规则 text-height-min、text-height-max、allowed-layers、lineweight（有数据时）、closed-polygon，以及专业规则 boundary-closed（闭合缺口）、bbox-overlap（重叠）、out-of-bounds（越界）、opening-owner（洞口归属）、pipe-connectivity（管线连通）、annotation-duplicate/annotation-missing（标注重复/漏标）、table-consistency（图表一致性），以及 annotation-collision（文字重叠避让）、dimension-chain（尺寸链）、axis-number（轴号连续性）、room-area（房间名/面积一致性）、opening-number（门窗编号缺失/重复）、elevation-annotation（标高格式/冲突）、schedule-completeness（材料表/门窗表/设备表完整性）、titleblock-fields（图签字段）、drawing-catalog（图纸目录）、viewport-layout（布局视口/锁定），缺少对应数据时结构化 skipped；可选调用 CAD 内 at-validate 治理规则（包未加载时结构化降级，不抛异常）。每条 issue 含 rule_id/severity/evidence/suggestion，输出 summary，用于出图前自检/合规初筛；结果标注自检，不替代专业审查。',
+      '确定性规则审查入口（只读）：优先复用传入的 atlisp.drawing-facts.v1，未传则自动调用 drawing_extract_facts 读取当前图；在 JS 内执行基础规则 text-height-min、text-height-max、allowed-layers、lineweight（有数据时）、closed-polygon，以及专业规则 boundary-closed（闭合缺口）、bbox-overlap（重叠）、out-of-bounds（越界）、opening-owner（洞口归属）、pipe-connectivity（管线连通）、annotation-duplicate/annotation-missing（标注重复/漏标）、table-consistency（图表一致性），以及 annotation-collision（文字重叠避让）、dimension-chain（尺寸链）、axis-number（轴号连续性）、room-area（房间名/面积一致性）、opening-number（门窗编号缺失/重复）、elevation-annotation（标高格式/冲突）、schedule-completeness（材料表/门窗表/设备表完整性）、titleblock-fields（图签字段）、drawing-catalog（图纸目录）、viewport-layout（布局视口/锁定），以及几何质量门控规则 text-overlap（文字包围盒重叠/压字，按字高/内容估算并支持 bbox/对齐/旋转，阈值 overlapThreshold 默认 0.18）、text-line-collision（线段穿文字框/压线，默认忽略 DEFPOINTS/GRID/FRAME/TITLE 图层，可用 ignoreLayers 覆盖）、bbox-out-of-frame（对象 bbox 相对 frames[].bbox 越界，容差 frameTolerance 默认 0）、text-residue-blacklist（TEXT/MTEXT/ATTRIB 与块属性命中残留关键词，默认 AI/生成器词表，可用 blacklist 自定义）、unresolved-image（图片/外部参照断链），缺少对应数据时结构化 skipped；可选调用 CAD 内 at-validate 治理规则（包未加载时结构化降级，不抛异常）。每条 issue 含 rule_id/severity/evidence/suggestion，输出 summary，用于出图前自检/合规初筛；结果标注自检，不替代专业审查。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -121,6 +121,18 @@ export const tools = [
           type: 'array',
           description: '图签必填字段 key 列表（titleblock-fields，默认 number/title/scale/date/designer/checker）',
           items: { type: 'string', description: '字段 key，如 number/title/scale/date/designer/checker' },
+        },
+        overlapThreshold: { type: 'number', description: '文字包围盒重叠率阈值（text-overlap，默认 0.18，按较小文字框面积计）' },
+        frameTolerance: { type: 'number', description: '相对图框 bbox 的越界容差（bbox-out-of-frame，默认 0）' },
+        blacklist: {
+          type: 'array',
+          description: '残留关键词黑名单（text-residue-blacklist）；省略时使用默认 AI/生成器词表，支持普通关键词与 /正则/ 形式',
+          items: { type: 'string', description: '关键词或 /正则/' },
+        },
+        ignoreLayers: {
+          type: 'array',
+          description: '压线检查忽略的图层名（text-line-collision，默认 DEFPOINTS/GRID/FRAME/TITLE）',
+          items: { type: 'string', description: '图层名（大小写不敏感，支持 GRID-AXIS 等前缀）' },
         },
         includeAtValidate: { type: 'boolean', description: '是否调用 CAD 内 at-validate:ai-governance-json（默认 false，包未加载时结构化降级）' },
         ...SNAPSHOT_OPTION_PROPS,

@@ -1836,3 +1836,281 @@ describe('drawing-ai · P1-9 标注/表格/图框/布局深化规则与出图计
     expect(sc.issues.map((i) => i.rule_id)).toEqual(['room-area']);
   });
 });
+
+describe('drawing-ai · EQ-P0-1 几何质量门控规则', () => {
+  const NEW_RULES = [
+    'text-overlap', 'text-line-collision', 'bbox-out-of-frame',
+    'text-residue-blacklist', 'unresolved-image',
+  ];
+
+  it('text-overlap：缺 bbox 按字高/内容估算命中压字，分开文字不误报，阈值可配', () => {
+    const facts = baseFacts({
+      texts: [
+        { handle: 'T1', layer: 'TEXT', content: '重叠文字', height: 4, x: 0, y: 0 },
+        { handle: 'T2', layer: 'TEXT', content: '重叠文字', height: 4, x: 1, y: 0 },
+        { handle: 'T3', layer: 'TEXT', content: '正常文字', height: 4, x: 100, y: 0 },
+      ],
+    });
+    const r = runBasicRules(facts, { rules: ['text-overlap'] });
+    const issue = r.issues.find((i) => i.rule_id === 'text-overlap');
+    expect(issue).toBeTruthy();
+    expect(issue.evidence).toMatchObject({ count: 1, overlap_threshold: 0.18 });
+    expect(issue.evidence.pairs[0]).toMatchObject({
+      a: expect.objectContaining({ handle: 'T1' }),
+      b: expect.objectContaining({ handle: 'T2' }),
+      overlap_ratio: expect.any(Number),
+    });
+    expect(issue.evidence.pairs[0].overlap_ratio).toBeGreaterThan(0.18);
+    expect(issue.evidence.pairs[0].a.bbox).toHaveLength(4);
+    expect(issue.evidence.pairs[0].b.bbox).toHaveLength(4);
+    expect(issue.suggestion).toBeTruthy();
+
+    const strict = runBasicRules(facts, { rules: ['text-overlap'], overlapThreshold: 0.99 });
+    expect(strict.issues.filter((i) => i.rule_id === 'text-overlap')).toHaveLength(0);
+    expect(strict.summary.rules_executed).toContain('text-overlap');
+
+    const clean = runBasicRules(baseFacts({
+      texts: [
+        { handle: 'A', content: '左上', height: 3, x: 0, y: 0 },
+        { handle: 'B', content: '右下', height: 3, x: 30, y: 0 },
+      ],
+    }), { rules: ['text-overlap'] });
+    expect(clean.issues).toEqual([]);
+  });
+
+  it('text-overlap：支持显式 bbox、对齐与旋转文字', () => {
+    const explicit = runBasicRules(baseFacts({
+      texts: [
+        { handle: 'E1', layer: 'TEXT', bbox: [0, 0, 20, 10] },
+        { handle: 'E2', layer: 'TEXT', bbox: [5, 0, 25, 10] },
+      ],
+    }), { rules: ['text-overlap'] });
+    expect(explicit.issues[0].evidence.pairs[0]).toMatchObject({
+      a: expect.objectContaining({ handle: 'E1' }),
+      b: expect.objectContaining({ handle: 'E2' }),
+    });
+
+    // 居中对齐：A 以 x=100 为中心占 [97.4,102.6]，B 在 [103,108.2] 不应重叠
+    const centered = runBasicRules(baseFacts({
+      texts: [
+        { handle: 'C1', content: 'AB', height: 4, x: 100, y: 0, align: 'center' },
+        { handle: 'C2', content: 'AB', height: 4, x: 103, y: 0, align: 'left' },
+      ],
+    }), { rules: ['text-overlap'] });
+    expect(centered.issues).toEqual([]);
+
+    // 旋转 90° 后文字框沿 y 轴展开，与右侧水平文字不重叠
+    const rotated = runBasicRules(baseFacts({
+      texts: [
+        { handle: 'R1', content: 'ABCD', height: 4, x: 100, y: 0, rotation: 90 },
+        { handle: 'R2', content: 'WXYZ', height: 4, x: 104, y: 0, rotation: 0 },
+      ],
+    }), { rules: ['text-overlap'] });
+    expect(rotated.issues).toEqual([]);
+
+    const rotEvidence = runBasicRules(baseFacts({
+      texts: [
+        { handle: 'R1', content: 'ABCD', height: 4, x: 100, y: 0, rotation: 90 },
+        { handle: 'R3', content: 'XY', height: 4, x: 97, y: 2, rotation: 0 },
+      ],
+    }), { rules: ['text-overlap'] });
+    const pair = rotEvidence.issues[0]?.evidence?.pairs?.[0];
+    expect(pair).toBeTruthy();
+    expect(pair.a).toMatchObject({ handle: 'R1', rotation: 90 });
+    expect(pair.a.bbox[0]).toBeCloseTo(96, 5);
+    expect(pair.a.bbox[1]).toBeCloseTo(0, 5);
+    expect(pair.a.bbox[2]).toBeCloseTo(100, 5);
+    expect(pair.a.bbox[3]).toBeCloseTo(10.4, 5);
+  });
+
+  it('text-line-collision：线段穿文字框命中，忽略图层与远处线段不误报，可自定义忽略图层', () => {
+    const base = () => baseFacts({
+      texts: [
+        { handle: 'T1', layer: 'TEXT', content: 'AB', height: 4, x: 10, y: 10 },
+      ],
+      entities: [
+        { type: 'LINE', handle: 'L1', layer: 'WALL', geometry: { start: [0, 12], end: [30, 12] } },
+        { type: 'LINE', handle: 'L2', layer: 'GRID-AXIS', geometry: { start: [0, 12], end: [30, 12] } },
+        { type: 'LINE', handle: 'L3', layer: 'DEFPOINTS', geometry: { start: [0, 12], end: [30, 12] } },
+        { type: 'LINE', handle: 'L4', layer: 'WALL', geometry: { start: [0, 100], end: [30, 100] } },
+      ],
+    });
+    const r = runBasicRules(base(), { rules: ['text-line-collision'] });
+    const issue = r.issues.find((i) => i.rule_id === 'text-line-collision');
+    expect(issue).toBeTruthy();
+    expect(issue.evidence.count).toBe(1);
+    expect(issue.evidence.ignored_layers).toEqual(['DEFPOINTS', 'GRID', 'FRAME', 'TITLE']);
+    expect(issue.evidence.collisions[0]).toMatchObject({
+      text: expect.objectContaining({ handle: 'T1' }),
+      line: expect.objectContaining({ handle: 'L1', layer: 'WALL' }),
+    });
+
+    const customIgnore = runBasicRules(base(), {
+      rules: ['text-line-collision'],
+      ignoreLayers: ['WALL', 'GRID', 'DEFPOINTS', 'FRAME', 'TITLE'],
+    });
+    expect(customIgnore.issues).toEqual([]);
+
+    const clean = runBasicRules(baseFacts({
+      texts: [{ handle: 'T1', content: 'AB', height: 4, x: 10, y: 10 }],
+      entities: [{ type: 'LINE', handle: 'L9', layer: 'WALL', geometry: { start: [0, 100], end: [30, 100] } }],
+    }), { rules: ['text-line-collision'] });
+    expect(clean.issues).toEqual([]);
+  });
+
+  it('bbox-out-of-frame：相对多个图框越界命中，容差可配，图框内不误报', () => {
+    const facts = baseFacts({
+      frames: [
+        { name: 'F1', handle: 'F1', bbox: [0, 0, 100, 100] },
+        { name: 'F2', handle: 'F2', bbox: [200, 0, 300, 100] },
+      ],
+      entities: [
+        { type: 'LWPOLYLINE', handle: 'E1', layer: 'WALL', bbox: [10, 10, 50, 50] },
+        { type: 'LWPOLYLINE', handle: 'E2', layer: 'WALL', bbox: [98, 10, 102, 50] },
+        { type: 'LWPOLYLINE', handle: 'E3', layer: 'WALL', bbox: [120, 10, 130, 50] },
+        { type: 'LWPOLYLINE', handle: 'E4', layer: 'WALL', bbox: [250, 10, 260, 50] },
+      ],
+      texts: [
+        { handle: 'T1', layer: 'TEXT', content: '框内', height: 3, x: 20, y: 20 },
+        { handle: 'T2', layer: 'TEXT', content: '框外', height: 3, x: 500, y: 500 },
+      ],
+    });
+    const strict = runBasicRules(facts, { rules: ['bbox-out-of-frame'] });
+    const issue = strict.issues.find((i) => i.rule_id === 'bbox-out-of-frame');
+    expect(issue).toBeTruthy();
+    expect(issue.evidence).toMatchObject({ count: 3, tolerance: 0, frame_count: 2 });
+    expect(issue.evidence.items.map((i) => i.handle)).toEqual(expect.arrayContaining(['E2', 'E3', 'T2']));
+    expect(issue.evidence.items.map((i) => i.handle)).not.toContain('E1');
+    expect(issue.evidence.items.map((i) => i.handle)).not.toContain('E4');
+    expect(issue.evidence.items.map((i) => i.handle)).not.toContain('T1');
+
+    const tolerant = runBasicRules(facts, { rules: ['bbox-out-of-frame'], frameTolerance: 5 });
+    const tIssue = tolerant.issues.find((i) => i.rule_id === 'bbox-out-of-frame');
+    expect(tIssue.evidence.count).toBe(2);
+    expect(tIssue.evidence.items.map((i) => i.handle)).toEqual(expect.arrayContaining(['E3', 'T2']));
+    expect(tIssue.evidence.items.map((i) => i.handle)).not.toContain('E2');
+
+    const noFrame = runBasicRules(baseFacts({ frames: [] }), { rules: ['bbox-out-of-frame'] });
+    expect(noFrame.issues).toEqual([]);
+    expect(noFrame.summary.skipped.map((s) => s.rule_id)).toContain('bbox-out-of-frame');
+  });
+
+  it('text-residue-blacklist：默认词表命中文字/块属性，自定义 blacklist 覆盖，正常文字不误报', () => {
+    const facts = baseFacts({
+      texts: [
+        { handle: 'T1', layer: 'TEXT', content: 'AI 生成 平面图', height: 3, x: 0, y: 0 },
+        { handle: 'T2', layer: 'TEXT', content: '首层平面图', height: 3, x: 50, y: 0 },
+      ],
+      entities: [
+        { type: 'INSERT', handle: 'I1', layer: 'DOOR', block: 'TAG', attribs: { 备注: '待定' } },
+        { type: 'ATTRIB', handle: 'A1', layer: 'TEXT', text: 'Generated by AI' },
+      ],
+    });
+    const def = runBasicRules(facts, { rules: ['text-residue-blacklist'] });
+    const issue = def.issues.find((i) => i.rule_id === 'text-residue-blacklist');
+    expect(issue).toBeTruthy();
+    expect(issue.evidence.hits).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: 'text', handle: 'T1' }),
+      expect.objectContaining({ kind: 'text', handle: 'A1' }),
+    ]));
+    expect(issue.evidence.hits.map((h) => h.handle)).not.toContain('T2');
+    expect(issue.evidence.hits.map((h) => h.handle)).not.toContain('I1');
+
+    const custom = runBasicRules(facts, {
+      rules: ['text-residue-blacklist'],
+      blacklist: ['待定', '/TODO/i'],
+    });
+    const cIssue = custom.issues.find((i) => i.rule_id === 'text-residue-blacklist');
+    expect(cIssue).toBeTruthy();
+    expect(cIssue.evidence.count).toBe(1);
+    expect(cIssue.evidence.by_term['待定']).toBe(1);
+    expect(cIssue.evidence.hits[0]).toMatchObject({
+      term: '待定', kind: 'attribute', handle: 'I1', field: 'attribs.备注',
+    });
+
+    const clean = runBasicRules(baseFacts({
+      texts: [{ handle: 'T1', layer: 'TEXT', content: '正式施工图', height: 3, x: 0, y: 0 }],
+    }), { rules: ['text-residue-blacklist'] });
+    expect(clean.issues).toEqual([]);
+    expect(clean.summary.rules_executed).toContain('text-residue-blacklist');
+  });
+
+  it('unresolved-image：图片/外部参照/IMAGE 实体断链命中，正常引用不误报', () => {
+    const facts = baseFacts({
+      images: [
+        { handle: 'IMG1', name: 'logo.png', path: 'C:/missing/logo.png', resolved: false },
+        { handle: 'IMG2', name: 'ok.png', path: 'C:/ok.png', resolved: true },
+      ],
+      xrefs: [
+        { name: 'plan', path: 'plan.dwg', status: 'missing' },
+        { name: 'grid', path: 'grid.dwg', status: 'loaded' },
+      ],
+      entities: [
+        { type: 'IMAGE', handle: 'IMG3', layer: 'IMG', path: 'a.png', missing: true },
+        { type: 'XREF', handle: 'X1', layer: 'XREF', path: 'ok.dwg', resolved: true },
+      ],
+    });
+    const r = runBasicRules(facts, { rules: ['unresolved-image'] });
+    const issue = r.issues.find((i) => i.rule_id === 'unresolved-image');
+    expect(issue).toBeTruthy();
+    expect(issue.evidence).toMatchObject({ count: 3, reference_count: 6 });
+    expect(issue.evidence.references.map((x) => x.handle || x.name)).toEqual(
+      expect.arrayContaining(['IMG1', 'plan', 'IMG3']),
+    );
+    expect(issue.evidence.references.map((x) => x.handle || x.name)).not.toContain('IMG2');
+    expect(issue.evidence.references.map((x) => x.handle || x.name)).not.toContain('grid');
+    expect(issue.suggestion).toBeTruthy();
+
+    const clean = runBasicRules(baseFacts({
+      images: [{ handle: 'IMG2', name: 'ok.png', resolved: true }],
+      xrefs: [{ name: 'grid', status: 'loaded' }],
+    }), { rules: ['unresolved-image'] });
+    expect(clean.issues).toEqual([]);
+    expect(clean.summary.rules_executed).toContain('unresolved-image');
+  });
+
+  it('空 facts 对 5 类新规则全部结构化 skipped 且不崩溃', () => {
+    const r = runBasicRules({}, { rules: NEW_RULES });
+    expect(r.issues).toEqual([]);
+    expect(r.summary.rules_executed).toEqual([]);
+    expect(r.summary.skipped.map((s) => s.rule_id)).toEqual(expect.arrayContaining(NEW_RULES));
+  });
+
+  it('drawing_check_rules handler 透传新参数并返回 issue 数与 evidence', async () => {
+    const facts = baseFacts({
+      frames: [{ name: 'F1', handle: 'F1', bbox: [0, 0, 100, 100] }],
+      texts: [
+        { handle: 'T1', layer: 'TEXT', content: 'AI 生成', height: 4, x: 0, y: 0 },
+        { handle: 'T2', layer: 'TEXT', content: 'AI 生成', height: 4, x: 1, y: 0 },
+        { handle: 'T3', layer: 'TEXT', content: '待定', height: 4, x: 200, y: 200, bbox: [195, 195, 210, 205] },
+      ],
+      entities: [
+        { type: 'INSERT', handle: 'I1', layer: 'TAG', block: 'TAG', attribs: { 备注: 'AI 生成' } },
+      ],
+    });
+    const res = await drawingCheckRules({
+      facts,
+      rules: ['text-overlap', 'bbox-out-of-frame', 'text-residue-blacklist'],
+      overlapThreshold: 0.2,
+      frameTolerance: 2,
+      blacklist: ['待定', '/AI/'],
+    });
+    expect(res.isError).toBeFalsy();
+    const sc = res.structuredContent;
+    expect(sc.summary.basic.rules_executed).toEqual(
+      expect.arrayContaining(['text-overlap', 'bbox-out-of-frame', 'text-residue-blacklist']),
+    );
+    expect(sc.summary.basic.rules_executed).not.toContain('unresolved-image');
+    const byRule = (id) => sc.issues.filter((i) => i.rule_id === id);
+    expect(byRule('text-overlap')).toHaveLength(1);
+    expect(byRule('text-overlap')[0].evidence.overlap_threshold).toBe(0.2);
+    expect(byRule('bbox-out-of-frame')).toHaveLength(1);
+    expect(byRule('bbox-out-of-frame')[0].evidence.tolerance).toBe(2);
+    expect(byRule('bbox-out-of-frame')[0].evidence.items.map((i) => i.handle)).toContain('T3');
+    expect(byRule('text-residue-blacklist')).toHaveLength(1);
+    expect(byRule('text-residue-blacklist')[0].evidence.hits.map((h) => h.handle)).toEqual(
+      expect.arrayContaining(['T1', 'T2', 'I1', 'T3']),
+    );
+    expect(sc.summary.total).toBe(sc.issues.length);
+  });
+});
